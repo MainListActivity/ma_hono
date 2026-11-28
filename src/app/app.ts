@@ -3538,7 +3538,7 @@ export const createApp = (options: AppOptions) => {
         status: 201 as const,
         body: {
           client_id: result.client.clientId,
-          client_secret: result.clientSecret,
+          ...(result.clientSecret !== null ? { client_secret: result.clientSecret } : {}),
           registration_access_token: result.registrationAccessToken,
           registration_client_uri: `${issuerContext.issuer}/connect/register/${result.client.clientId}`,
           client_name: result.client.clientName,
@@ -3650,7 +3650,6 @@ export const createApp = (options: AppOptions) => {
         status: 201 as const,
         body: {
           client_id: result.client.clientId,
-          client_secret: null,
           registration_access_token: result.registrationAccessToken,
           registration_client_uri: `${issuerContext.issuer}/connect/mcp/register/${result.client.clientId}`,
           client_name: result.client.clientName,
@@ -3693,7 +3692,6 @@ export const createApp = (options: AppOptions) => {
 
   const mcpClientRegistrationMetadata = (client: Client) => ({
     client_id: client.clientId,
-    client_secret: null,
     client_name: client.clientName,
     redirect_uris: client.redirectUris,
     application_type: client.applicationType,
@@ -3701,7 +3699,7 @@ export const createApp = (options: AppOptions) => {
     grant_types: client.grantTypes,
     response_types: client.responseTypes,
     scope: ["openid", ...(client.allowedScopes ?? [])].join(" "),
-    resource: client.accessTokenAudience
+    ...(typeof client.accessTokenAudience === "string" ? { resource: client.accessTokenAudience } : {})
   });
 
   const resolveMcpRegistrationClient = async (context: Context, clientId: string) => {

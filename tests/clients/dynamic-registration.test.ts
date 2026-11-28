@@ -13,7 +13,7 @@ import type { RegistrationAccessTokenRecord, RegistrationAccessTokenRepository }
 
 interface DynamicClientRegistrationResponse {
   client_id: string;
-  client_secret: string | null;
+  client_secret?: string;
   registration_access_token: string;
   registration_client_uri: string;
 }
@@ -215,6 +215,7 @@ describe("Dynamic Client Registration", () => {
     expect(response.status).toBe(201);
     const body = (await response.json()) as DynamicClientRegistrationResponse;
 
+    expect(Object.hasOwn(body, "client_secret")).toBe(false);
     expect(body.registration_client_uri).toBe(
       `https://login.acme.test/connect/register/${body.client_id}`
     );
@@ -422,11 +423,10 @@ describe("Dynamic Client Registration", () => {
     const body = (await response.json()) as DynamicClientRegistrationResponse & {
       resource: string;
       scope: string;
-      client_secret: string | null;
     };
     const stored = await clientRepository.findByClientId(body.client_id);
 
-    expect(body.client_secret).toBeNull();
+    expect(Object.hasOwn(body, "client_secret")).toBe(false);
     expect(body.resource).toBe("https://auth.example.test/ops");
     expect(body.scope).toBe("openid content.read content.submit");
     expect(stored?.trustLevel).toBe("third_party");
@@ -598,9 +598,10 @@ describe("Dynamic Client Registration", () => {
     });
 
     expect(metadataResponse.status).toBe(200);
-    await expect(metadataResponse.json()).resolves.toMatchObject({
+    const metadata = (await metadataResponse.json()) as Record<string, unknown>;
+    expect(Object.hasOwn(metadata, "client_secret")).toBe(false);
+    expect(metadata).toMatchObject({
       client_id: registration.client_id,
-      client_secret: null,
       client_name: "Codex lifecycle",
       token_endpoint_auth_method: "none",
       scope: "openid content.read",
