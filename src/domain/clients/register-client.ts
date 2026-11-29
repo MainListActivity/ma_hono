@@ -116,12 +116,11 @@ export const registerMcpClient = async ({
     throw new Error("resource is not managed by this authorization server");
   }
 
-  const requestedScopes = [...new Set(payload.scope.split(/\s+/u).filter(Boolean))];
-  const allowedScopes = requestedScopes.filter((scope) => scope !== "openid");
-  const managedScopes = new Set(resourcePolicy.scopes);
-  if (allowedScopes.some((scope) => !managedScopes.has(scope))) {
+  const requestedScopes = payload.scope?.split(" ").filter((scope) => scope !== "openid");
+  if (requestedScopes?.some((scope) => !resourcePolicy.scopes.includes(scope))) {
     throw new Error("scope is not allowed for the managed MCP resource");
   }
+  const allowedScopes = requestedScopes ?? [...resourcePolicy.scopes];
   const clientId = crypto.randomUUID();
   const registrationAccessToken = createOpaqueToken();
 

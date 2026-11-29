@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
+import { MemoryLoginChallengeRepository } from "../../src/adapters/db/memory/memory-login-challenge-repository";
 import { MemoryRegistrationAccessTokenRepository } from "../../src/adapters/db/memory/memory-registration-access-token-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
@@ -475,6 +476,115 @@ describe("Dynamic Client Registration", () => {
     expect(stored?.applicationType).toBe("web");
     expect(stored?.trustLevel).toBe("third_party");
     expect(stored?.allowedScopes).toEqual(["content.read"]);
+  });
+
+  describe("MCP registration scopes", () => {
+    const issuer = "https://idp.example.test/t/acme";
+    const resource = "https://auth.example.test/ops";
+    const redirectUri = "https://connectors.example.test/oauth/callback";
+    const mcpScopes = ["content.read", "test.provision"];
+
+    const setup = () => {
+      const clientRepository = new MemoryClientRepository();
+      const loginChallengeRepository = new MemoryLoginChallengeRepository();
+      const app = createApp({
+        clientRepository,
+        loginChallengeRepository,
+        registrationAccessTokenRepository: new MemoryRegistrationAccessTokenRepository(),
+        adminBootstrapPasswordHash: "",
+        adminWhitelist: [],
+        managementApiToken: "manage-acme",
+        mcpResource: resource,
+        mcpScopes,
+        oidcHost: "idp.example.test",
+        authDomain: "auth.example.test",
+        tenantRepository,
+        totpRepository: new MemoryTotpRepository(),
+        mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+        totpEncryptionKey: new Uint8Array(32).fill(0)
+      });
+
+      const register = (metadata: { scope?: string } = {}) =>
+        app.request(`${issuer}/connect/mcp/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ redirect_uris: [redirectUri], ...metadata })
+        });
+
+      const authorize = (clientId: string, scope: string) => {
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          response_type: "code",
+          scope,
+          resource,
+          code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          code_challenge_method: "S256"
+        });
+        return app.request(`${issuer}/authorize?${params}`);
+      };
+
+      return { clientRepository, loginChallengeRepository, register, authorize };
+    };
+
+    it("uses the managed scopes when DCR omits scope and accepts them at authorize", async () => {
+      const { clientRepository, loginChallengeRepository, register, authorize } = setup();
+      const registration = await register();
+      expect(registration.status).toBe(201);
+      const body = (await registration.json()) as { client_id: string; scope: string };
+
+      const response = await authorize(body.client_id, "openid test.provision");
+      expect(response.status).toBe(302);
+      const location = new URL(response.headers.get("location") ?? "");
+      expect(location.searchParams.get("error"), location.searchParams.get("error_description") ?? "").toBeNull();
+      expect(location.origin).toBe("https://auth.example.test");
+      expect(location.pathname).toBe("/login/acme");
+      expect(loginChallengeRepository.listChallenges()).toMatchObject([
+        { clientId: body.client_id, scope: "openid test.provision", resource }
+      ]);
+
+      expect(body.scope).toBe(["openid", ...mcpScopes].join(" "));
+      expect(await clientRepository.findByClientId(body.client_id)).toMatchObject({
+        allowedScopes: mcpScopes,
+        trustLevel: "third_party",
+        consentPolicy: "require"
+      });
+    });
+
+    it("limits explicit registrations and rejects scope expansion at authorize", async () => {
+      const { clientRepository, register, authorize } = setup();
+      const registration = await register({ scope: "  openid content.read  " });
+      expect(registration.status).toBe(201);
+      const body = (await registration.json()) as { client_id: string; scope: string };
+      expect(body.scope).toBe("openid content.read");
+      expect((await clientRepository.findByClientId(body.client_id))?.allowedScopes).toEqual([
+        "content.read"
+      ]);
+
+      for (const [scope, description] of [
+        ["openid test.provision", "scope exceeds the client's registered permission"],
+        ["openid content.publish", "scope is not allowed for the requested resource"]
+      ] as const) {
+        const response = await authorize(body.client_id, scope);
+        expect(response.status).toBe(302);
+        const location = new URL(response.headers.get("location") ?? "");
+        expect(`${location.origin}${location.pathname}`).toBe(redirectUri);
+        expect(location.searchParams.get("error")).toBe("invalid_scope");
+        expect(location.searchParams.get("error_description")).toBe(description);
+      }
+    });
+
+    it.each(["", "   ", "openid invalid/scope", "openid content.publish"])(
+      "rejects invalid or unmanaged requested scope %j",
+      async (scope) => {
+        const { clientRepository, register } = setup();
+        const response = await register({ scope });
+
+        expect(response.status).toBe(400);
+        await expect(response.json()).resolves.toMatchObject({ error: "invalid_client_metadata" });
+        expect(clientRepository.listClients()).toHaveLength(0);
+      }
+    );
   });
 
   it("gives a newly registered MCP client usable first-factor login methods without self-registration", async () => {
