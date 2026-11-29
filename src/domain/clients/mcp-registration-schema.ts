@@ -1,7 +1,5 @@
 import { z } from "zod";
 
-import { DEFAULT_MCP_SCOPES } from "../oidc/resource-policy";
-
 const isLoopbackHost = (hostname: string) =>
   hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 
@@ -49,9 +47,9 @@ const mcpScopeSchema = z.string().trim().min(1).superRefine((value, context) => 
  * Public DCR accepts only the metadata needed for an MCP PKCE client.
  * Connector platforms often send minimal RFC 7591 metadata: omitted fields take the
  * public-PKCE defaults, unknown descriptive fields (logo_uri, client_uri, software_id…)
- * are dropped rather than failing the registration, and a scope without openid gets it
- * added. Security-relevant fields are still validated strictly and never taken from the
- * request (trust, audience and hooks are server-assigned).
+ * are dropped rather than failing the registration, and an explicit scope gets openid
+ * added if needed. An omitted scope is resolved by the managed resource policy.
+ * Trust, audience and hooks are server-assigned.
  */
 export const mcpClientRegistrationSchema = z
   .object({
@@ -85,7 +83,7 @@ export const mcpClientRegistrationSchema = z
     scope: z
       .string()
       .trim()
-      .default(`openid ${DEFAULT_MCP_SCOPES[0]}`)
+      .min(1)
       .transform((value) => {
         const scopes = [...new Set(value.split(/\s+/u).filter(Boolean))];
         return (scopes.includes("openid") ? scopes : ["openid", ...scopes]).join(" ");
@@ -101,6 +99,7 @@ export const mcpClientRegistrationSchema = z
             });
         }
       })
+      .optional()
   })
   .strip()
   .superRefine((value, context) => {
