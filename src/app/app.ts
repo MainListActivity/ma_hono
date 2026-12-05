@@ -76,6 +76,7 @@ import type { AuthorizeSession } from "../domain/authorization/types";
 import type { AccessTokenClaimsRepository } from "../domain/clients/access-token-claims-repository";
 import type { RegistrationAccessTokenRepository } from "../domain/clients/registration-access-token-repository";
 import { sha256Base64Url } from "../lib/hash";
+import { resolveUiLocale } from "../lib/ui-locale";
 import {
   AgentClaimSourceError,
   clientAuthMethodRequiresSecret,
@@ -1172,6 +1173,9 @@ export const createApp = (options: AppOptions) => {
           : new URL(`https://${authDomain}/login/${issuerContext.tenant.slug}`);
 
       loginUrl.searchParams.set("login_challenge", result.loginChallengeToken);
+      loginUrl.searchParams.set("ui_locales", resolveUiLocale(
+        url.searchParams.get("ui_locales"), context.req.header("accept-language")
+      ));
 
       return context.redirect(loginUrl.toString(), 302);
     }
@@ -1445,6 +1449,10 @@ export const createApp = (options: AppOptions) => {
     });
 
   const handleChallengeInfo = async (context: Context) => {
+    context.header("Content-Language", resolveUiLocale(
+      context.req.query("ui_locales"), context.req.header("accept-language")
+    ));
+    context.header("Vary", "Accept-Language", { append: true });
     const issuerContext = await resolveLoginIssuerContext(context);
 
     if (issuerContext === null) {

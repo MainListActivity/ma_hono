@@ -4,6 +4,7 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON
 } from "@simplewebauthn/browser";
+import type { UiLocale } from "../../../src/lib/ui-locale";
 
 // SPA and Worker API share the same origin (auth.{domain}), so use a relative base path.
 const BASE_URL = "/api";
@@ -368,12 +369,18 @@ export interface ChallengeInfo {
 
 export const getChallengeInfo = async (
   tenantSlug: string,
-  loginChallenge: string
-): Promise<ChallengeInfo> => {
-  const url = `${BASE_URL}/login/${tenantSlug}/challenge-info?login_challenge=${encodeURIComponent(loginChallenge)}`;
+  loginChallenge: string,
+  uiLocales: string | null
+): Promise<{ info: ChallengeInfo | null; locale: UiLocale | undefined }> => {
+  const query = new URLSearchParams({ login_challenge: loginChallenge });
+  if (uiLocales !== null) query.set("ui_locales", uiLocales);
+  const url = `${BASE_URL}/login/${tenantSlug}/challenge-info?${query}`;
   const res = await fetch(url);
-  if (!res.ok) throw new ApiError(res.status, "Failed to load challenge info");
-  return res.json() as Promise<ChallengeInfo>;
+  const language = res.headers.get("Content-Language");
+  return {
+    info: res.ok ? await res.json() as ChallengeInfo : null,
+    locale: language === "en" || language === "zh" ? language : undefined
+  };
 };
 
 export const loginWithPassword = async (

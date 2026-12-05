@@ -309,7 +309,8 @@ const buildApp = async (
 const doAuthorize = async (
   app: ReturnType<typeof createApp>,
   baseUrl: string,
-  pkce: { codeVerifier: string; codeChallenge: string }
+  pkce: { codeVerifier: string; codeChallenge: string },
+  options: { uiLocales?: string; acceptLanguage?: string } = {}
 ) => {
   const authorizeUrl = new URL(`${baseUrl}/authorize`);
   authorizeUrl.searchParams.set("client_id", "client_acme");
@@ -319,8 +320,10 @@ const doAuthorize = async (
   authorizeUrl.searchParams.set("state", "test-state");
   authorizeUrl.searchParams.set("code_challenge", pkce.codeChallenge);
   authorizeUrl.searchParams.set("code_challenge_method", "S256");
+  if (options.uiLocales) authorizeUrl.searchParams.set("ui_locales", options.uiLocales);
 
-  return app.request(authorizeUrl.toString(), { method: "GET" });
+  const headers = options.acceptLanguage ? { "Accept-Language": options.acceptLanguage } : undefined;
+  return app.request(authorizeUrl.toString(), { method: "GET", headers });
 };
 
 const doTokenExchange = async (
@@ -347,6 +350,23 @@ const doTokenExchange = async (
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe("end-to-end login flows", () => {
+  it.each([
+    ["fr-CA en-GB zh-CN", "zh-CN, en;q=0.5", "en"],
+    ["fr-CA", "zh-CN;q=0.4, en-US;q=0.8", "en"],
+    [undefined, "fr-CA, en;q=0", "zh"],
+    [undefined, undefined, "zh"]
+  ])("carries the selected UI locale to the browser login (ui_locales=%s, Accept-Language=%s)", async (
+    uiLocales, acceptLanguage, expected
+  ) => {
+    const { app } = await buildApp();
+    const pkce = await buildPkceChallenge("e2e-verifier-ui-locale");
+    const response = await doAuthorize(app, "https://idp.example.test/t/acme", pkce, { uiLocales, acceptLanguage });
+    expect(response.status).toBe(302);
+    const login = new URL(response.headers.get("location") ?? "");
+    expect(login.searchParams.get("ui_locales")).toBe(expected);
+    expect(login.searchParams.get("login_challenge")).toBeTruthy();
+  });
+
   it("platform-path issuer: password login → code → token exchange", async () => {
     const { app, material } = await buildApp();
     const baseUrl = "https://idp.example.test/t/acme";
