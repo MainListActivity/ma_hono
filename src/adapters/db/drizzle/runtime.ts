@@ -1403,6 +1403,20 @@ export class D1UserRepository implements UserRepository {
     return remaining ? "not_provisioned" as const : reserved ? "reserved" as const : "absent" as const;
   }
 
+  async findActivationInvitation(tenantId: string, userId: string, tokenHash: string) {
+    const [invitation] = await this.db
+      .select({ expiresAt: userInvitations.expiresAt, consumedAt: userInvitations.consumedAt })
+      .from(userInvitations)
+      .where(and(
+        eq(userInvitations.tenantId, tenantId),
+        eq(userInvitations.userId, userId),
+        eq(userInvitations.tokenHash, tokenHash),
+        eq(userInvitations.purpose, "account_activation")
+      ))
+      .limit(1);
+    return invitation ?? null;
+  }
+
   async findAuthMethodPolicyByTenantId(tenantId: string): Promise<TenantAuthMethodPolicy | null> {
     const [row] = await this.db
       .select()

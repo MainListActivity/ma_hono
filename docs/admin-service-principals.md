@@ -23,7 +23,7 @@ Provisioning a company tenant (see `docs/company-tenant.md`) also creates tenant
 
 `management_api_token` remains client-registration only. It is not a substitute for these principals and cannot call the user-provision routes.
 
-## Allowed scopes
+## Invite scopes
 
 | Scope | Routes |
 | --- | --- |
@@ -129,3 +129,19 @@ Client, tenant, and key routes write the same actor fields for their audit event
 ## Storage
 
 D1 table `admin_service_principals` (migration `0014_admin_service_principals.sql`): append-only schema. Sessions stay in KV; principals live in D1 so revocation survives Worker restarts.
+
+
+## 自部署订单身份开通
+
+为交付服务签发独立的 service principal，开通只需 `delivery.identity.provision`。只读停用预览可使用单独的 `delivery.identity.read` 主体。由现有的人类管理员入口签发和撤销，沿用凭据只返回一次、D1 只保存哈希的规则。
+
+| 方法与路径（OIDC HTTPS 主机） | 行为 |
+| --- | --- |
+| `GET /admin/self-host-deliveries/:slug` | 核对租户归属，返回 ID、slug、issuer、状态。租户不存在时返回 `404 delivery_not_found`。两种权限均可用。 |
+| `PUT /admin/self-host-deliveries/:slug` | 创建平台路径租户，稳定 ID 与 slug 相同。 |
+| `PUT /admin/self-host-deliveries/:slug/client` | 用交付服务预先持久化的 client secret 和 hook secret 注册 `<slug>-web`。回调、audience、hook 由客户域名派生，校验六项 access token 映射，只开放密码登录且关闭注册。 |
+| `PUT /admin/self-host-deliveries/:slug/administrator` | 核对同单客户端及其 secret，用已有的用户开通流程创建 `<slug>-admin` 并返回一次性激活链接与有效期。 |
+
+写操作要求 `delivery.identity.provision`。约定 slug 为 `byoc-` 加 40 位小写十六进制字符。通用租户 API 分配 UUID，无法声明同名租户为交付租户。交付接口遇到已停用租户、配置冲突或不匹配的凭据时返回 `409`。重放相同请求补齐缺失步骤并保留已写入的秘密和记录。激活链接使用开通请求预先保存的随机 token，IdP 保存哈希，重放可取回同一未过期、未消费的链接。链接由人类管理员核验后可按既有 API 补发。
+
+这两种权限均没有通用租户读写、用户编辑、客户端密钥轮换、签名密钥轮换、停用或删除权限。退款停用须由运营核对订单并确认，再用现有租户状态更新接口操作。已发出的访问 token 仍受自己的有效期和离线验签方约束。

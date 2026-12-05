@@ -2,6 +2,7 @@ import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import { cors } from "hono/cors";
 import { z, ZodError } from "zod";
+import { createSelfHostDeliveryRoutes } from "./self-host-delivery";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import type {
   AuthenticationResponseJSON,
@@ -424,6 +425,10 @@ class EmptyUserRepository implements UserRepository {
 
   async createProvisionedUserWithInvitation(): Promise<void> {
     return;
+  }
+
+  async findActivationInvitation(): Promise<null> {
+    return null;
   }
 
   async findAuthMethodPolicyByTenantId(): Promise<null> {
@@ -4246,6 +4251,20 @@ export const createApp = (options: AppOptions) => {
 
     return context.json(toPublicServicePrincipal(revoked));
   });
+
+  app.route("/admin/self-host-deliveries", createSelfHostDeliveryRoutes({
+    authorize: (header, readOnly) => requireAdminScope(header, readOnly
+      ? ["delivery.identity.provision", "delivery.identity.read"]
+      : "delivery.identity.provision"),
+    oidcHost,
+    tenantRepository,
+    clientRepository,
+    accessTokenClaimsRepository,
+    clientAuthMethodPolicyRepository,
+    userRepository,
+    defaultPolicy: createDefaultClientAuthMethodPolicy,
+    audit: recordAuditEventBestEffort
+  }));
 
   app.post("/admin/tenants", async (context) => {
     const scopeGate = await requireAdminScope(context.req.header("authorization"), "tenant.write");

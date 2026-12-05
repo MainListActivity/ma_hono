@@ -23,7 +23,9 @@ export type ServicePrincipalScope =
   | "user.write"
   | "client.read"
   | "client.write"
-  | "key.rotate";
+  | "key.rotate"
+  | "delivery.identity.provision"
+  | "delivery.identity.read";
 
 export const SERVICE_PRINCIPAL_SCOPES: readonly ServicePrincipalScope[] = [
   "tenant.read",
@@ -33,7 +35,9 @@ export const SERVICE_PRINCIPAL_SCOPES: readonly ServicePrincipalScope[] = [
   "user.write",
   "client.read",
   "client.write",
-  "key.rotate"
+  "key.rotate",
+  "delivery.identity.provision",
+  "delivery.identity.read"
 ] as const;
 
 export interface AdminServicePrincipal {
