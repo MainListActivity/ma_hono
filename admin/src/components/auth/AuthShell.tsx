@@ -95,11 +95,13 @@ export function AuthShell({ children }: { children: ReactNode }) {
 export function BrandPanel({
   heading,
   description,
-  footer
+  footer,
+  identity = "Identity"
 }: {
   heading: ReactNode;
   description: ReactNode;
   footer: ReactNode;
+  identity?: string;
 }) {
   return (
     <div className="auth-brand-panel" style={{
@@ -123,7 +125,7 @@ export function BrandPanel({
         </span>
         <span style={{ display: "flex", flexDirection: "column", lineHeight: 1 }}>
           <span className="font-serif" style={{ fontWeight: 600, fontSize: "21px", color: "var(--text-primary)", letterSpacing: "0.3px" }}>ma_hono</span>
-          <span style={{ marginTop: "5px", fontSize: "9.5px", letterSpacing: "0.28em", textTransform: "uppercase", color: "var(--text-muted)" }}>Identity</span>
+          <span style={{ marginTop: "5px", fontSize: "9.5px", letterSpacing: "0.28em", textTransform: "uppercase", color: "var(--text-muted)" }}>{identity}</span>
         </span>
       </div>
 
