@@ -180,6 +180,25 @@ const makePolicy = (
 });
 
 describe("GET /login/:tenant/challenge-info", () => {
+  it.each([
+    ["?ui_locales=fr+EN-gb+zh-CN", "zh", "en"],
+    ["?ui_locales=fr", "en-GB;q=0.5, zh-CN;q=0.9", "zh"],
+    ["", "fr, en-GB;q=0.9, zh;q=0.5", "en"],
+    ["", "*", "zh"]
+  ])("reports the selected language even without a challenge (query %s, Accept-Language %s)", async (
+    query, acceptLanguage, expected
+  ) => {
+    const app = makeApp(
+      new TestLoginChallengeRepository(),
+      new MemoryClientAuthMethodPolicyRepository()
+    );
+    const response = await app.request(`https://auth.example.test/login/acme/challenge-info${query}`, {
+      headers: { "Accept-Language": acceptLanguage }
+    });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Content-Language")).toBe(expected);
+  });
+
   it("returns 400 when login_challenge is missing", async () => {
     const app = makeApp(
       new TestLoginChallengeRepository(),
