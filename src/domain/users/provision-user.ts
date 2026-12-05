@@ -19,6 +19,7 @@ const normalizeUsername = (username: string | null | undefined) => {
 };
 
 export const provisionUser = async ({
+  activation,
   cancellationTokenHash,
   displayName,
   email,
@@ -28,6 +29,7 @@ export const provisionUser = async ({
   userRepository,
   username
 }: {
+  activation?: { userId: string; token: string };
   cancellationTokenHash?: string;
   displayName: string;
   email: string;
@@ -43,7 +45,7 @@ export const provisionUser = async ({
 }> => {
   const createdAt = now.toISOString();
   const user: User = {
-    id: crypto.randomUUID(),
+    id: activation?.userId ?? crypto.randomUUID(),
     tenantId,
     email: normalizeEmail(email),
     emailVerified: false,
@@ -54,7 +56,7 @@ export const provisionUser = async ({
     createdAt,
     updatedAt: createdAt
   };
-  const invitationToken = createOpaqueToken();
+  const invitationToken = activation?.token ?? createOpaqueToken();
   const invitation: UserInvitation = {
     id: crypto.randomUUID(),
     tenantId,

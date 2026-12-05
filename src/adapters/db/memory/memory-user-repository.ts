@@ -208,6 +208,12 @@ export class MemoryUserRepository implements UserRepository {
     }
   }
 
+  async findActivationInvitation(tenantId: string, userId: string, tokenHash: string) {
+    const invitation = this.invitations.find((entry) => entry.tenantId === tenantId &&
+      entry.userId === userId && entry.tokenHash === tokenHash && entry.purpose === "account_activation");
+    return invitation ? { expiresAt: invitation.expiresAt, consumedAt: invitation.consumedAt } : null;
+  }
+
   async findAuthMethodPolicyByTenantId(tenantId: string): Promise<TenantAuthMethodPolicy | null> {
     return this.policies.find((policy) => policy.tenantId === tenantId) ?? null;
   }
