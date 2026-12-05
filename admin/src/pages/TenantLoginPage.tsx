@@ -36,7 +36,7 @@ import {
   UserIcon
 } from "../components/auth/icons";
 import { localeFromUiLocales, type UiLocale } from "../../../src/lib/ui-locale";
-import { tenantLoginCopy } from "./tenant-login-copy";
+import { tenantBrandCopy, tenantLoginCopy } from "./tenant-login-copy";
 import { isEmbedded, useEmbedReporter } from "../embed";
 
 const LoginCopyContext = createContext(tenantLoginCopy.zh);
@@ -832,7 +832,8 @@ export default function TenantLoginPage() {
     };
   }, [tenantSlug, loginChallenge, uiLocales]);
 
-  const tenantName = info?.tenant_display_name ?? "Workspace";
+  const brand = tenantBrandCopy(language, info?.tenant_display_name);
+  const tenantName = brand.tenantName;
   const tenantInitial = tenantName.trim().charAt(0) || "·";
   const passwordAllowRegistration = info?.methods.find((m) => m.method === "password")?.allow_registration ?? false;
 
@@ -855,15 +856,16 @@ export default function TenantLoginPage() {
     <AuthShell>
       {!isEmbedded && (
       <BrandPanel
-        heading={<>{copy.brandHeading}<br />{copy.brandSubheading}</>}
-        description={copy.brandDescription}
+        heading={<>{brand.heading}<br />{brand.subheading}</>}
+        description={brand.description}
+        identity={brand.identity}
         footer={
           <div style={{ display: "flex", alignItems: "center", gap: "9px", background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: "12px", padding: "10px 12px" }}>
             <span className="font-serif" style={{ display: "grid", placeItems: "center", width: "30px", height: "30px", flexShrink: 0, borderRadius: "8px", background: "var(--accent-green)", color: "#fff", fontWeight: 600, fontSize: "15px" }}>
               {tenantInitial}
             </span>
             <span style={{ display: "flex", flexDirection: "column", lineHeight: 1.3, minWidth: 0 }}>
-              <span style={{ fontSize: "9px", letterSpacing: "0.16em", textTransform: "uppercase", color: "var(--text-muted)" }}>{copy.continueTo}</span>
+              <span style={{ fontSize: "9px", letterSpacing: "0.16em", textTransform: "uppercase", color: "var(--text-muted)" }}>{brand.continueTo}</span>
               <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tenantName}</span>
             </span>
           </div>

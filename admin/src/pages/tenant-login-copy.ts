@@ -1,3 +1,5 @@
+import type { UiLocale } from "../../../src/lib/ui-locale";
+
 const chinese = {
   invalidCredentials: "用户名或密码错误",
   expiredSession: "登录会话已过期，请重新打开登录",
@@ -78,6 +80,8 @@ const chinese = {
   brandHeading: "一次登录",
   brandSubheading: "畅行工作区",
   brandDescription: "密码、邮箱链接或通行密钥，选择你习惯的方式安全登入。",
+  brandIdentity: "身份认证",
+  brandWorkspace: "工作区",
   continueTo: "继续登录到",
   sessionError: "会话错误",
   loading: "加载中…",
@@ -173,6 +177,8 @@ const english: typeof chinese = {
   brandHeading: "One sign-in.",
   brandSubheading: "All your workspaces.",
   brandDescription: "Sign in securely with your password, an email link, or a passkey.",
+  brandIdentity: "Identity",
+  brandWorkspace: "Workspace",
   continueTo: "Continue to",
   sessionError: "Session error",
   loading: "Loading…",
@@ -224,3 +230,15 @@ export const tenantLoginCopy = {
   zh: withErrorAndMethodLabels(chinese),
   en: withErrorAndMethodLabels(english)
 };
+
+export function tenantBrandCopy(language: UiLocale, tenantDisplayName?: string) {
+  const copy = tenantLoginCopy[language];
+  return {
+    heading: copy.brandHeading,
+    subheading: copy.brandSubheading,
+    description: copy.brandDescription,
+    identity: copy.brandIdentity,
+    continueTo: copy.continueTo,
+    tenantName: tenantDisplayName ?? copy.brandWorkspace
+  };
+}
