@@ -14,6 +14,7 @@ import {
 } from "./domain/authentication/session-service";
 import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
+import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 
 type RuntimeEnv = Record<string, unknown>;
 
@@ -64,8 +65,11 @@ const getCookieValue = (cookieHeader: string | null | undefined, name: string) =
 
 export default {
   async fetch(request: Request, env: RuntimeEnv, executionContext: ExecutionContext) {
+    const timing = new RequestTiming();
     const runtimeConfig = readRuntimeConfig(env);
-    const platformConfig = await loadPlatformConfig(runtimeConfig.db);
+    const platformConfig = await timing.measure("cfg.platform", () =>
+      loadPlatformConfig(runtimeConfig.db)
+    );
 
     if (platformConfig === null) {
       return createSetupApp(runtimeConfig.db).fetch(request);
@@ -76,15 +80,35 @@ export default {
     const browserRedirect = browserAuthorizationRedirect(request, oidcHost, authDomain);
     if (browserRedirect) return browserRedirect;
 
-    const contentReaderPolicy = await loadContentReaderIssuancePolicy(runtimeConfig.db);
-    const repositories = await createRuntimeRepositories(runtimeConfig);
-    const browserSessionRepository = createKvBrowserSessionRepository(runtimeConfig.userSessionsKv);
+    const contentReaderPolicy = await timing.measure("cfg.content-policy", () =>
+      loadContentReaderIssuancePolicy(runtimeConfig.db)
+    );
+    const rawRepositories = await createRuntimeRepositories(runtimeConfig);
+    const repositories = Object.fromEntries(
+      Object.entries(rawRepositories).map(([key, value]) => [
+        key,
+        typeof value === "object" && value !== null
+          ? wrapWithTiming(value, `r.${key}`, timing)
+          : value
+      ])
+    ) as typeof rawRepositories;
+    const browserSessionRepository = wrapWithTiming(
+      createKvBrowserSessionRepository(runtimeConfig.userSessionsKv),
+      "kv.session",
+      timing
+    );
 
-    let totpKeyObject = await runtimeConfig.keyMaterialBucket.get("totp-encryption-key");
+    let totpKeyObject = await timing.measure("r2.totp-key", () =>
+      runtimeConfig.keyMaterialBucket.get("totp-encryption-key")
+    );
     if (totpKeyObject === null) {
       const newKey = crypto.getRandomValues(new Uint8Array(32));
-      await runtimeConfig.keyMaterialBucket.put("totp-encryption-key", newKey.buffer);
-      totpKeyObject = await runtimeConfig.keyMaterialBucket.get("totp-encryption-key");
+      await timing.measure("r2.totp-key-init", () =>
+        runtimeConfig.keyMaterialBucket.put("totp-encryption-key", newKey.buffer)
+      );
+      totpKeyObject = await timing.measure("r2.totp-key-reget", () =>
+        runtimeConfig.keyMaterialBucket.get("totp-encryption-key")
+      );
     }
     const totpEncryptionKey = new Uint8Array(await totpKeyObject!.arrayBuffer());
 
@@ -185,7 +209,12 @@ export default {
         : new Hono().route("/api", app);
 
     try {
-      return await root.fetch(request, env, executionContext);
+      const response = await root.fetch(request, env, executionContext);
+      const timingHeader = timing.headerValue();
+      if (timingHeader.length > 0) {
+        response.headers.append("Server-Timing", timingHeader);
+      }
+      return response;
     } finally {
       await repositories.close();
     }
