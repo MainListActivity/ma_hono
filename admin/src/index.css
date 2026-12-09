@@ -78,3 +78,6 @@ html[data-embedded] body {
 @media (max-width: 720px) {
   .auth-brand-panel { display: none !important; }
 }
+
+/* 登录页动态区撑满表单面板，保持加载/错误态垂直居中（持久化静态壳结构） */
+#form-panel #root { display: flex; flex-direction: column; flex: 1; }

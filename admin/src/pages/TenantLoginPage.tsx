@@ -20,8 +20,6 @@ import {
   startPasskeyLogin
 } from "../api/client";
 import {
-  AuthShell,
-  BrandPanel,
   FieldLabel,
   fieldWrapStyle,
   iconSpanStyle,
@@ -850,45 +848,43 @@ export default function TenantLoginPage() {
     document.title = info ? `${copy.signInTo(info.tenant_display_name)}｜${copy.productName}` : copy.productName;
   }, [copy, info]);
 
+  // 持久化静态壳同步：就地改文本（不换节点，保住 LCP），仅在标准登录视图显示静态头
+  const standardSignInView = !loadError && !magicLinkToken && passkeyOfferRedirect === null && mfaContext === null;
+  useEffect(() => {
+    const header = document.getElementById("static-header");
+    if (header) header.style.display = standardSignInView ? "" : "none";
+  }, [standardSignInView]);
+
+  useEffect(() => {
+    const eyebrow = document.getElementById("static-eyebrow");
+    if (eyebrow) eyebrow.textContent = isEmbedded ? copy.signInTo(tenantName) : copy.signIn;
+    const h1 = document.getElementById("static-h1");
+    if (h1) h1.textContent = copy.welcomeBack;
+    const intro = document.getElementById("static-intro");
+    if (intro) intro.textContent = copy.chooseMethod;
+    const tenant = document.getElementById("static-tenant-name");
+    if (tenant) tenant.textContent = tenantName;
+    const initial = document.getElementById("static-tenant-initial");
+    if (initial) initial.textContent = tenantInitial;
+    const continueTo = document.getElementById("static-continue-to");
+    if (continueTo) continueTo.textContent = brand.continueTo;
+    const brandH2 = document.querySelector("#static-brand h2");
+    if (brandH2) brandH2.innerHTML = `${brand.heading}<br>${brand.subheading}`;
+    const brandDesc = document.querySelector("#static-brand div:nth-of-type(2) p");
+    if (brandDesc) brandDesc.textContent = brand.description;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [language, tenantName, tenantInitial, copy, brand]);
+
   return (
     <LoginCopyContext.Provider value={copy}>
-    <div ref={rootRef} lang={language}>
-    <AuthShell>
-      {!isEmbedded && (
-      <BrandPanel
-        heading={<>{brand.heading}<br />{brand.subheading}</>}
-        description={brand.description}
-        identity={brand.identity}
-        footer={
-          <div style={{ display: "flex", alignItems: "center", gap: "9px", background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: "12px", padding: "10px 12px" }}>
-            <span className="font-serif" style={{ display: "grid", placeItems: "center", width: "30px", height: "30px", flexShrink: 0, borderRadius: "8px", background: "var(--accent-green)", color: "#fff", fontWeight: 600, fontSize: "15px" }}>
-              {tenantInitial}
-            </span>
-            <span style={{ display: "flex", flexDirection: "column", lineHeight: 1.3, minWidth: 0 }}>
-              <span style={{ fontSize: "9px", letterSpacing: "0.16em", textTransform: "uppercase", color: "var(--text-muted)" }}>{brand.continueTo}</span>
-              <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tenantName}</span>
-            </span>
-          </div>
-        }
-      />
-      )}
-
-      {/* Form panel */}
-      <div style={{ flex: 1, padding: isEmbedded ? "28px 28px 24px" : "44px 44px", display: "flex", flexDirection: "column", background: isEmbedded ? "transparent" : "#ffffff", minWidth: 0 }}>
+    <div ref={rootRef} lang={language} style={{ display: "flex", flexDirection: "column", flex: 1 }}>
         {loadError ? (
           <div style={{ margin: "auto 0", textAlign: "center" }}>
             <h1 className="font-serif" style={{ margin: "0 0 10px", fontWeight: 600, fontSize: "22px", color: "var(--accent-orange)" }}>{copy.sessionError}</h1>
             <p style={{ fontSize: "13.5px", lineHeight: 1.6, color: "var(--text-secondary)" }}>{copy[loadError]}</p>
           </div>
         ) : !info ? (
-          <>
-            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.18em", textTransform: "uppercase", color: "var(--accent-orange)", marginBottom: "10px" }}>
-              {isEmbedded ? copy.signInTo(tenantName) : copy.signIn}
-            </div>
-            <h1 className="font-serif" style={{ margin: "0 0 8px", fontWeight: 600, fontSize: isEmbedded ? "24px" : "30px", color: "var(--text-primary)", letterSpacing: "0.2px" }}>{copy.welcomeBack}</h1>
-            <p style={{ margin: "0 0 24px", fontSize: "13.5px", lineHeight: 1.6, color: "var(--text-secondary)" }}>{copy.chooseMethod}</p>
-            <div style={{ margin: "auto 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>{copy.loading}</div>
-          </>
+          <div style={{ margin: "auto 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>{copy.loading}</div>
         ) : magicLinkToken ? (
           <div style={{ margin: "auto 0" }}>
             <MagicLinkConsuming tenantSlug={tenantSlug!} token={magicLinkToken} />
@@ -921,12 +917,6 @@ export default function TenantLoginPage() {
           </div>
         ) : (
           <>
-            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.18em", textTransform: "uppercase", color: "var(--accent-orange)", marginBottom: "10px" }}>
-              {isEmbedded ? copy.signInTo(tenantName) : copy.signIn}
-            </div>
-            <h1 className="font-serif" style={{ margin: "0 0 8px", fontWeight: 600, fontSize: isEmbedded ? "24px" : "30px", color: "var(--text-primary)", letterSpacing: "0.2px" }}>{copy.welcomeBack}</h1>
-            <p style={{ margin: "0 0 24px", fontSize: "13.5px", lineHeight: 1.6, color: "var(--text-secondary)" }}>{copy.chooseMethod}</p>
-
             {info.methods.length > 1 && (
               <MethodTabs
                 methods={info.methods.map(m => m.method)}
@@ -964,8 +954,6 @@ export default function TenantLoginPage() {
             )}
           </>
         )}
-      </div>
-    </AuthShell>
     </div>
     </LoginCopyContext.Provider>
   );
