@@ -9,48 +9,78 @@
     <link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,200..800;1,200..800&family=Plus+Jakarta+Sans:wght@200..800&family=Noto+Serif+SC:wght@200..900&display=swap" rel="stylesheet">
   </head>
   <body>
-    <div id="root">
-      <!-- 静态首屏壳：在 React 启动前渲染登录页外观（默认中文文案），React 接管后替换。
-           非 /login 路径由下行脚本立即移除，不影响管理页。样式与 AuthShell/BrandPanel 对齐。 -->
-      <div id="static-shell" class="dot-grid" style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:48px 24px;font-family:var(--font-sans)">
-        <div style="display:flex;width:100%;max-width:880px;min-height:560px;background:var(--bg-surface);border:1px solid var(--border);border-radius:20px;overflow:hidden;box-shadow:0 34px 80px -34px rgba(34,30,23,.30)">
-          <div class="auth-brand-panel" style="position:relative;width:330px;flex-shrink:0;padding:38px 34px;display:flex;flex-direction:column;justify-content:space-between;background:var(--brand-gradient);border-right:1px solid var(--border)">
-            <div style="position:relative;display:flex;align-items:center;gap:11px">
-              <span style="display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:#fff;box-shadow:0 2px 8px rgba(34,30,23,.10)">
-                <svg width="25" height="25" viewBox="0 0 64 64" fill="none"><path d="M14 53 Q32 49 50 53" stroke="#A88C68" stroke-width="2.4" stroke-linecap="round" fill="none"/><path d="M25 53 L25 27" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M25 39 C25 39 14 35 12 26 C18 26 25 32 25 39" fill="#6db87a"/><path d="M25 33 C25 33 35 29 37 20 C31 22 25 28 25 33" fill="#8DD49A"/><path d="M39 53 L39 30" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M39 41 C39 41 50 37 52 28 C46 28 39 34 39 41" fill="#6db87a"/><circle cx="25" cy="54" r="3.2" fill="#cc6b3a"/><circle cx="39" cy="54" r="3.2" fill="#cc6b3a"/></svg>
+    <!-- 持久化静态壳（D49 续）：品牌面板与「欢迎回来」标题是永久 DOM，React 只在 #root
+         内渲染动态区——节点不被替换，LCP 在静态绘制时即锁定不等 React 启动。
+         React 接管后按 locale/租户原地改文本（textContent，不换节点）。 -->
+    <div id="auth-shell" class="dot-grid" style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:48px 24px;font-family:var(--font-sans)">
+      <div style="display:flex;width:100%;max-width:880px;min-height:560px;background:var(--bg-surface);border:1px solid var(--border);border-radius:20px;overflow:hidden;box-shadow:0 34px 80px -34px rgba(34,30,23,.30)">
+        <div id="static-brand" class="auth-brand-panel" style="position:relative;width:330px;flex-shrink:0;padding:38px 34px;display:flex;flex-direction:column;justify-content:space-between;background:var(--brand-gradient);border-right:1px solid var(--border)">
+          <div style="position:relative;display:flex;align-items:center;gap:11px">
+            <span style="display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:#fff;box-shadow:0 2px 8px rgba(34,30,23,.10)">
+              <svg width="25" height="25" viewBox="0 0 64 64" fill="none"><path d="M14 53 Q32 49 50 53" stroke="#A88C68" stroke-width="2.4" stroke-linecap="round" fill="none"/><path d="M25 53 L25 27" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M25 39 C25 39 14 35 12 26 C18 26 25 32 25 39" fill="#6db87a"/><path d="M25 33 C25 33 35 29 37 20 C31 22 25 28 25 33" fill="#8DD49A"/><path d="M39 53 L39 30" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M39 41 C39 41 50 37 52 28 C46 28 39 34 39 41" fill="#6db87a"/><circle cx="25" cy="54" r="3.2" fill="#cc6b3a"/><circle cx="39" cy="54" r="3.2" fill="#cc6b3a"/></svg>
+            </span>
+            <span style="display:flex;flex-direction:column;line-height:1">
+              <span class="font-serif" style="font-weight:600;font-size:21px;color:var(--text-primary);letter-spacing:0.3px">ma_hono</span>
+              <span style="margin-top:5px;font-size:9.5px;letter-spacing:0.28em;text-transform:uppercase;color:var(--text-muted)">身份认证</span>
+            </span>
+          </div>
+          <div style="position:relative">
+            <h2 class="font-serif" style="margin:0 0 12px;font-weight:600;font-size:27px;line-height:1.28;color:var(--text-primary)">一次登录<br>畅行工作区</h2>
+            <p style="margin:0;font-size:13px;line-height:1.65;color:var(--text-secondary);max-width:230px">密码、邮箱链接或通行密钥，选择你习惯的方式安全登入。</p>
+          </div>
+          <div style="position:relative">
+            <div style="display:flex;align-items:center;gap:9px;background:var(--bg-surface);border:1px solid var(--border);border-radius:12px;padding:10px 12px">
+              <span id="static-tenant-initial" class="font-serif" style="display:grid;place-items:center;width:30px;height:30px;flex-shrink:0;border-radius:8px;background:var(--accent-green);color:#fff;font-weight:600;font-size:15px">工</span>
+              <span style="display:flex;flex-direction:column;line-height:1.3;min-width:0">
+                <span id="static-continue-to" style="font-size:9px;letter-spacing:0.16em;text-transform:uppercase;color:var(--text-muted)">继续登录到</span>
+                <span id="static-tenant-name" style="font-size:13px;font-weight:600;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">工作区</span>
               </span>
-              <span style="display:flex;flex-direction:column;line-height:1">
-                <span class="font-serif" style="font-weight:600;font-size:21px;color:var(--text-primary);letter-spacing:0.3px">ma_hono</span>
-                <span style="margin-top:5px;font-size:9.5px;letter-spacing:0.28em;text-transform:uppercase;color:var(--text-muted)">身份认证</span>
-              </span>
-            </div>
-            <div style="position:relative">
-              <h2 class="font-serif" style="margin:0 0 12px;font-weight:600;font-size:27px;line-height:1.28;color:var(--text-primary)">一次登录<br>畅行工作区</h2>
-              <p style="margin:0;font-size:13px;line-height:1.65;color:var(--text-secondary);max-width:230px">密码、邮箱链接或通行密钥，选择你习惯的方式安全登入。</p>
-            </div>
-            <div style="position:relative">
-              <div style="display:flex;align-items:center;gap:9px;background:var(--bg-surface);border:1px solid var(--border);border-radius:12px;padding:10px 12px">
-                <span class="font-serif" style="display:grid;place-items:center;width:30px;height:30px;flex-shrink:0;border-radius:8px;background:var(--accent-green);color:#fff;font-weight:600;font-size:15px">工</span>
-                <span style="display:flex;flex-direction:column;line-height:1.3;min-width:0">
-                  <span style="font-size:9px;letter-spacing:0.16em;text-transform:uppercase;color:var(--text-muted)">继续登录到</span>
-                  <span style="font-size:13px;font-weight:600;color:var(--text-primary)">工作区</span>
-                </span>
-              </div>
             </div>
           </div>
-          <div style="flex:1;padding:44px;display:flex;flex-direction:column;background:#ffffff;min-width:0">
-            <div style="font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:var(--accent-orange);margin-bottom:10px">登录</div>
-            <h1 class="font-serif" style="margin:0 0 8px;font-weight:600;font-size:30px;color:var(--text-primary);letter-spacing:0.2px">欢迎回来</h1>
-            <p style="margin:0 0 24px;font-size:13.5px;line-height:1.6;color:var(--text-secondary)">选择一种方式登录以继续。</p>
+        </div>
+        <div id="form-panel" style="flex:1;padding:44px 44px;display:flex;flex-direction:column;background:#ffffff;min-width:0">
+          <div id="static-header">
+            <div id="static-eyebrow" style="font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:var(--accent-orange);margin-bottom:10px">登录</div>
+            <h1 id="static-h1" class="font-serif" style="margin:0 0 8px;font-weight:600;font-size:30px;color:var(--text-primary);letter-spacing:0.2px">欢迎回来</h1>
+            <p id="static-intro" style="margin:0 0 24px;font-size:13.5px;line-height:1.6;color:var(--text-secondary)">选择一种方式登录以继续。</p>
           </div>
+          <div id="root"></div>
         </div>
       </div>
     </div>
     <script>
-      if (!location.pathname.startsWith("/login")) {
-        document.getElementById("static-shell")?.remove();
-      }
+      (function () {
+        var path = location.pathname;
+        var embedded = false;
+        try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
+        var shell = document.getElementById("auth-shell");
+        var root = document.getElementById("root");
+        if (!path.startsWith("/login")) {
+          // 管理页：移除静态壳布局，#root 归还 body 由 React 全权渲染
+          shell.remove();
+          document.body.appendChild(root);
+          return;
+        }
+        if (embedded) {
+          // 嵌入模式（账户切换 iframe）：无品牌面板，紧凑 padding，小标题
+          document.getElementById("static-brand").remove();
+          shell.removeAttribute("class");
+          shell.style.padding = "0";
+          shell.style.minHeight = "0";
+          shell.style.display = "block";
+          var card = shell.firstElementChild;
+          card.style.border = "0";
+          card.style.boxShadow = "none";
+          card.style.borderRadius = "0";
+          card.style.minHeight = "0";
+          var panel = document.getElementById("form-panel");
+          panel.style.padding = "28px 28px 24px";
+          panel.style.background = "transparent";
+          document.getElementById("static-h1").style.fontSize = "24px";
+        }
+      })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
+</body>
 </html>
