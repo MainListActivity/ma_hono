@@ -881,7 +881,14 @@ export default function TenantLoginPage() {
             <p style={{ fontSize: "13.5px", lineHeight: 1.6, color: "var(--text-secondary)" }}>{copy[loadError]}</p>
           </div>
         ) : !info ? (
-          <div style={{ margin: "auto 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>{copy.loading}</div>
+          <>
+            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.18em", textTransform: "uppercase", color: "var(--accent-orange)", marginBottom: "10px" }}>
+              {isEmbedded ? copy.signInTo(tenantName) : copy.signIn}
+            </div>
+            <h1 className="font-serif" style={{ margin: "0 0 8px", fontWeight: 600, fontSize: isEmbedded ? "24px" : "30px", color: "var(--text-primary)", letterSpacing: "0.2px" }}>{copy.welcomeBack}</h1>
+            <p style={{ margin: "0 0 24px", fontSize: "13.5px", lineHeight: 1.6, color: "var(--text-secondary)" }}>{copy.chooseMethod}</p>
+            <div style={{ margin: "auto 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>{copy.loading}</div>
+          </>
         ) : magicLinkToken ? (
           <div style={{ margin: "auto 0" }}>
             <MagicLinkConsuming tenantSlug={tenantSlug!} token={magicLinkToken} />
