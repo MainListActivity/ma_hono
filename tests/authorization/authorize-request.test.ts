@@ -683,7 +683,7 @@ describe("worker entrypoint wiring", () => {
       // 接线经 Server-Timing 计时代理包装，对象身份不再相同；
       // 用委托行为断言验证注入的确实是 D1-backed 仓储。
       expect(createApp).toHaveBeenCalled();
-      const createAppOptions = createApp.mock.calls[0][0] as {
+      const createAppOptions = (createApp.mock.calls as unknown[][])[0][0] as {
         authorizationCodeRepository: { create: (...args: unknown[]) => unknown };
         loginChallengeRepository: { create: (...args: unknown[]) => unknown };
       };
