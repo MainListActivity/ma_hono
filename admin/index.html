@@ -4,10 +4,6 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MA 登录</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/noto-serif-sc-login.woff2">
-    <link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,200..800;1,200..800&family=Plus+Jakarta+Sans:wght@200..800&family=Noto+Serif+SC:wght@200..900&display=swap" rel="stylesheet">
   </head>
   <body>
     <!-- 持久化静态壳（D49 续）：品牌面板与「欢迎回来」标题是永久 DOM，React 只在 #root
@@ -18,10 +14,10 @@
         <div id="static-brand" class="auth-brand-panel" style="position:relative;width:330px;flex-shrink:0;padding:38px 34px;display:flex;flex-direction:column;justify-content:space-between;background:var(--brand-gradient);border-right:1px solid var(--border)">
           <div style="position:relative;display:flex;align-items:center;gap:11px">
             <span style="display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:#fff;box-shadow:0 2px 8px rgba(34,30,23,.10)">
-              <svg width="25" height="25" viewBox="0 0 64 64" fill="none"><path d="M14 53 Q32 49 50 53" stroke="#A88C68" stroke-width="2.4" stroke-linecap="round" fill="none"/><path d="M25 53 L25 27" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M25 39 C25 39 14 35 12 26 C18 26 25 32 25 39" fill="#6db87a"/><path d="M25 33 C25 33 35 29 37 20 C31 22 25 28 25 33" fill="#8DD49A"/><path d="M39 53 L39 30" stroke="#2f7a4c" stroke-width="3" stroke-linecap="round"/><path d="M39 41 C39 41 50 37 52 28 C46 28 39 34 39 41" fill="#6db87a"/><circle cx="25" cy="54" r="3.2" fill="#cc6b3a"/><circle cx="39" cy="54" r="3.2" fill="#cc6b3a"/></svg>
+              <svg width="25" height="25" viewBox="0 0 64 64" fill="none"><rect width="64" height="64" rx="15" fill="#f5c542"/><path d="M0 17.5 H64 M0 30.5 H64" stroke="#161513" stroke-opacity=".16" stroke-width="2" fill="none"/><g transform="translate(32 64) scale(1.32) translate(-32 -57)"><path fill="#161513" d="M20.5 57 C18.5 51 20 44.5 25.5 40.5 C26.6 39.7 27 38.6 26.6 37.4 C25.4 35.8 24.8 33.6 24.9 31 L25.6 20.6 Q25.9 19 27.2 19.9 L30.6 23.2 Q32 22.8 33.4 23.2 L36.8 19.9 Q38.1 19 38.4 20.6 L39.1 31 C39.2 33.6 38.6 35.8 37.4 37.4 C37 38.6 37.4 39.7 38.5 40.5 C44 44.5 45.5 51 43.5 57 Z"/></g></svg>
             </span>
             <span style="display:flex;flex-direction:column;line-height:1">
-              <span class="font-serif" style="font-weight:600;font-size:21px;color:var(--text-primary);letter-spacing:0.3px">ma_hono</span>
+              <span id="static-brand-name" class="font-serif" style="font-weight:600;font-size:21px;color:var(--text-primary);letter-spacing:0.3px">吉吉</span>
               <span style="margin-top:5px;font-size:9.5px;letter-spacing:0.28em;text-transform:uppercase;color:var(--text-muted)">身份认证</span>
             </span>
           </div>

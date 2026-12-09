@@ -63,18 +63,15 @@ export function PasskeyButtonIcon({ size = 18 }: IconProps) {
   );
 }
 
-// The ma_hono sprout brandmark.
+// 吉吉品牌猫（D57-B）：与营销站 JijiLogo glyph 同一图形——数据墙黄底 + 坐姿背影猫。
 export function BrandMark({ size = 25 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none">
-      <path d="M14 53 Q32 49 50 53" stroke="#A88C68" strokeWidth="2.4" strokeLinecap="round" fill="none" />
-      <path d="M25 53 L25 27" stroke="#2f7a4c" strokeWidth="3" strokeLinecap="round" />
-      <path d="M25 39 C25 39 14 35 12 26 C18 26 25 32 25 39" fill="#6db87a" />
-      <path d="M25 33 C25 33 35 29 37 20 C31 22 25 28 25 33" fill="#8DD49A" />
-      <path d="M39 53 L39 30" stroke="#2f7a4c" strokeWidth="3" strokeLinecap="round" />
-      <path d="M39 41 C39 41 50 37 52 28 C46 28 39 34 39 41" fill="#6db87a" />
-      <circle cx="25" cy="54" r="3.2" fill="#cc6b3a" />
-      <circle cx="39" cy="54" r="3.2" fill="#cc6b3a" />
+      <rect width="64" height="64" rx="15" fill="#f5c542" />
+      <path d="M0 17.5 H64 M0 30.5 H64" stroke="#161513" strokeOpacity=".16" strokeWidth="2" fill="none" />
+      <g transform="translate(32 64) scale(1.32) translate(-32 -57)">
+        <path fill="#161513" d="M20.5 57 C18.5 51 20 44.5 25.5 40.5 C26.6 39.7 27 38.6 26.6 37.4 C25.4 35.8 24.8 33.6 24.9 31 L25.6 20.6 Q25.9 19 27.2 19.9 L30.6 23.2 Q32 22.8 33.4 23.2 L36.8 19.9 Q38.1 19 38.4 20.6 L39.1 31 C39.2 33.6 38.6 35.8 37.4 37.4 C37 38.6 37.4 39.7 38.5 40.5 C44 44.5 45.5 51 43.5 57 Z" />
+      </g>
     </svg>
   );
 }

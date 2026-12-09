@@ -38,9 +38,9 @@
   --brand-gradient: linear-gradient(165deg, #e7f0e4 0%, #f3f1e7 58%, #fbfaf5 100%);
 
   /* Fonts */
-  --font-sans: 'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-serif: 'Spectral', 'Noto Serif SC Login', 'Noto Serif SC', serif;
-  --font-mono: 'Plus Jakarta Sans', sans-serif;
+  --font-sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-serif: 'Noto Serif SC Login', 'Songti SC', 'SimSun', 'Noto Serif CJK SC', Georgia, serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
 }
 
 * { box-sizing: border-box; }
