@@ -1,16 +1,18 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, lazy, Suspense, useContext, useState } from "react";
 import {
   BrowserRouter,
   Navigate,
   Route,
   Routes
 } from "react-router";
-import LoginPage from "./pages/LoginPage";
 import TenantLoginPage from "./pages/TenantLoginPage";
-import TenantsPage from "./pages/TenantsPage";
-import TenantUsersPage from "./pages/TenantUsersPage";
-import TenantClientsPage from "./pages/TenantClientsPage";
 import AuthGuard from "./components/AuthGuard";
+
+// 管理后台页面按路由懒加载：租户登录首屏不需要为这些大页面付解析/编译成本
+const LoginPage = lazy(() => import("./pages/LoginPage"));
+const TenantsPage = lazy(() => import("./pages/TenantsPage"));
+const TenantUsersPage = lazy(() => import("./pages/TenantUsersPage"));
+const TenantClientsPage = lazy(() => import("./pages/TenantClientsPage"));
 
 interface AuthContextValue {
   token: string | null;
@@ -42,12 +44,12 @@ export default function App() {
     <AuthContext.Provider value={{ token, setToken }}>
       <BrowserRouter>
         <Routes>
-          <Route path="/login" element={<LoginPage />} />
+          <Route path="/login" element={<Suspense fallback={null}><LoginPage /></Suspense>} />
           <Route path="/login/:tenant" element={<TenantLoginPage />} />
           <Route element={<AuthGuard />}>
-            <Route path="/tenants" element={<TenantsPage />} />
-            <Route path="/tenants/:tenantId/users" element={<TenantUsersPage />} />
-            <Route path="/tenants/:tenantId/clients" element={<TenantClientsPage />} />
+            <Route path="/tenants" element={<Suspense fallback={null}><TenantsPage /></Suspense>} />
+            <Route path="/tenants/:tenantId/users" element={<Suspense fallback={null}><TenantUsersPage /></Suspense>} />
+            <Route path="/tenants/:tenantId/clients" element={<Suspense fallback={null}><TenantClientsPage /></Suspense>} />
           </Route>
           <Route path="*" element={<Navigate to="/tenants" replace />} />
         </Routes>
