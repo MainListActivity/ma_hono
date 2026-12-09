@@ -172,6 +172,10 @@ export const createSetupApp = (db: D1Database) => {
         .bind("root_domain", rootDomain, now)
     ]);
 
+    // 平台配置缓存失效（isolate 内立即生效；跨 isolate 由 30s TTL 兜底）
+    const { invalidateCacheNamespace } = await import("../lib/metadata-cache");
+    invalidateCacheNamespace("platform-config", db);
+
     return c.redirect(`https://auth.${rootDomain}/`);
   });
 
