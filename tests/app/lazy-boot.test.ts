@@ -33,7 +33,7 @@ const buildChallenge = async (): Promise<{ challenge: LoginChallenge; token: str
       clientId: "client_app1",
       redirectUri: "https://app.example.test/callback",
       scope: "openid",
-      state: null,
+      state: "state123",
       codeChallenge: "challenge",
       codeChallengeMethod: "S256",
       nonce: null,
