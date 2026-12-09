@@ -58,18 +58,16 @@ export const cachedMetadataRead = <T>(
     return hit.value as Promise<T>;
   }
 
-  const value = loader();
-  store.set(key, {
-    expiresAt: now + TTL_MS,
-    value: value.catch((error: unknown) => {
-      // 失败不留缓存，下次重新加载
-      if (store.get(key)?.value !== undefined) {
-        store.delete(key);
-      }
-      throw error;
-    })
-  });
-  return value;
+  // 缓存与返回同一个 guard 化 Promise：失败时自清（仅当没被更新的条目替换），
+  // 且不存在无人 await 的派生 rejection。
+  const guarded = loader().catch((error: unknown) => {
+    if (store.get(key)?.value === guarded) {
+      store.delete(key);
+    }
+    throw error;
+  }) as Promise<T>;
+  store.set(key, { expiresAt: now + TTL_MS, value: guarded });
+  return guarded;
 };
 
 /**
