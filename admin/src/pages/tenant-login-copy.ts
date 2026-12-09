@@ -234,6 +234,8 @@ export const tenantLoginCopy = {
 export function tenantBrandCopy(language: UiLocale, tenantDisplayName?: string) {
   const copy = tenantLoginCopy[language];
   return {
+    // 对外产品品牌名（D57-B）：与营销站/应用一致，不再出现内部代号 ma_hono。
+    productBrand: language === "zh" ? "吉吉" : "Jiji",
     heading: copy.brandHeading,
     subheading: copy.brandSubheading,
     description: copy.brandDescription,
