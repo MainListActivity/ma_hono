@@ -2168,11 +2168,6 @@ export const createRuntimeRepositories = async (config: RuntimeConfig) => {
     keyRepository
   });
 
-  await ensureTenantSigningKeys({
-    signer,
-    tenantRepository
-  });
-
   const loginChallengeRepository = new D1LoginChallengeRepository(db);
 
   return {

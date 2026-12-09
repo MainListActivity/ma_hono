@@ -80,9 +80,6 @@ export default {
     const browserRedirect = browserAuthorizationRedirect(request, oidcHost, authDomain);
     if (browserRedirect) return browserRedirect;
 
-    const contentReaderPolicy = await timing.measure("cfg.content-policy", () =>
-      loadContentReaderIssuancePolicy(runtimeConfig.db)
-    );
     const rawRepositories = await createRuntimeRepositories(runtimeConfig);
     const repositories = Object.fromEntries(
       Object.entries(rawRepositories).map(([key, value]) => [
@@ -98,19 +95,21 @@ export default {
       timing
     );
 
-    let totpKeyObject = await timing.measure("r2.totp-key", () =>
-      runtimeConfig.keyMaterialBucket.get("totp-encryption-key")
-    );
-    if (totpKeyObject === null) {
-      const newKey = crypto.getRandomValues(new Uint8Array(32));
-      await timing.measure("r2.totp-key-init", () =>
-        runtimeConfig.keyMaterialBucket.put("totp-encryption-key", newKey.buffer)
-      );
-      totpKeyObject = await timing.measure("r2.totp-key-reget", () =>
+    const loadTotpEncryptionKey = async () => {
+      let totpKeyObject = await timing.measure("r2.totp-key", () =>
         runtimeConfig.keyMaterialBucket.get("totp-encryption-key")
       );
-    }
-    const totpEncryptionKey = new Uint8Array(await totpKeyObject!.arrayBuffer());
+      if (totpKeyObject === null) {
+        const newKey = crypto.getRandomValues(new Uint8Array(32));
+        await timing.measure("r2.totp-key-init", () =>
+          runtimeConfig.keyMaterialBucket.put("totp-encryption-key", newKey.buffer)
+        );
+        totpKeyObject = await timing.measure("r2.totp-key-reget", () =>
+          runtimeConfig.keyMaterialBucket.get("totp-encryption-key")
+        );
+      }
+      return new Uint8Array(await totpKeyObject!.arrayBuffer());
+    };
 
     const app = createApp({
       adminBootstrapPasswordHash: platformConfig.adminBootstrapPasswordHash,
@@ -180,7 +179,10 @@ export default {
           scopes: ["company.work"]
         }
       },
-      contentReaderPolicy,
+      contentReaderPolicy: () =>
+        timing.measure("cfg.content-policy", () =>
+          loadContentReaderIssuancePolicy(runtimeConfig.db)
+        ),
       oidcHost,
       browserSessionRepository,
       registrationAccessTokenRepository: repositories.registrationAccessTokenRepository,
@@ -191,7 +193,7 @@ export default {
       totpRepository: repositories.totpRepository,
       mfaPasskeyChallengeRepository: repositories.mfaPasskeyChallengeRepository,
       passkeyRepository: repositories.passkeyRepository,
-      totpEncryptionKey,
+      totpEncryptionKey: loadTotpEncryptionKey,
       userRepository: repositories.userRepository
     });
 
@@ -227,6 +229,13 @@ export default {
     await purgeExpiredTestUsers({
       auditRepository: repositories.auditRepository,
       purger: repositories.expiredUserPurger
+    });
+    // 签名密钥巡检挪到 cron：稳态下是空转，只为极端情况（如密钥材料丢失）兜底。
+    // 正常路径由租户创建时引导 + 签名时按需 ensure 覆盖。
+    const { ensureTenantSigningKeys } = await import("./adapters/db/drizzle/runtime");
+    await ensureTenantSigningKeys({
+      signer: repositories.signer,
+      tenantRepository: repositories.tenantRepository
     });
   }
 };

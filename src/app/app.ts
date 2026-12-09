@@ -503,14 +503,16 @@ export interface AppOptions {
   mfaPasskeyChallengeRepository: MfaPasskeyChallengeRepository;
   passkeyRepository?: PasskeyRepository;
   totpRepository: TotpRepository;
-  totpEncryptionKey: Uint8Array;
+  /** 直接给密钥（测试/内存模式）或惰性加载器（生产：仅 TOTP 端点按需加载，避免每请求 R2 往返）。 */
+  totpEncryptionKey: Uint8Array | (() => Promise<Uint8Array>);
   /** Optional test override for `hook`-source custom claim fetches. */
   claimHookFetcher?: ClaimHookFetcher;
   /**
    * Optional allowlist for content_reader credential issuance on `/scope`.
    * When omitted, content_reader requests are rejected with `invalid_scope`.
    */
-  contentReaderPolicy?: ContentReaderIssuancePolicy | null;
+  /** 直接给策略或惰性加载器（生产：仅 /scope 内容令牌路径按需加载）。 */
+  contentReaderPolicy?: ContentReaderIssuancePolicy | null | (() => Promise<ContentReaderIssuancePolicy | null>);
   /** OIDC protocol hostname, e.g. "o.maplayer.top". Used to resolve issuer context and build issuer URLs. */
   oidcHost: string;
   registrationAccessTokenRepository?: RegistrationAccessTokenRepository;
@@ -572,11 +574,26 @@ export const createApp = (options: AppOptions) => {
   const mfaPasskeyChallengeRepository = options.mfaPasskeyChallengeRepository;
   const passkeyRepository = options.passkeyRepository ?? new EmptyPasskeyRepository();
   const totpRepository = options.totpRepository;
-  const totpEncryptionKey = options.totpEncryptionKey;
+  const totpEncryptionKeyLoader = typeof options.totpEncryptionKey === "function"
+    ? options.totpEncryptionKey
+    : () => Promise.resolve(options.totpEncryptionKey as Uint8Array);
+  let totpEncryptionKeyPromise: Promise<Uint8Array> | null = null;
+  const resolveTotpEncryptionKey = () => {
+    totpEncryptionKeyPromise ??= totpEncryptionKeyLoader();
+    return totpEncryptionKeyPromise;
+  };
   const tenantRepository = options.tenantRepository ?? new EmptyTenantRepository();
   const userRepository = options.userRepository ?? new EmptyUserRepository();
   const claimHookFetcher = options.claimHookFetcher;
-  const contentReaderPolicy = options.contentReaderPolicy ?? null;
+  const rawContentReaderPolicy = options.contentReaderPolicy ?? null;
+  const contentReaderPolicyLoader = typeof rawContentReaderPolicy === "function"
+    ? rawContentReaderPolicy
+    : () => Promise.resolve(rawContentReaderPolicy);
+  let contentReaderPolicyPromise: Promise<ContentReaderIssuancePolicy | null> | null = null;
+  const resolveContentReaderPolicy = () => {
+    contentReaderPolicyPromise ??= contentReaderPolicyLoader();
+    return contentReaderPolicyPromise;
+  };
   const signer = options.signer;
   const registrationAccessTokenRepository =
     options.registrationAccessTokenRepository ?? new EmptyRegistrationAccessTokenRepository();
@@ -2556,7 +2573,7 @@ export const createApp = (options: AppOptions) => {
     );
     if (totpCred === null) return context.json({ error: "totp_not_enrolled" }, 400);
 
-    const secret = await decryptTotpSecret(totpCred.secretEncrypted, totpEncryptionKey);
+    const secret = await decryptTotpSecret(totpCred.secretEncrypted, await resolveTotpEncryptionKey());
     const result = await verifyTotpCode({ secret, code, lastUsedWindow: totpCred.lastUsedWindow });
 
     if (result.kind !== "valid") {
@@ -2781,7 +2798,7 @@ export const createApp = (options: AppOptions) => {
     }
 
     const rawSecret = generateTotpSecret();
-    const secretEncrypted = await encryptTotpSecret(rawSecret, totpEncryptionKey);
+    const secretEncrypted = await encryptTotpSecret(rawSecret, await resolveTotpEncryptionKey());
 
     await loginChallengeLookupRepository.setTotpEnrollmentSecret(challenge.id, secretEncrypted);
 
@@ -2824,7 +2841,7 @@ export const createApp = (options: AppOptions) => {
     }
 
     const secret = await decryptTotpSecret(
-      challenge.totpEnrollmentSecretEncrypted, totpEncryptionKey
+      challenge.totpEnrollmentSecretEncrypted, await resolveTotpEncryptionKey()
     );
     const result = await verifyTotpCode({ secret, code, lastUsedWindow: 0 });
 
@@ -3233,7 +3250,7 @@ export const createApp = (options: AppOptions) => {
     const result = await issueScopeToken({
       accessTokenClaimsRepository,
       clientRepository,
-      contentReaderPolicy,
+      contentReaderPolicy: await resolveContentReaderPolicy(),
       issuerContext,
       request: {
         authorizationHeader: context.req.header("authorization"),
@@ -4324,6 +4341,11 @@ export const createApp = (options: AppOptions) => {
       },
       occurredAt: new Date().toISOString()
     });
+
+    // 新租户即时引导签名密钥（替代原先每请求全量巡检；signer 缺省的测试环境跳过）
+    if (signer !== undefined) {
+      await signer.ensureActiveSigningKeyMaterial(tenantId);
+    }
 
     return context.json(
       {
