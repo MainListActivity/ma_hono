@@ -870,6 +870,8 @@ export default function TenantLoginPage() {
     if (continueTo) continueTo.textContent = brand.continueTo;
     const brandName = document.getElementById("static-brand-name");
     if (brandName) brandName.textContent = brand.productBrand;
+    const brandIdentity = document.getElementById("static-brand-identity");
+    if (brandIdentity) brandIdentity.textContent = brand.identity;
     const brandH2 = document.querySelector("#static-brand h2");
     if (brandH2) brandH2.innerHTML = `${brand.heading}<br>${brand.subheading}`;
     const brandDesc = document.querySelector("#static-brand div:nth-of-type(2) p");
