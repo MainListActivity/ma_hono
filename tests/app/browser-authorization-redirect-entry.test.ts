@@ -238,3 +238,31 @@ describe("instrumented env negative controls", () => {
     ]);
   });
 });
+
+describe("worker fetch entry: Server-Timing 门禁", () => {
+  it("默认（无开关）不输出 Server-Timing 分段明细", async () => {
+    const { env } = createInstrumentedEnv();
+
+    const response = await worker.fetch(
+      new Request("https://o.example.test/t/acme/jwks.json"),
+      env,
+      executionContext
+    );
+
+    expect(response.headers.get("server-timing")).toBeNull();
+  });
+
+  it("SERVER_TIMING_DETAIL=1 时输出分段明细", async () => {
+    const { env } = createInstrumentedEnv();
+    const envWithFlag = { ...env, SERVER_TIMING_DETAIL: "1" };
+
+    const response = await worker.fetch(
+      new Request("https://o.example.test/t/acme/jwks.json"),
+      envWithFlag,
+      executionContext
+    );
+
+    const header = response.headers.get("server-timing") ?? "";
+    expect(header).toContain("cfg.platform;dur=");
+  });
+});
