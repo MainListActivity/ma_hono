@@ -15,6 +15,7 @@ import {
 import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
+import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
 
 type RuntimeEnv = Record<string, unknown>;
 
@@ -68,7 +69,7 @@ export default {
     const timing = new RequestTiming();
     const runtimeConfig = readRuntimeConfig(env);
     const platformConfig = await timing.measure("cfg.platform", () =>
-      loadPlatformConfig(runtimeConfig.db)
+      cachedMetadataRead("platform-config", "singleton", () => loadPlatformConfig(runtimeConfig.db), runtimeConfig.db)
     );
 
     if (platformConfig === null) {
@@ -89,6 +90,35 @@ export default {
           : value
       ])
     ) as typeof rawRepositories;
+    // 公开非用户元数据缓存（护栏 3）：租户/客户端/认证策略元数据，30s TTL +
+    // isolate 内写后即失效；用户/会话/授权码相关仓储一律不经过此层。
+    if (typeof repositories.tenantRepository === "object" && repositories.tenantRepository !== null) {
+      repositories.tenantRepository = wrapWithMetadataCache(
+        repositories.tenantRepository,
+        "tenant-meta",
+        ["findById", "findBySlug", "findByCustomDomain", "list"],
+        runtimeConfig.db
+      );
+    }
+    if (typeof repositories.clientRepository === "object" && repositories.clientRepository !== null) {
+      repositories.clientRepository = wrapWithMetadataCache(
+        repositories.clientRepository,
+        "client-meta",
+        ["findByClientId", "findDbClientByTenantId", "listByTenantId"],
+        runtimeConfig.db
+      );
+    }
+    if (
+      typeof repositories.clientAuthMethodPolicyRepository === "object" &&
+      repositories.clientAuthMethodPolicyRepository !== null
+    ) {
+      repositories.clientAuthMethodPolicyRepository = wrapWithMetadataCache(
+        repositories.clientAuthMethodPolicyRepository,
+        "client-policy-meta",
+        ["findByClientId"],
+        runtimeConfig.db
+      );
+    }
     const browserSessionRepository = wrapWithTiming(
       createKvBrowserSessionRepository(runtimeConfig.userSessionsKv),
       "kv.session",
