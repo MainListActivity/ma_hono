@@ -29,7 +29,7 @@
   --brand-gradient: linear-gradient(165deg, #e7f0e4 0%, #f3f1e7 58%, #fbfaf5 100%);
 
   /* Fonts */
-  --font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', sans-serif;
+  --font-sans: 'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-serif: 'Spectral', 'Noto Serif SC', serif;
   --font-mono: 'Plus Jakarta Sans', sans-serif;
 }
