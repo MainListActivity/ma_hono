@@ -36,3 +36,6 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      - name: Dependency vulnerability gate
+        run: bash scripts/audit-dependencies.sh

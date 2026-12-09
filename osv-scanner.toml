@@ -1,0 +1,34 @@
+[[IgnoredVulns]]
+id = "GHSA-68fv-2mgg-jv7q"
+effectiveUntil = 2027-06-09
+reason = "source-map-js 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-6g55-p6wh-862q"
+effectiveUntil = 2027-06-09
+reason = "postcss 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-73wf-gq98-2v4g"
+effectiveUntil = 2027-06-09
+reason = "browserslist 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-c2c7-rcm5-vvqj"
+effectiveUntil = 2027-06-09
+reason = "picomatch 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-c83g-rgw3-j3cx"
+effectiveUntil = 2027-06-09
+reason = "browserslist 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-r28c-9q8g-f849"
+effectiveUntil = 2027-06-09
+reason = "postcss 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
+
+[[IgnoredVulns]]
+id = "GHSA-xwg4-73v4-xw9w"
+effectiveUntil = 2027-06-09
+reason = "nanoid 仅为构建期/测试链传递依赖（vite/postcss/wrangler 工具链），不进 Cloudflare Workers 运行包——生产运行时不可达。到期后重新核对能否随工具链升级清除。"
