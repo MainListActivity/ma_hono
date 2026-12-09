@@ -26,12 +26,12 @@
   --accent-green-deep: #266340;
   --accent-blue: #6db87a;    /* legacy name, remapped to soft green */
   --accent-amber: #cc6b3a;   /* warm orange */
-  --accent-orange: #cc6b3a;
+  --accent-orange: #b05a2e;
 
   /* Text */
   --text-primary: #221e17;
   --text-secondary: #5c5447;
-  --text-muted: #9a917f;
+  --text-muted: #6e675a;
   --text-dim: #b3aa97;
 
   /* Brand panel gradient */
