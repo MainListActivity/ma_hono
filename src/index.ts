@@ -242,8 +242,12 @@ export default {
 
     try {
       const response = await root.fetch(request, env, executionContext);
+      // 分段明细暴露内部结构（D1/R2/KV 分段名），默认不输出；
+      // 仅在显式诊断开关 SERVER_TIMING_DETAIL=1（wrangler dev / 排障）时出现。
+      const timingDetailEnabled =
+        (env as Record<string, unknown>).SERVER_TIMING_DETAIL === "1";
       const timingHeader = timing.headerValue();
-      if (timingHeader.length > 0) {
+      if (timingDetailEnabled && timingHeader.length > 0) {
         response.headers.append("Server-Timing", timingHeader);
       }
       return response;
