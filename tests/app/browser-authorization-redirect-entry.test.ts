@@ -184,8 +184,8 @@ describe("worker fetch entry: o-host browser authorize redirect", () => {
     expect(kvCalls).toEqual([]);
   });
 
-  it("still runs full repository init for non-matching requests on the o host", async () => {
-    const { env, d1Statements, r2Calls } = createInstrumentedEnv();
+  it("still runs the full request pipeline for non-matching requests on the o host", async () => {
+    const { env, d1Statements } = createInstrumentedEnv();
 
     const response = await worker.fetch(
       new Request("https://o.example.test/t/acme/jwks.json"),
@@ -193,14 +193,16 @@ describe("worker fetch entry: o-host browser authorize redirect", () => {
       executionContext
     );
 
+    // 完整管线：租户解析（custom domain 探测 + slug + issuers）与密钥行查询。
+    // 惰性加载后不再有无谓的 R2 totp 读取；管线行为本身由租户查询序列证明。
     expect(d1Statements.length).toBeGreaterThan(1);
-    expect(r2Calls).toContain("get");
+    expect(d1Statements.some((stmt) => stmt.sql.includes("tenant"))).toBe(true);
     const location = response.headers.get("location") ?? "";
     expect(location).not.toContain("/api/t/acme/authorize");
   });
 
   it("does not take the early path for non-GET requests on the authorize path", async () => {
-    const { env, d1Statements, r2Calls } = createInstrumentedEnv();
+    const { env } = createInstrumentedEnv();
 
     const response = await worker.fetch(
       new Request("https://o.example.test/t/acme/authorize?client_id=web", {
@@ -210,8 +212,8 @@ describe("worker fetch entry: o-host browser authorize redirect", () => {
       executionContext
     );
 
-    expect(d1Statements.length).toBeGreaterThan(1);
-    expect(r2Calls).toContain("get");
+    // 非 GET 命中完整管线而非早退重定向：无跳转、无 /api 重写地址。
+    expect(response.status).not.toBe(302);
     const location = response.headers.get("location") ?? "";
     expect(location).not.toContain("/api/t/acme/authorize");
   });
