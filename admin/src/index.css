@@ -1,3 +1,12 @@
+/* 登录首屏关键子集（93 字，可变字重完整保留）：衬线标题用它秒级交换，
+   不再等 4×65KiB 的 unicode-range 全量分块；子集外字符回退全量 webfont。 */
+@font-face {
+  font-family: 'Noto Serif SC Login';
+  src: url('/fonts/noto-serif-sc-login.woff2') format('woff2');
+  font-weight: 200 900;
+  font-display: swap;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -30,7 +39,7 @@
 
   /* Fonts */
   --font-sans: 'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-serif: 'Spectral', 'Noto Serif SC', serif;
+  --font-serif: 'Spectral', 'Noto Serif SC Login', 'Noto Serif SC', serif;
   --font-mono: 'Plus Jakarta Sans', sans-serif;
 }
 
