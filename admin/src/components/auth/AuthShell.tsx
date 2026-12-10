@@ -45,9 +45,9 @@ export const primaryButtonStyle = (disabled: boolean): React.CSSProperties => ({
   boxShadow: disabled ? "none" : "0 10px 22px -10px rgba(47,122,76,.6)"
 });
 
-export function FieldLabel({ children }: { children: ReactNode }) {
+export function FieldLabel({ children, htmlFor }: { children: ReactNode; htmlFor?: string }) {
   return (
-    <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "7px" }}>
+    <label htmlFor={htmlFor} style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "7px" }}>
       {children}
     </label>
   );

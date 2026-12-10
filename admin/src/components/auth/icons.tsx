@@ -9,7 +9,7 @@ const base = (size: number, color: string) => ({
 
 export function MailIcon({ size = 16, color = "var(--text-muted)" }: IconProps) {
   return (
-    <svg {...base(size, color)}>
+    <svg aria-hidden="true" focusable="false" {...base(size, color)}>
       <rect x="3" y="5" width="18" height="14" rx="2" />
       <path d="m3 7 9 6 9-6" />
     </svg>
@@ -18,7 +18,7 @@ export function MailIcon({ size = 16, color = "var(--text-muted)" }: IconProps) 
 
 export function LockIcon({ size = 16, color = "var(--text-muted)" }: IconProps) {
   return (
-    <svg {...base(size, color)}>
+    <svg aria-hidden="true" focusable="false" {...base(size, color)}>
       <rect x="4" y="11" width="16" height="9" rx="2" />
       <path d="M8 11V7a4 4 0 0 1 8 0v4" />
     </svg>
@@ -27,7 +27,7 @@ export function LockIcon({ size = 16, color = "var(--text-muted)" }: IconProps) 
 
 export function UserIcon({ size = 16, color = "var(--text-muted)" }: IconProps) {
   return (
-    <svg {...base(size, color)}>
+    <svg aria-hidden="true" focusable="false" {...base(size, color)}>
       <circle cx="12" cy="8" r="4" />
       <path d="M5.5 20a7 7 0 0 1 13 0" />
     </svg>
@@ -36,7 +36,7 @@ export function UserIcon({ size = 16, color = "var(--text-muted)" }: IconProps) 
 
 export function PasskeyIcon({ size = 30, color = "var(--accent-green)" }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color}
+    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color}
       strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
       <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
       <path d="M14 13.12c0 2.38 0 6.38-1 8.88" />
@@ -53,7 +53,7 @@ export function PasskeyIcon({ size = 30, color = "var(--accent-green)" }: IconPr
 
 export function PasskeyButtonIcon({ size = 18 }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="#fff"
+    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="#fff"
       strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
       <path d="M2 12a10 10 0 0 1 18-6" />
@@ -66,7 +66,7 @@ export function PasskeyButtonIcon({ size = 18 }: IconProps) {
 // 吉吉品牌猫（D57-B）：与营销站 JijiLogo glyph 同一图形——数据墙黄底 + 坐姿背影猫。
 export function BrandMark({ size = 25 }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 64 64" fill="none">
+    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 64 64" fill="none">
       <rect width="64" height="64" rx="15" fill="#f5c542" />
       <path d="M0 17.5 H64 M0 30.5 H64" stroke="#161513" strokeOpacity=".16" strokeWidth="2" fill="none" />
       <g transform="translate(32 64) scale(1.32) translate(-32 -57)">
@@ -79,7 +79,7 @@ export function BrandMark({ size = 25 }: IconProps) {
 // Decorative sprout used as the floating ambient mark behind the brand panel.
 export function SproutDecor({ size = 220 }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 64 64" fill="none">
+    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 64 64" fill="none">
       <path d="M25 53 L25 27" stroke="#2f7a4c" strokeWidth="3" strokeLinecap="round" />
       <path d="M25 39 C25 39 14 35 12 26 C18 26 25 32 25 39" fill="#6db87a" />
       <path d="M25 33 C25 33 35 29 37 20 C31 22 25 28 25 33" fill="#8DD49A" />
