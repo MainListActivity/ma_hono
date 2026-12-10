@@ -83,7 +83,8 @@ function passkeyCeremonyErrorMessage(err: unknown, fallback: string, canceled: s
 
 function ErrorBanner({ message }: { message: string }) {
   return (
-    <div style={{
+    // role=alert：错误是提交后动态出现的，屏幕阅读器需要即时播报（WCAG 4.1.3 状态消息）
+    <div role="alert" style={{
       marginBottom: "18px", padding: "10px 12px", borderRadius: "10px",
       border: "1px solid rgba(204,107,58,0.35)", background: "rgba(204,107,58,0.07)"
     }}>
