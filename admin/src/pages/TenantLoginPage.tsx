@@ -193,28 +193,28 @@ function RegisterForm({
   return (
     <form onSubmit={handleSubmit}>
       {error && <ErrorBanner message={error} />}
-      <FieldLabel>{copy.emailAddress}</FieldLabel>
+      <FieldLabel htmlFor="tlf-email">{copy.emailAddress}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "16px" }}>
         <span style={iconSpanStyle}><MailIcon /></span>
-        <input type="email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email"
+        <input id="tlf-email" type="email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email"
           placeholder="alice@example.com" style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
       </div>
-      <FieldLabel>{copy.optionalUsername}</FieldLabel>
+      <FieldLabel htmlFor="tlf-username-opt">{copy.optionalUsername}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "16px" }}>
         <span style={iconSpanStyle}><UserIcon /></span>
-        <input type="text" value={username} onChange={e => setUsername(e.target.value)} autoComplete="username"
+        <input id="tlf-username-opt" type="text" value={username} onChange={e => setUsername(e.target.value)} autoComplete="username"
           style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
       </div>
-      <FieldLabel>{copy.password}</FieldLabel>
+      <FieldLabel htmlFor="tlf-password-reg">{copy.password}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "16px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
-        <input type="password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete="new-password"
+        <input id="tlf-password-reg" type="password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete="new-password"
           placeholder="••••••••••" style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
       </div>
-      <FieldLabel>{copy.confirmPassword}</FieldLabel>
+      <FieldLabel htmlFor="tlf-password-confirm">{copy.confirmPassword}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
-        <input type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} required autoComplete="new-password"
+        <input id="tlf-password-confirm" type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} required autoComplete="new-password"
           placeholder="••••••••••" style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
       </div>
       <button type="submit" disabled={loading} style={primaryButtonStyle(loading)} onMouseEnter={hoverPrimary} onMouseLeave={unhoverPrimary}>
@@ -302,21 +302,23 @@ function PasswordForm({
   return (
     <form onSubmit={handleSubmit}>
       {error && <ErrorBanner message={error} />}
-      <FieldLabel>{copy.usernameOrEmail}</FieldLabel>
+      <FieldLabel htmlFor="tlf-username">{copy.usernameOrEmail}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "18px" }}>
         <span style={iconSpanStyle}><UserIcon /></span>
         <input
+          id="tlf-username"
           type="text" value={username} onChange={e => setUsername(e.target.value)} required autoComplete="username"
           placeholder="alice@example.com" style={inputStyle} onFocus={focusInput} onBlur={blurInput}
         />
       </div>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "7px" }}>
-        <label style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)" }}>{copy.password}</label>
+        <label htmlFor="tlf-password-login" style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)" }}>{copy.password}</label>
         <a href="#" style={linkStyle as React.CSSProperties}>{copy.forgotPassword}</a>
       </div>
       <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
         <input
+          id="tlf-password-login"
           type={showPw ? "text" : "password"} value={password} onChange={e => setPassword(e.target.value)} required autoComplete="current-password"
           placeholder="••••••••••" style={{ ...inputStyle, paddingRight: "64px" }} onFocus={focusInput} onBlur={blurInput}
         />
@@ -379,10 +381,11 @@ function MagicLinkForm({
   return (
     <form onSubmit={handleSubmit}>
       {error && <ErrorBanner message={error} />}
-      <FieldLabel>{copy.emailAddress}</FieldLabel>
+      <FieldLabel htmlFor="tlf-magic-email">{copy.emailAddress}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "18px" }}>
         <span style={iconSpanStyle}><MailIcon /></span>
         <input
+          id="tlf-magic-email"
           type="email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email"
           placeholder="alice@example.com" style={inputStyle} onFocus={focusInput} onBlur={blurInput}
         />
@@ -567,10 +570,10 @@ function MfaTotpVerifyView({
     <form onSubmit={handleVerify}>
       <Eyebrow>{copy.twoStepVerification}</Eyebrow>
       {error && <ErrorBanner message={error} />}
-      <FieldLabel>{copy.authenticatorCode}</FieldLabel>
+      <FieldLabel htmlFor="tlf-otp">{copy.authenticatorCode}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
-        <input type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}
+        <input id="tlf-otp" type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}
           value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ""))}
           required autoComplete="one-time-code" placeholder="000000"
           style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
@@ -715,10 +718,10 @@ function MfaEnrollTotpView({
       <p style={{ fontSize: "13px", lineHeight: 1.6, color: "var(--text-secondary)", marginBottom: "16px" }}>
         {copy.confirmSetupDescription}
       </p>
-      <FieldLabel>{copy.confirmCode}</FieldLabel>
+      <FieldLabel htmlFor="tlf-otp-confirm">{copy.confirmCode}</FieldLabel>
       <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
-        <input type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}
+        <input id="tlf-otp-confirm" type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}
           value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ""))}
           required autoComplete="one-time-code" placeholder="000000"
           style={inputStyle} onFocus={focusInput} onBlur={blurInput} />
