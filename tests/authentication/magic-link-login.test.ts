@@ -7,6 +7,7 @@ import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tena
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryUserSessionRepository } from "../../src/adapters/db/memory/memory-user-session-repository";
 import { MemoryMagicLinkRepository } from "../../src/adapters/db/memory/memory-magic-link-repository";
+import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sender";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { createApp } from "../../src/app/app";
@@ -194,6 +195,16 @@ const buildUserRepository = () =>
     ]
   });
 
+
+const tokenFromLastEmail = (emailSender: MemoryEmailSender): string => {
+  const message = emailSender.lastMessage();
+  expect(message).toBeDefined();
+  const link = new URL(message!.text.match(/https?:\/\/\S+/)![0]);
+  const token = link.searchParams.get("token");
+  expect(typeof token).toBe("string");
+  return token!;
+};
+
 describe("magic link login", () => {
   it("existing tenant user can request a magic link", async () => {
     const loginChallengeToken = "challenge-magic-link-request";
@@ -201,6 +212,7 @@ describe("magic link login", () => {
       await buildChallenge({ token: loginChallengeToken })
     ]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const auditRepository = new MemoryAuditRepository();
     const app = createApp({
       auditRepository,
@@ -209,6 +221,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -231,9 +244,12 @@ describe("magic link login", () => {
     });
 
     expect(response.status).toBe(200);
-    const body = await response.json() as { magic_link_token: string };
-    expect(typeof body.magic_link_token).toBe("string");
-    expect(body.magic_link_token.length).toBeGreaterThan(0);
+    const body = await response.json() as { delivered?: boolean; magic_link_token?: string };
+    expect(body.delivered).toBe(true);
+    expect(body.magic_link_token).toBeUndefined();
+    const sentMessage = emailSender.lastMessage();
+    expect(sentMessage).toBeDefined();
+    expect(sentMessage!.to).toBe("alice@acme.test");
     expect(magicLinkRepository.listTokens()).toHaveLength(1);
     expect(auditRepository.listEvents().map((e) => e.eventType)).toContain(
       "user.magic_link.requested"
@@ -246,6 +262,7 @@ describe("magic link login", () => {
       await buildChallenge({ token: loginChallengeToken })
     ]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
     const sessionRepository = new MemoryUserSessionRepository();
     const auditRepository = new MemoryAuditRepository();
@@ -256,6 +273,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -281,7 +299,7 @@ describe("magic link login", () => {
       }
     );
     expect(requestResponse.status).toBe(200);
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as { magic_link_token: string };
+    const magicLinkToken = tokenFromLastEmail(emailSender);
 
     // Consume magic link
     const consumeResponse = await app.request(
@@ -312,6 +330,7 @@ describe("magic link login", () => {
     const challenge = await buildChallenge({ token: loginChallengeToken });
     const loginChallengeRepository = new TestLoginChallengeRepository([challenge]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
     const sessionRepository = new MemoryUserSessionRepository();
     const app = createApp({
@@ -321,6 +340,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -345,9 +365,7 @@ describe("magic link login", () => {
       }
     );
     expect(requestResponse.status).toBe(200);
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as {
-      magic_link_token: string;
-    };
+    const magicLinkToken = tokenFromLastEmail(emailSender);
     challenge.expiresAt = new Date(Date.now() - 1_000).toISOString();
 
     const consumeResponse = await app.request(
@@ -370,6 +388,7 @@ describe("magic link login", () => {
       await buildChallenge({ token: loginChallengeToken })
     ]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const auditRepository = new MemoryAuditRepository();
     const app = createApp({
       auditRepository,
@@ -378,6 +397,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -402,7 +422,7 @@ describe("magic link login", () => {
         method: "POST"
       }
     );
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as { magic_link_token: string };
+    const magicLinkToken = tokenFromLastEmail(emailSender);
 
     // Expire the token manually
     const tokenRecord = magicLinkRepository.listTokens()[0];
@@ -429,6 +449,7 @@ describe("magic link login", () => {
       await buildChallenge({ token: loginChallengeToken })
     ]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const app = createApp({
       auditRepository: new MemoryAuditRepository(),
       authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
@@ -436,6 +457,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -459,7 +481,7 @@ describe("magic link login", () => {
         method: "POST"
       }
     );
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as { magic_link_token: string };
+    const magicLinkToken = tokenFromLastEmail(emailSender);
 
     const firstConsume = await app.request(
       "https://idp.example.test/login/acme/magic-link/consume",
@@ -551,6 +573,7 @@ describe("magic link login", () => {
       await buildChallenge({ token: loginChallengeToken })
     ]);
     const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
     const auditRepository = new MemoryAuditRepository();
     const app = createApp({
       auditRepository,
@@ -559,6 +582,7 @@ describe("magic link login", () => {
       clientRepository: new MemoryClientRepository(clients),
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
+      emailSender,
       magicLinkRepository,
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
@@ -583,7 +607,7 @@ describe("magic link login", () => {
       }
     );
     expect(requestResponse.status).toBe(200);
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as { magic_link_token: string };
+    const magicLinkToken = tokenFromLastEmail(emailSender);
 
     await app.request("https://idp.example.test/login/acme/magic-link/consume", {
       body: new URLSearchParams({ token: magicLinkToken }),
@@ -594,5 +618,101 @@ describe("magic link login", () => {
     const eventTypes = auditRepository.listEvents().map((e) => e.eventType);
     expect(eventTypes).toContain("user.magic_link.requested");
     expect(eventTypes).toContain("user.magic_link.consumed");
+  });
+});
+
+describe("magic link fail-closed without email delivery", () => {
+  const buildAppNoSender = async (loginChallengeToken: string) => {
+    const loginChallengeRepository = new TestLoginChallengeRepository([
+      await buildChallenge({ token: loginChallengeToken })
+    ]);
+    const magicLinkRepository = new MemoryMagicLinkRepository();
+    const auditRepository = new MemoryAuditRepository();
+    const app = createApp({
+      auditRepository,
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      browserSessionRepository: new MemoryUserSessionRepository(),
+      clientRepository: new MemoryClientRepository(clients),
+      loginChallengeLookupRepository: loginChallengeRepository,
+      loginChallengeRepository,
+      magicLinkRepository,
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(7),
+      userRepository: buildUserRepository()
+    });
+    return { app, magicLinkRepository };
+  };
+
+  it("request is rejected and never returns a token when no email sender is configured", async () => {
+    const loginChallengeToken = "challenge-no-sender";
+    const { app, magicLinkRepository } = await buildAppNoSender(loginChallengeToken);
+
+    const response = await app.request("https://idp.example.test/login/acme/magic-link/request", {
+      body: new URLSearchParams({
+        email: "alice@acme.test",
+        login_challenge: loginChallengeToken
+      }),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      method: "POST"
+    });
+
+    expect(response.status).toBe(503);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body.error).toBe("email_delivery_unavailable");
+    expect(body.magic_link_token).toBeUndefined();
+    expect(magicLinkRepository.listTokens()).toHaveLength(0);
+  });
+
+  it("delivered flow does not expose the token in any response body", async () => {
+    const loginChallengeToken = "challenge-no-token-leak";
+    const loginChallengeRepository = new TestLoginChallengeRepository([
+      await buildChallenge({ token: loginChallengeToken })
+    ]);
+    const magicLinkRepository = new MemoryMagicLinkRepository();
+    const emailSender = new MemoryEmailSender();
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      browserSessionRepository: new MemoryUserSessionRepository(),
+      clientRepository: new MemoryClientRepository(clients),
+      emailSender,
+      loginChallengeLookupRepository: loginChallengeRepository,
+      loginChallengeRepository,
+      magicLinkRepository,
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(7),
+      userRepository: buildUserRepository()
+    });
+
+    const response = await app.request("https://idp.example.test/login/acme/magic-link/request", {
+      body: new URLSearchParams({
+        email: "alice@acme.test",
+        login_challenge: loginChallengeToken
+      }),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      method: "POST"
+    });
+
+    expect(response.status).toBe(200);
+    const rawBody = await response.text();
+    const sentMessage = emailSender.lastMessage()!;
+    const link = new URL(sentMessage.text.match(/https?:\/\/\S+/)![0]);
+    const token = link.searchParams.get("token")!;
+    expect(token.length).toBeGreaterThan(0);
+    // 响应体绝不含 token 或其片段
+    expect(rawBody).not.toContain(token);
+    expect(JSON.parse(rawBody)).toEqual({ delivered: true });
   });
 });

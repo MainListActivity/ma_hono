@@ -6,6 +6,7 @@ import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tena
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
+import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sender";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { createApp } from "../../src/app/app";
@@ -28,7 +29,7 @@ const acmeTenant: Tenant = {
   ]
 };
 
-const makeApp = (tenantList: Tenant[] = []) => {
+const makeApp = (tenantList: Tenant[] = [], options: { withEmailSender?: boolean } = { withEmailSender: true }) => {
   const tenantRepository = new MemoryTenantRepository(tenantList);
   const userRepository = new MemoryUserRepository({ users: [] });
   const clientRepository = new MemoryClientRepository();
@@ -50,6 +51,7 @@ const makeApp = (tenantList: Tenant[] = []) => {
       userRepository,
       clientRepository,
       clientAuthMethodPolicyRepository,
+      ...(options.withEmailSender === false ? {} : { emailSender: new MemoryEmailSender() }),
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -275,5 +277,80 @@ describe("PATCH /admin/tenants/:tenantId/clients/:clientId/auth-method-policy", 
         wechat: { token_ttl_seconds: 3600 }
       }
     });
+  });
+});
+
+describe("magic_link fail-closed config validation", () => {
+  it("rejects enabling magic_link when the deployment has no email delivery", async () => {
+    const { app, clientRepository } = makeApp([acmeTenant], { withEmailSender: false });
+    const token = await loginAs(app);
+
+    await clientRepository.create({
+      id: "client_no_delivery",
+      tenantId: "tenant_acme",
+      clientId: "no-delivery-client",
+      clientName: "No Delivery Client",
+      applicationType: "web",
+      grantTypes: ["authorization_code"],
+      redirectUris: ["https://app.example.test/callback"],
+      responseTypes: ["code"],
+      tokenEndpointAuthMethod: "none",
+      clientSecretHash: null,
+      trustLevel: "first_party_trusted",
+      consentPolicy: "skip",
+      clientProfile: "web",
+      accessTokenAudience: null
+    });
+
+    const patchRes = await app.request(
+      "https://idp.example.test/admin/tenants/tenant_acme/clients/no-delivery-client/auth-method-policy",
+      {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ magic_link: { enabled: true } })
+      }
+    );
+
+    expect(patchRes.status).toBe(422);
+    expect(await patchRes.json()).toEqual({ error: "magic_link_requires_email_delivery" });
+  });
+
+  it("accepts enabling magic_link when email delivery is configured", async () => {
+    const { app, clientRepository } = makeApp([acmeTenant]);
+    const token = await loginAs(app);
+
+    await clientRepository.create({
+      id: "client_with_delivery",
+      tenantId: "tenant_acme",
+      clientId: "with-delivery-client",
+      clientName: "With Delivery Client",
+      applicationType: "web",
+      grantTypes: ["authorization_code"],
+      redirectUris: ["https://app.example.test/callback"],
+      responseTypes: ["code"],
+      tokenEndpointAuthMethod: "none",
+      clientSecretHash: null,
+      trustLevel: "first_party_trusted",
+      consentPolicy: "skip",
+      clientProfile: "web",
+      accessTokenAudience: null
+    });
+
+    const patchRes = await app.request(
+      "https://idp.example.test/admin/tenants/tenant_acme/clients/with-delivery-client/auth-method-policy",
+      {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ magic_link: { enabled: true } })
+      }
+    );
+
+    expect(patchRes.status).toBe(200);
   });
 });
