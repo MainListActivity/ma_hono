@@ -228,6 +228,7 @@ describe("agent accounts never sign in as a person", () => {
 
     const agentResult = await requestMagicLink({
       email: "mail-agent@ck.test",
+      emailDeliveryAvailable: true,
       issuer,
       loginChallengeRepository: challengeRepositoryFor(challenge),
       loginChallengeToken: token,
@@ -239,6 +240,7 @@ describe("agent accounts never sign in as a person", () => {
 
     const humanResult = await requestMagicLink({
       email: "mail-human@ck.test",
+      emailDeliveryAvailable: true,
       issuer,
       loginChallengeRepository: challengeRepositoryFor(challenge),
       loginChallengeToken: token,

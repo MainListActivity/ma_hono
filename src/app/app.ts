@@ -16,6 +16,8 @@ import {
 } from "./activation-page";
 import { authenticateWithPassword } from "../adapters/auth/local-auth/password-auth-service";
 import { consumeMagicLink, requestMagicLink } from "../adapters/auth/local-auth/magic-link-service";
+import { renderMagicLinkEmail } from "../domain/messaging/email-templates";
+import type { EmailLocale, EmailSender } from "../domain/messaging/types";
 import { decryptTotpSecret, encryptTotpSecret } from "../adapters/auth/totp/totp-crypto";
 import {
   mfaPasskeyFinishPayloadSchema,
@@ -490,6 +492,8 @@ export interface AppOptions {
   loginChallengeLookupRepository?: AuthenticationLoginChallengeRepository;
   loginChallengeRepository?: LoginChallengeRepository;
   magicLinkRepository?: MagicLinkRepository;
+  /** 邮件投递适配层。缺省 = 无邮件通道：magic_link fail-closed（请求拒绝、配置校验拒绝启用）。 */
+  emailSender?: EmailSender;
   managementApiToken: string;
   /** Public protected-resource URI for the operations MCP, when enabled. */
   mcpResource?: string;
@@ -551,6 +555,7 @@ export const createApp = (options: AppOptions) => {
   const loginChallengeRepository =
     options.loginChallengeRepository ?? new EmptyLoginChallengeRepository();
   const magicLinkRepository = options.magicLinkRepository ?? new EmptyMagicLinkRepository();
+  const emailSender = options.emailSender;
   const managementApiToken = options.managementApiToken;
   const mcpResourcePolicy: ManagedResourcePolicy | null =
     options.mcpResource === undefined
@@ -1847,6 +1852,7 @@ export const createApp = (options: AppOptions) => {
 
     const result = await requestMagicLink({
       email: String(formData.get("email") ?? ""),
+      emailDeliveryAvailable: emailSender !== undefined,
       issuer: issuerContext.issuer,
       loginChallengeRepository: loginChallengeLookupRepository,
       loginChallengeToken: String(formData.get("login_challenge") ?? ""),
@@ -1859,10 +1865,32 @@ export const createApp = (options: AppOptions) => {
       if (result.reason === "magic_link_login_disabled") {
         return context.json({ error: "magic_link_login_disabled" }, 403);
       }
+      if (result.reason === "email_delivery_unavailable") {
+        return context.json({ error: "email_delivery_unavailable" }, 503);
+      }
 
       // For user_not_found and invalid_login_challenge we return 400 to avoid leaking info
       return context.json({ error: "invalid_request" }, 400);
     }
+
+    const uiLocales = String(formData.get("ui_locales") ?? "");
+    const acceptLanguage = context.req.header("accept-language") ?? "";
+    const emailLocale: EmailLocale = uiLocales.startsWith("en") || (!uiLocales && acceptLanguage.toLowerCase().startsWith("en"))
+      ? "en"
+      : "zh";
+    const magicLinkUrl = new URL(`https://auth.${authDomain}/login/${issuerContext.tenant.slug}`);
+    magicLinkUrl.searchParams.set("login_challenge", String(formData.get("login_challenge") ?? ""));
+    magicLinkUrl.searchParams.set("token", result.token);
+    const rendered = renderMagicLinkEmail({
+      locale: emailLocale,
+      link: magicLinkUrl.toString(),
+      tenantDisplayName: issuerContext.tenant.displayName,
+      expiresMinutes: 15
+    });
+    if (emailSender === undefined) {
+      return context.json({ error: "email_delivery_unavailable" }, 503);
+    }
+    await emailSender.send({ to: String(formData.get("email") ?? "").trim(), ...rendered });
 
     await recordAuditEventBestEffort({
       actorType: "end_user",
@@ -1874,7 +1902,7 @@ export const createApp = (options: AppOptions) => {
       payload: { client_id: result.challenge.clientId }
     });
 
-    return context.json({ magic_link_token: result.token }, 200);
+    return context.json({ delivered: true }, 200);
   };
 
   const handleMagicLinkConsume = async (context: Context) => {
@@ -3641,7 +3669,7 @@ export const createApp = (options: AppOptions) => {
         await clientAuthMethodPolicyRepository.create({
           ...defaults,
           password: { ...defaults.password, enabled: true, allowRegistration: false },
-          emailMagicLink: { ...defaults.emailMagicLink, enabled: true, allowRegistration: false },
+          emailMagicLink: { ...defaults.emailMagicLink, enabled: emailSender !== undefined, allowRegistration: false },
           passkey: { ...defaults.passkey, enabled: true, allowRegistration: false }
         });
         await registrationAccessTokenRepository.store({
@@ -5016,6 +5044,11 @@ export const createApp = (options: AppOptions) => {
       },
       mfaRequired: typeof body.mfa_required === "boolean" ? body.mfa_required : existing.mfaRequired
     };
+
+    // Fail-closed：部署没有邮件投递通道时不允许启用 magic_link。
+    if (merged.emailMagicLink.enabled && emailSender === undefined) {
+      return context.json({ error: "magic_link_requires_email_delivery" }, 422);
+    }
 
     if (existingOrNull === null) {
       await clientAuthMethodPolicyRepository.create(merged);

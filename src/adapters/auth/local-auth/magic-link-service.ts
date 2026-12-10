@@ -16,7 +16,11 @@ export type MagicLinkRequestResult =
     }
   | {
       kind: "rejected";
-      reason: "magic_link_login_disabled" | "user_not_found" | "invalid_login_challenge";
+      reason:
+        | "magic_link_login_disabled"
+        | "email_delivery_unavailable"
+        | "user_not_found"
+        | "invalid_login_challenge";
     };
 
 export type MagicLinkConsumeResult =
@@ -32,6 +36,7 @@ export type MagicLinkConsumeResult =
 
 export const requestMagicLink = async ({
   email,
+  emailDeliveryAvailable = false,
   issuer,
   loginChallengeRepository,
   loginChallengeToken,
@@ -41,6 +46,8 @@ export const requestMagicLink = async ({
   userRepository
 }: {
   email: string;
+  /** 部署是否配置了邮件投递通道；false 时 fail-closed，永不签发 token。 */
+  emailDeliveryAvailable?: boolean;
   issuer: string;
   loginChallengeRepository: AuthenticationLoginChallengeRepository;
   loginChallengeToken: string;
@@ -53,6 +60,10 @@ export const requestMagicLink = async ({
 
   if (policy !== null && !policy.emailMagicLink.enabled) {
     return { kind: "rejected", reason: "magic_link_login_disabled" };
+  }
+
+  if (!emailDeliveryAvailable) {
+    return { kind: "rejected", reason: "email_delivery_unavailable" };
   }
 
   const normalizedChallengeToken = loginChallengeToken.trim();

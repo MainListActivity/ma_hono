@@ -9,6 +9,7 @@ import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-r
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
 import { createApp } from "../../src/app/app";
+import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sender";
 import type { AuditRepository } from "../../src/domain/audit/repository";
 import type { RegistrationAccessTokenRecord, RegistrationAccessTokenRepository } from "../../src/domain/clients/registration-access-token-repository";
 
@@ -593,6 +594,7 @@ describe("Dynamic Client Registration", () => {
     const app = createApp({
       clientRepository,
       clientAuthMethodPolicyRepository: policies,
+      emailSender: new MemoryEmailSender(),
       registrationAccessTokenRepository: new MemoryRegistrationAccessTokenRepository(),
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],

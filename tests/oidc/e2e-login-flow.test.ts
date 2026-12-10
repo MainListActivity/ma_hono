@@ -13,6 +13,7 @@ import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
 import { MemoryMagicLinkRepository } from "../../src/adapters/db/memory/memory-magic-link-repository";
+import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sender";
 import { MemoryPasskeyRepository } from "../../src/adapters/db/memory/memory-passkey-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
@@ -238,6 +239,7 @@ interface AppFixture {
   app: ReturnType<typeof createApp>;
   loginChallengeRepository: TestLoginChallengeRepository;
   authorizationCodeRepository: MemoryAuthorizationCodeRepository;
+  emailSender: MemoryEmailSender;
   magicLinkRepository: MemoryMagicLinkRepository;
   passkeyRepository: MemoryPasskeyRepository;
   sessionRepository: MemoryUserSessionRepository;
@@ -253,6 +255,7 @@ const buildApp = async (
   const loginChallengeRepository = new TestLoginChallengeRepository();
   const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
   const magicLinkRepository = new MemoryMagicLinkRepository();
+  const emailSender = new MemoryEmailSender();
   const passkeyRepository = new MemoryPasskeyRepository();
   const sessionRepository = new MemoryUserSessionRepository();
   const auditRepository = new MemoryAuditRepository();
@@ -278,6 +281,7 @@ const buildApp = async (
     clientRepository: new MemoryClientRepository(await buildClients()),
     loginChallengeLookupRepository: loginChallengeRepository,
     loginChallengeRepository,
+    emailSender,
     magicLinkRepository,
     passkeyRepository,
     adminBootstrapPasswordHash: "",
@@ -296,6 +300,7 @@ const buildApp = async (
     app,
     loginChallengeRepository,
     authorizationCodeRepository,
+    emailSender,
     magicLinkRepository,
     passkeyRepository,
     sessionRepository,
@@ -423,7 +428,7 @@ describe("end-to-end login flows", () => {
   });
 
   it("custom-domain issuer: magic-link login → code → token exchange", async () => {
-    const { app, material } = await buildApp();
+    const { app, material, emailSender } = await buildApp();
     const baseUrl = "https://login.acme.test";
     const pkce = await buildPkceChallenge("e2e-verifier-custom-domain-magiclink");
 
@@ -444,9 +449,13 @@ describe("end-to-end login flows", () => {
       method: "POST"
     });
     expect(requestResponse.status).toBe(200);
-    const { magic_link_token: magicLinkToken } = await requestResponse.json() as {
-      magic_link_token: string;
-    };
+    const requestBody = await requestResponse.json() as { delivered?: boolean; magic_link_token?: string };
+    expect(requestBody.delivered).toBe(true);
+    expect(requestBody.magic_link_token).toBeUndefined();
+    const sentMessage = emailSender.lastMessage();
+    expect(sentMessage).toBeDefined();
+    const magicLinkUrl = new URL(sentMessage!.text.match(/https?:\/\/\S+/)![0]);
+    const magicLinkToken = magicLinkUrl.searchParams.get("token")!;
 
     // 3. Consume magic link → code redirect
     const consumeResponse = await app.request(`${baseUrl}/login/magic-link/consume`, {
