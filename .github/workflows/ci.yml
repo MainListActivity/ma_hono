@@ -37,5 +37,12 @@ jobs:
       - name: Test
         run: pnpm test
 
+      # D59-Y：登录页品牌字形子集只允许覆盖品牌名与固定文案，体积上限 90KiB（当前 82 + 10%）
+      - name: Login font subset size gate
+        run: |
+          size=$(stat -c %s admin/public/fonts/noto-serif-sc-login.woff2)
+          echo "subset size: $((size / 1024)) KiB"
+          [ "$size" -le 92160 ] || { echo "::error::subset exceeds 90 KiB limit"; exit 1; }
+
       - name: Dependency vulnerability gate
         run: bash scripts/audit-dependencies.sh

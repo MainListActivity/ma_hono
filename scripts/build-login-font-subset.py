@@ -69,7 +69,13 @@ def main() -> None:
     missing = [ch for ch in required if ord(ch) not in cmap]
     if missing:
         sys.exit(f"subset missing required glyphs: {missing}")
-    print(f"ok: {OUT} ({OUT.stat().st_size / 1024:.1f} KiB), required glyphs covered")
+    size_kib = OUT.stat().st_size / 1024
+    print(f"ok: {OUT} ({size_kib:.1f} KiB), required glyphs covered")
+    # D59-Y：体积上限断言——当前 82KiB +10% 余量。子集只覆盖品牌名与登录页固定文案用字；
+    # 超限说明文案膨胀或字符集扫描范围失控，必须先裁剪而非放宽上限。
+    SIZE_LIMIT_KIB = 90
+    if size_kib > SIZE_LIMIT_KIB:
+        sys.exit(f"subset size {size_kib:.1f} KiB exceeds limit {SIZE_LIMIT_KIB} KiB")
 
 
 if __name__ == "__main__":
