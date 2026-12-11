@@ -107,12 +107,18 @@ const provisionVia = async (
 };
 
 // 专用 test-kit 开户入口（dot 终版）：显式来源证明，服务端写固定标记。
-const provision = (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) =>
-  provisionVia(app, email, "users/test-provision");
+const provision = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) => {
+  const user = await provisionVia(app, email, "users/test-provision");
+  expect(user).not.toBeNull();
+  return user!;
+};
 
 // 普通入口：即使邮箱命中规则也绝不打标——同主体走普通开户不得被标记（dot 负例）。
-const provisionNormal = (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) =>
-  provisionVia(app, email, "users");
+const provisionNormal = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) => {
+  const user = await provisionVia(app, email, "users");
+  expect(user).not.toBeNull();
+  return user!;
+};
 
 const patch = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], userId: string) =>
   app.request(`https://idp.example.test/admin/tenants/${CK_TENANT}/users/${userId}`, {
@@ -190,13 +196,13 @@ describe("受限停用 D1 真实迁移回归", () => {
       const { app } = await buildAppAsync(orm, db);
       const user = await provisionNormal(app, "qa-d1-normal-path@qa.maplayer.top");
       // 普通入口永不打标——即使主体与邮箱形状与测试账号完全相同
-      const row = await db.prepare("SELECT created_by_principal, test_origin FROM users WHERE id = ?").bind(user!.id)
+      const row = await db.prepare("SELECT created_by_principal, test_origin FROM users WHERE id = ?").bind(user.id)
         .first<{ created_by_principal: string | null; test_origin: string | null }>();
       expect(row?.created_by_principal).toBe("principal_d1_provisioner");
       expect(row?.test_origin).toBeNull();
-      const res = await patch(app, user!.id);
+      const res = await patch(app, user.id);
       expect(res.status).toBe(403);
-      const after = await db.prepare("SELECT status FROM users WHERE id = ?").bind(user!.id).first<{ status: string }>();
+      const after = await db.prepare("SELECT status FROM users WHERE id = ?").bind(user.id).first<{ status: string }>();
       // 拒绝即不变——新开户仍是 provisioned（未激活），关键是绝不为 disabled
       expect(after?.status).not.toBe("disabled");
     } finally {
