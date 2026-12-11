@@ -29,6 +29,22 @@ const baseUser: User = {
   updatedAt: "2026-01-01T00:00:00Z"
 };
 
+/** dot 失败即拒配套：token 签发链路现在要求用户存在且 active——
+ * 这些测试不关心用户态，统一供一个 active 的 user_123。 */
+const tokenTestUsers = new MemoryUserRepository({
+  users: [{
+    id: "user_123",
+    tenantId: "tenant_acme",
+    email: "user123@acme.test",
+    emailVerified: true,
+    username: null,
+    displayName: "User 123",
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  }]
+});
+
 const tenantRepository = new MemoryTenantRepository([
   {
     id: "tenant_acme",

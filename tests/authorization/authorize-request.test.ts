@@ -5,6 +5,7 @@ import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
 import { MemoryLoginChallengeRepository } from "../../src/adapters/db/memory/memory-login-challenge-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
+import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { createApp } from "../../src/app/app";
@@ -565,6 +566,180 @@ describe("/authorize", () => {
   });
 });
 
+describe("prompt=none 与 frame-ancestors（dot 要求 2026-12-11）", () => {
+  const buildApp = (sessionResolver: "with" | "without", frameAncestors?: string) => createApp({
+    auditRepository: new MemoryAuditRepository(),
+    authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+    authorizeSessionResolver: async (context) =>
+      sessionResolver === "with" && context.req.header("x-user-id") === "user_123"
+        ? { tenantId: "tenant_acme", userId: "user_123" }
+        : null,
+    clientRepository: new MemoryClientRepository(clients),
+    adminBootstrapPasswordHash: "",
+    adminWhitelist: [],
+    loginChallengeRepository: new MemoryLoginChallengeRepository(),
+    managementApiToken: "",
+    oidcHost: "idp.example.test",
+    authDomain: "auth.example.test",
+    tenantRepository,
+    totpRepository: new MemoryTotpRepository(),
+    mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+    totpEncryptionKey: new Uint8Array(32).fill(0),
+    ...(frameAncestors === undefined ? {} : { frameAncestors })
+  });
+
+  it("prompt=none 有会话：照常签发授权码（静默续期正路）", async () => {
+    const app = buildApp("with");
+    const response = await app.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=none`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("location") ?? "");
+    expect(location.origin + location.pathname).toBe("https://app.acme.test/callback");
+    expect(location.searchParams.get("code")).toBeTruthy();
+  });
+
+  it("prompt=none 无会话：错误重定向 login_required 回客户端，不跳登录页、不落 login challenge", async () => {
+    const loginChallengeRepository = new MemoryLoginChallengeRepository();
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      authorizeSessionResolver: async () => null,
+      clientRepository: new MemoryClientRepository(clients),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      loginChallengeRepository,
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+    const response = await app.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=none`
+    );
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("location") ?? "");
+    // 必须回客户端回调带 error——绝不能去 /login（iframe 里不能出现登录页）
+    expect(location.origin + location.pathname).toBe("https://app.acme.test/callback");
+    expect(location.searchParams.get("error")).toBe("login_required");
+    expect(location.searchParams.get("state")).toBe("opaque-state");
+    expect(location.searchParams.get("code")).toBeNull();
+    // 不产生登录挑战行（无需交互的静默请求不应留下挑战垃圾）
+    expect(loginChallengeRepository.listChallenges()).toEqual([]);
+  });
+
+  it("无 prompt=none 无会话：维持原行为跳登录页（回归对照）", async () => {
+    const app = buildApp("without");
+    const response = await app.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}`
+    );
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location") ?? "").toContain("/login");
+  });
+
+  it("frame-ancestors：三元成立且回调属于内嵌方自己的源才放开；缺省为 none", async () => {
+    // 网页客户端形态：静默回调登记在内嵌方（l.maplayer.top）自己的源下
+    const webClient: Client = {
+      ...clients[0],
+      id: "client_record_web",
+      clientId: "client_web_silent",
+      redirectUris: ["https://l.maplayer.top/silent-callback.html"]
+    };
+    const buildWebApp = (frameAncestors?: string) => createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      authorizeSessionResolver: async (context) =>
+        context.req.header("x-user-id") === "user_123"
+          ? { tenantId: "tenant_acme", userId: "user_123" }
+          : null,
+      clientRepository: new MemoryClientRepository([webClient]),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      loginChallengeRepository: new MemoryLoginChallengeRepository(),
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0),
+      ...(frameAncestors === undefined ? {} : { frameAncestors })
+    });
+    const webQuery =
+      "client_id=client_web_silent&redirect_uri=https%3A%2F%2Fl.maplayer.top%2Fsilent-callback.html&response_type=code&scope=openid%20profile&state=opaque-state&code_challenge=pkce-challenge&code_challenge_method=S256&prompt=none";
+    const configured = buildWebApp("https://l.maplayer.top");
+    const response = await configured.request(
+      `https://idp.example.test/t/acme/authorize?${webQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors https://l.maplayer.top");
+
+    const unconfigured = buildWebApp();
+    const response2 = await unconfigured.request(
+      `https://idp.example.test/t/acme/authorize?${webQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response2.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+  });
+
+  it("回调不属于内嵌方自己的源：即使客户端+精确回调+prompt=none 三元成立也不放开（防 XSS 跨客户端收割授权码）", async () => {
+    // app.acme.test 是登记在册的精确回调、prompt=none 也在——但回调源 ≠ l.maplayer.top，
+    // 若放开则 l.maplayer.top 被 XSS 后可静默收割该客户端授权码
+    const configured = buildApp("with", "https://l.maplayer.top");
+    const response = await configured.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=none`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy") ?? "").not.toContain("l.maplayer.top");
+  });
+
+  it("无 prompt=none 的授权响应一律 frame-ancestors 'none'（交互路径不得内嵌）", async () => {
+    const configured = buildApp("with", "https://l.maplayer.top");
+    const response = await configured.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy") ?? "").not.toContain("l.maplayer.top");
+  });
+
+  it("regex 登记的回调不享受例外：精确命中才放开（dot 复核）", async () => {
+    const regexClient: Client = {
+      ...clients[0],
+      id: "client_record_regex",
+      clientId: "client_regex_redirect",
+      redirectUris: ["regex:https://app[.]acme[.]test/.*"]
+    };
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      authorizeSessionResolver: async () => ({ tenantId: "tenant_acme", userId: "user_123" }),
+      clientRepository: new MemoryClientRepository([regexClient]),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      loginChallengeRepository: new MemoryLoginChallengeRepository(),
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0),
+      frameAncestors: "https://l.maplayer.top"
+    });
+    const response = await app.request(
+      `https://idp.example.test/t/acme/authorize?client_id=client_regex_redirect&redirect_uri=${encodeURIComponent("https://app.acme.test/callback")}&response_type=code&scope=openid&state=s&code_challenge=pkce-challenge&code_challenge_method=S256&prompt=none`
+    );
+    // regex 命中但非精确登记——例外不生效
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+  });
+});
+
 describe("dynamicClientRegistrationSchema", () => {
   it("defaults v1 clients to trusted first-party skip-consent semantics", () => {
     const result = dynamicClientRegistrationSchema.parse({
@@ -752,6 +927,19 @@ describe("worker entrypoint wiring", () => {
       loginChallengeRepository,
       registrationAccessTokenRepository: {},
       tenantRepository: tenantRepositoryForRuntime,
+      userRepository: new MemoryUserRepository({
+        users: [{
+          id: "user_123",
+          tenantId: "tenant_acme",
+          email: "user123@acme.test",
+          emailVerified: true,
+          username: null,
+          displayName: "User 123",
+          status: "active",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z"
+        }]
+      }),
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository()
     }));
@@ -889,6 +1077,19 @@ describe("worker entrypoint wiring", () => {
       loginChallengeRepository,
       registrationAccessTokenRepository: {},
       tenantRepository: tenantRepositoryForRuntime,
+      userRepository: new MemoryUserRepository({
+        users: [{
+          id: "user_123",
+          tenantId: "tenant_acme",
+          email: "user123@acme.test",
+          emailVerified: true,
+          username: null,
+          displayName: "User 123",
+          status: "active",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z"
+        }]
+      }),
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository()
     }));

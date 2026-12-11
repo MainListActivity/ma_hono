@@ -2,6 +2,14 @@
   "name": "ma-auth",
   "main": "src/index.ts",
   "compatibility_date": "2026-03-21",
+  // frame-ancestors 授权端点内嵌白名单（非密钥，老板裁决 2026-12-11）：
+  // 只对 /authorize 响应放开——静默续期 iframe 的合法宿主；交互登录页恒 'none'。
+  "vars": {
+    "FRAME_ANCESTORS": "https://l.maplayer.top",
+    // refresh_token 停发名单（老板裁决 2026-12-11）：网页客户端经代理剥离本就用不了
+    // refresh 链——停发消除泄露面；其余客户端（控制台/运营/连接器）照旧续期不受影响。
+    "NO_REFRESH_TOKEN_CLIENT_IDS": "b10df483-1cd4-4beb-8a01-92e8f4b3fdf4"
+  },
   // Worker 路由由 setup-cf-resources.sh 通过 Cloudflare API 创建，不在此处声明。
   // 原因：wrangler deploy 的 routes 同步会覆盖 API 创建的路由，造成冲突。
   // 路由拓扑（由脚本管理）：

@@ -825,10 +825,12 @@ const issueTokenSet = async ({
   remoteGrant,
   ttlSecondsOverride,
   userRepository,
-  claimHookFetcher
+  claimHookFetcher,
+  noRefreshTokenClientIds
 }: {
   remoteGrant?: { id: string; expiresAt: string };
   ttlSecondsOverride?: number;
+  noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
@@ -886,6 +888,11 @@ const issueTokenSet = async ({
     ttlSeconds,
     userId
   });
+  // 停发名单（老板裁决 2026-12-11，取代 grant_types 门禁——管理接口根本登记不了
+  // refresh_token，生产 6 个客户端未登记却在用）：只有名单内的客户端不签发不落库。
+  // 网页客户端在名单内——它经代理剥离本来就用不了 refresh 链，停发消除泄露面；
+  // 其余客户端（控制台、运营代理、连接器等）行为一字不变。
+  const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
       claims: idTokenClaims,
@@ -897,20 +904,22 @@ const issueTokenSet = async ({
       signer,
       tenantId
     }),
-    issueRefreshToken({
-      authMethod: authMethod ?? null,
-      client,
-      issuer,
-      now,
-      ...(remoteGrant === undefined
-        ? {}
-        : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
-      refreshTokenRepository,
-      resource,
-      scope,
-      tenantId,
-      userId
-    })
+    mayIssueRefreshToken
+      ? issueRefreshToken({
+          authMethod: authMethod ?? null,
+          client,
+          issuer,
+          now,
+          ...(remoteGrant === undefined
+            ? {}
+            : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
+          refreshTokenRepository,
+          resource,
+          scope,
+          tenantId,
+          userId
+        })
+      : Promise.resolve(null)
   ]);
 
   return {
@@ -918,7 +927,7 @@ const issueTokenSet = async ({
     expires_in: ttlSeconds,
     access_token: accessToken,
     id_token: idToken,
-    refresh_token: refresh.refreshToken,
+    ...(refresh === null ? {} : { refresh_token: refresh.refreshToken }),
     scope
   };
 };
@@ -1425,8 +1434,10 @@ export const exchangeAuthorizationCode = async ({
   request,
   signer,
   userRepository,
-  claimHookFetcher
+  claimHookFetcher,
+  noRefreshTokenClientIds
 }: {
+  noRefreshTokenClientIds?: readonly string[];
   authorizationCodeRepository: AuthorizationCodeRepository;
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
@@ -1469,6 +1480,17 @@ export const exchangeAuthorizationCode = async ({
   }
 
   if (request.grantType === "refresh_token") {
+    // 停发名单（老板裁决 2026-12-11）：名单内客户端不得兑换——与签发侧对称，
+    // 已签发的旧票一并失效。名单外客户端（含未登记 refresh_token 授权的）照旧。
+    if ((noRefreshTokenClientIds ?? []).includes(authenticatedClient.client.clientId)) {
+      return {
+        kind: "error",
+        clientId: authenticatedClient.client.clientId,
+        error: "unauthorized_client",
+        status: 400
+      };
+    }
+
     if (request.refreshToken === null || request.refreshToken.trim().length === 0) {
       return {
         kind: "error",
@@ -1543,9 +1565,12 @@ export const exchangeAuthorizationCode = async ({
           refreshTokenRecord.tenantId,
           refreshTokenRecord.userId
         );
+    // 失败即拒（dot 复核 2026-12-11）：用户行缺失同样拒绝——不得为无法核实
+    // 状态的身份续票。
     if (
-      refreshUser !== null &&
-      (refreshUser.status !== "active" || isUserExpired(refreshUser, now))
+      refreshUser === null ||
+      refreshUser.status !== "active" ||
+      isUserExpired(refreshUser, now)
     ) {
       return {
         kind: "error",
@@ -1602,6 +1627,7 @@ export const exchangeAuthorizationCode = async ({
 
     try {
       const tokenSet = await issueTokenSet({
+        noRefreshTokenClientIds,
         accessTokenClaimsRepository,
         client: authenticatedClient.client,
         clientAuthMethodPolicyRepository,
@@ -1697,6 +1723,7 @@ export const exchangeAuthorizationCode = async ({
 
   if (request.grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
     return await redeemRemoteGrant({
+      noRefreshTokenClientIds,
       accessTokenClaimsRepository,
       client: authenticatedClient.client,
       clientAuthMethodPolicyRepository,
@@ -1798,9 +1825,32 @@ export const exchangeAuthorizationCode = async ({
     };
   }
 
+  // 失败即拒（dot 复核 2026-12-11）：授权码兑换在铸票前必须核实用户存在、
+  // active 且未到期——authorize 到 exchange 之间账号可能已被停用；缺行或
+  // 读库异常一律 invalid_grant，不为无法核实状态的身份签票。
+  let exchangeUser: Awaited<ReturnType<UserRepository["findUserById"]>> = null;
+  try {
+    exchangeUser = await userRepository.findUserById(codeRecord.tenantId, codeRecord.userId);
+  } catch {
+    exchangeUser = null;
+  }
+  if (
+    exchangeUser === null ||
+    exchangeUser.status !== "active" ||
+    isUserExpired(exchangeUser, now)
+  ) {
+    return {
+      kind: "error",
+      clientId: authenticatedClient.client.clientId,
+      error: "invalid_grant",
+      status: 400
+    };
+  }
+
   try {
     const client = authenticatedClient.client;
     const response = await issueTokenSet({
+      noRefreshTokenClientIds,
       accessTokenClaimsRepository,
       client,
       clientAuthMethodPolicyRepository,
@@ -2095,6 +2145,7 @@ const redeemAgentToken = async ({
 };
 
 const redeemRemoteGrant = async ({
+  noRefreshTokenClientIds,
   accessTokenClaimsRepository,
   client,
   clientAuthMethodPolicyRepository,
@@ -2107,6 +2158,7 @@ const redeemRemoteGrant = async ({
   userRepository,
   claimHookFetcher
 }: {
+  noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
   refreshTokenRepository: RefreshTokenRepository;
@@ -2189,6 +2241,7 @@ const redeemRemoteGrant = async ({
   ).join(" ");
 
   const tokenSet = await issueTokenSet({
+    noRefreshTokenClientIds,
     accessTokenClaimsRepository,
     client,
     clientAuthMethodPolicyRepository,

@@ -483,6 +483,12 @@ export interface AppOptions {
   authorizationCodeRepository?: AuthorizationCodeRepository;
   consentChallengeRepository?: ConsentChallengeRepository;
   authorizeSessionResolver?: (context: Context) => Promise<AuthorizeSession | null> | AuthorizeSession | null;
+  /** frame-ancestors 值（CSP）：授权/登录页只允许这些源内嵌——静默续期 iframe 的
+   * 合法宿主。缺省 'none'（任何页面都不可被内嵌，最安全）。生产配置 l.maplayer.top。 */
+  frameAncestors?: string;
+  /** refresh_token 停发名单（老板裁决 2026-12-11）：名单内客户端不签发不兑换；
+   * 其余客户端（含未登记 refresh_token 授权的）行为不变。 */
+  noRefreshTokenClientIds?: readonly string[];
   /** Root domain, e.g. "maplayer.top". Used to build login redirect URLs: https://auth.{authDomain}/login/{slug} */
   authDomain: string;
   browserSessionRepository?: BrowserSessionRepository;
@@ -530,8 +536,68 @@ export interface AppOptions {
   userRepository?: UserRepository;
 }
 
+
+/** 追加 frame-ancestors 到现有 CSP（无 CSP 则新建最小头）。 */
+function mergeFrameAncestors(context: Context, value: string): void {
+  if (!value || value === "") return;
+  const existing = context.res.headers.get("content-security-policy");
+  if (existing !== null && existing.includes("frame-ancestors")) return;
+  const merged = existing !== null
+    ? `${existing}; frame-ancestors ${value}`
+    : `frame-ancestors ${value}`;
+  context.res.headers.set("content-security-policy", merged);
+}
+
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
+
+  // frame-ancestors（dot 要求 2026-12-11）：授权与登录页只允许配置的源内嵌——
+  // 静默续期 iframe 的宿主白名单，同时是点击劫持防线。post-processing：
+  // 若 handler 已写完整 CSP（如同意页 form-action），追加而非覆盖。
+  const frameAncestorsValue = options.frameAncestors ?? "'none'";
+  // dot 复核（2026-12-11）：frame 例外只对「已验证客户端 + 精确回调 + prompt=none」
+  // 的静默响应放开——handler 内逐请求判定写入 context 变量，其余一律 'none'；
+  // 交互登录页恒 'none'，不需要也不允许被任何页面内嵌。
+  // 静默 frame 例外资格（dot 复核）：三件套同时成立才放开——
+  // ① prompt=none ② 客户端存在于登记册 ③ redirect_uri 精确命中登记项
+  // （regex 登记不算——正则放宽的路径不得享受内嵌例外）。
+  const silentFrameEligible = async (context: Context): Promise<boolean> => {
+    const url = new URL(context.req.url);
+    const promptNone = (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none");
+    if (!promptNone) return false;
+    const frameClient = await clientRepository.findByClientId(url.searchParams.get("client_id") ?? "");
+    const redirectUri = url.searchParams.get("redirect_uri") ?? "";
+    if (frameClient === null || !frameClient.redirectUris.includes(redirectUri)) return false;
+    // dot 复核（2026-12-11 第二轮）：「已验证的网页客户端」——回调必须属于内嵌方
+    // 自己的源。否则 l.maplayer.top 一旦 XSS，攻击者可用隐藏 iframe 走 prompt=none
+    // 静默收割其它登记客户端（连接器等）的授权码。redirect 源 ∈ frame-ancestors 源
+    // 清单时例外才成立——只有回到内嵌方自己的静默回调才能被它内嵌。
+    try {
+      const redirectOrigin = new URL(redirectUri).origin;
+      const frameOrigins = frameAncestorsValue.split(/\s+/u).filter((v) => v.startsWith("https://"));
+      return frameOrigins.length > 0 && frameOrigins.some((v) => {
+        try {
+          return new URL(v).origin === redirectOrigin;
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
+  };
+  app.use("/authorize", async (context, next) => {
+    const eligible = await silentFrameEligible(context);
+    await next();
+    mergeFrameAncestors(context, eligible ? frameAncestorsValue : "'none'");
+  });
+  app.use("/t/:tenant/authorize", async (context, next) => {
+    const eligible = await silentFrameEligible(context);
+    await next();
+    mergeFrameAncestors(context, eligible ? frameAncestorsValue : "'none'");
+  });
+  app.use("/login", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
+  app.use("/login/*", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;
 
   const adminWhitelist = options.adminWhitelist;
@@ -1154,6 +1220,7 @@ export const createApp = (options: AppOptions) => {
         codeChallengeMethod: url.searchParams.get("code_challenge_method")
       },
       session,
+      promptNone: (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none"),
       resourcePolicy: mcpResourcePolicyFor(issuerContext)
     });
 
@@ -3058,6 +3125,7 @@ export const createApp = (options: AppOptions) => {
         requestedClientId: formData.get("client_id")?.toString() ?? null,
         requestedClientSecret: formData.get("client_secret")?.toString() ?? null
       },
+      noRefreshTokenClientIds: options.noRefreshTokenClientIds,
       signer,
       userRepository,
       claimHookFetcher
