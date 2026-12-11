@@ -886,6 +886,10 @@ const issueTokenSet = async ({
     ttlSeconds,
     userId
   });
+  // grant_types 门禁（dot 复核 2026-12-11）：客户端未登记 refresh_token 授权时
+  // 不签发也不落库——此前无条件签发，网页客户端虽被代理剥离、refresh 链却
+  // 在 IdP 侧真实存在（泄露面与审计噪音）。登记了的连接器客户端不受影响。
+  const mayIssueRefreshToken = client.grantTypes.includes("refresh_token");
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
       claims: idTokenClaims,
@@ -897,20 +901,22 @@ const issueTokenSet = async ({
       signer,
       tenantId
     }),
-    issueRefreshToken({
-      authMethod: authMethod ?? null,
-      client,
-      issuer,
-      now,
-      ...(remoteGrant === undefined
-        ? {}
-        : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
-      refreshTokenRepository,
-      resource,
-      scope,
-      tenantId,
-      userId
-    })
+    mayIssueRefreshToken
+      ? issueRefreshToken({
+          authMethod: authMethod ?? null,
+          client,
+          issuer,
+          now,
+          ...(remoteGrant === undefined
+            ? {}
+            : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
+          refreshTokenRepository,
+          resource,
+          scope,
+          tenantId,
+          userId
+        })
+      : Promise.resolve(null)
   ]);
 
   return {
@@ -918,7 +924,7 @@ const issueTokenSet = async ({
     expires_in: ttlSeconds,
     access_token: accessToken,
     id_token: idToken,
-    refresh_token: refresh.refreshToken,
+    ...(refresh === null ? {} : { refresh_token: refresh.refreshToken }),
     scope
   };
 };
@@ -1469,6 +1475,17 @@ export const exchangeAuthorizationCode = async ({
   }
 
   if (request.grantType === "refresh_token") {
+    // grant_types 门禁（dot 复核 2026-12-11）：未登记 refresh_token 授权的客户端
+    // 不得兑换——与签发侧对称，防御登记外客户端持票续期。
+    if (!authenticatedClient.client.grantTypes.includes("refresh_token")) {
+      return {
+        kind: "error",
+        clientId: authenticatedClient.client.clientId,
+        error: "unauthorized_client",
+        status: 400
+      };
+    }
+
     if (request.refreshToken === null || request.refreshToken.trim().length === 0) {
       return {
         kind: "error",

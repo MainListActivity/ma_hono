@@ -2,6 +2,11 @@
   "name": "ma-auth",
   "main": "src/index.ts",
   "compatibility_date": "2026-03-21",
+  // frame-ancestors 授权端点内嵌白名单（非密钥，老板裁决 2026-12-11）：
+  // 只对 /authorize 响应放开——静默续期 iframe 的合法宿主；交互登录页恒 'none'。
+  "vars": {
+    "FRAME_ANCESTORS": "https://l.maplayer.top"
+  },
   // Worker 路由由 setup-cf-resources.sh 通过 Cloudflare API 创建，不在此处声明。
   // 原因：wrangler deploy 的 routes 同步会覆盖 API 创建的路由，造成冲突。
   // 路由拓扑（由脚本管理）：

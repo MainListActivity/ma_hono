@@ -550,10 +550,12 @@ export const createApp = (options: AppOptions) => {
   // 静默续期 iframe 的宿主白名单，同时是点击劫持防线。post-processing：
   // 若 handler 已写完整 CSP（如同意页 form-action），追加而非覆盖。
   const frameAncestorsValue = options.frameAncestors ?? "'none'";
+  // 老板裁决（2026-12-11）：只对授权端点（静默续期 iframe 加载对象）放开配置源；
+  // 交互登录页永远 'none'——登录页不需要也不允许被任何页面内嵌。
   app.use("/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
   app.use("/t/:tenant/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
-  app.use("/login", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
-  app.use("/login/*", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
+  app.use("/login", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
+  app.use("/login/*", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;
   const adminWhitelist = options.adminWhitelist;
   const authDomain = options.authDomain;

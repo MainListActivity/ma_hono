@@ -116,7 +116,8 @@ const createClient = async ({
   clientId,
   clientName: clientId,
   applicationType: "web",
-  grantTypes: ["authorization_code"],
+  // 连接器形态客户端：登记 refresh_token 授权（网页形态客户端不登记——见门禁负例）
+  grantTypes: ["authorization_code", "refresh_token"],
   redirectUris: ["https://app.acme.test/callback"],
   responseTypes: ["code"],
   tokenEndpointAuthMethod: authMethod,
@@ -551,6 +552,72 @@ describe("/token", () => {
 
     expect(reusedResponse.status).toBe(400);
     await expect(reusedResponse.json()).resolves.toEqual({ error: "invalid_grant" });
+  });
+
+  it("grant_types 门禁（dot 2026-12-11）：未登记 refresh_token 的客户端不签发、不接受兑换", async () => {
+    const { signer } = await createSigner();
+    // 网页形态客户端：grant_types 只有 authorization_code（生产 b10df483 同款形态）
+    const webLikeClient = await createClient({
+      authMethod: "client_secret_basic",
+      clientId: "client_web_no_refresh",
+      secret: "web-secret"
+    });
+    const webClient = { ...webLikeClient, grantTypes: ["authorization_code"] };
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    const refreshTokenRepository = new MemoryRefreshTokenRepository();
+    await seedAuthorizationCode({
+      code: "code-web-no-refresh",
+      clientId: webClient.clientId,
+      codeRepository,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      issuer: "https://idp.example.test/t/acme"
+    });
+
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository,
+      clientRepository: new MemoryClientRepository([webClient]),
+      refreshTokenRepository,
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      signer,
+      tenantRepository,
+      userRepository: tokenTestUsers,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+
+    // 签发侧：授权码兑换成功但响应无 refresh_token，库中零落盘
+    const exchangeResponse = await exchangeCode({
+      app,
+      clientId: webClient.clientId,
+      code: "code-web-no-refresh",
+      codeVerifier: "verifier-123456",
+      redirectUri: "https://app.acme.test/callback",
+      secret: "web-secret",
+      useBasicAuth: true,
+      requestUrl: "https://idp.example.test/t/acme/token"
+    });
+    expect(exchangeResponse.status).toBe(200);
+    const exchangeBody = (await exchangeResponse.json()) as { refresh_token?: string };
+    expect(exchangeBody.refresh_token).toBeUndefined();
+    expect(refreshTokenRepository.listRefreshTokens()).toEqual([]);
+
+    // 兑换侧：即便持票（构造场景），未登记客户端的 refresh 请求直接 unauthorized_client
+    const refreshResponse = await exchangeRefreshToken({
+      app,
+      clientId: webClient.clientId,
+      refreshToken: "any-token-shape",
+      requestUrl: "https://idp.example.test/t/acme/token",
+      secret: "web-secret",
+      useBasicAuth: true
+    });
+    expect(refreshResponse.status).toBe(400);
+    expect(await refreshResponse.json()).toMatchObject({ error: "unauthorized_client" });
   });
 
   it("失败即拒（dot 2026-12-11）：refresh 时用户缺行或已停用 → invalid_grant，不续票", async () => {
