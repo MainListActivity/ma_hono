@@ -21,21 +21,25 @@ const normalizeUsername = (username: string | null | undefined) => {
 export const provisionUser = async ({
   activation,
   cancellationTokenHash,
+  createdByPrincipal = null,
   displayName,
   email,
   invitationTtlMs = defaultInvitationTtlMs,
   now = new Date(),
   tenantId,
+  testOrigin = null,
   userRepository,
   username
 }: {
   activation?: { userId: string; token: string };
   cancellationTokenHash?: string;
+  createdByPrincipal?: string | null;
   displayName: string;
   email: string;
   invitationTtlMs?: number;
   now?: Date;
   tenantId: string;
+  testOrigin?: string | null;
   userRepository: UserRepository;
   username?: string | null;
 }): Promise<{
@@ -53,6 +57,8 @@ export const provisionUser = async ({
     displayName: displayName.trim(),
     status: "provisioned",
     kind: "human",
+    testOrigin,
+    createdByPrincipal,
     createdAt,
     updatedAt: createdAt
   };
@@ -91,17 +97,21 @@ export const provisionUser = async ({
  * agent 不能作为人登录（密码、magic link、passkey 均拒绝），令牌只能经换发获得。
  */
 export const provisionAgentUser = async ({
+  createdByPrincipal = null,
   displayName,
   email,
   now = new Date(),
   tenantId,
+  testOrigin = null,
   userRepository,
   username
 }: {
+  createdByPrincipal?: string | null;
   displayName: string;
   email: string;
   now?: Date;
   tenantId: string;
+  testOrigin?: string | null;
   userRepository: UserRepository;
   username?: string | null;
 }): Promise<{ user: User }> => {
@@ -115,6 +125,8 @@ export const provisionAgentUser = async ({
     displayName: displayName.trim(),
     status: "active",
     kind: "agent",
+    testOrigin,
+    createdByPrincipal,
     createdAt,
     updatedAt: createdAt
   };

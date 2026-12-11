@@ -207,6 +207,7 @@ export const users = sqliteTable(
     status: text("status").notNull(),
     expiresAt: text("expires_at"),
     testOrigin: text("test_origin"),
+    createdByPrincipal: text("created_by_principal"),
     kind: text("kind").notNull().default("human"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull()

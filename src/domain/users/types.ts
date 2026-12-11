@@ -14,6 +14,8 @@ export interface User {
   /** ISO datetime; 非 NULL 即测试账号，到期后不可用并被清理。 */
   expiresAt?: string | null;
   testOrigin?: string | null;
+  /** 开户时由 IdP 记录创建它的服务主体 id（不可由调用方事后自填）；人类 admin 开户为 null。 */
+  createdByPrincipal?: string | null;
   /** Absent means "human" (legacy rows). */
   kind?: UserKind;
   createdAt: string;

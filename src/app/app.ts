@@ -474,6 +474,8 @@ class EmptyUserRepository implements UserRepository {
 }
 
 export interface AppOptions {
+  /** 测试物料账号停用邮箱规则（platform_config.test_user_disable_email_pattern）；未配置即受限路径全拒。函数形式按调用点懒加载。 */
+  testUserDisableEmailPattern?: string | null | (() => Promise<string | null>);
   adminBootstrapPasswordHash: string;
   adminWhitelist: string[];
   adminRepository?: AdminRepository;
@@ -531,6 +533,7 @@ export interface AppOptions {
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;
+
   const adminWhitelist = options.adminWhitelist;
   const authDomain = options.authDomain;
   const adminRepository = options.adminRepository ?? new EmptyAdminRepository();
@@ -4422,6 +4425,11 @@ export const createApp = (options: AppOptions) => {
     const username = payload.username?.trim();
     const requestedKind = payload.kind ?? "human";
     const cancellationTokenHash = payload.cancellation_token_hash;
+    // dot 复核终版：普通开户入口一律无测试标记——推断（主体+邮箱形状）不等于来源证明。
+    // 测试标记只由专用入口 /users/test-provision 显式写入。
+    const testOrigin: string | null = null;
+    // 创建来源：开户时由 IdP 记下创建它的服务主体 id——调用方事后不可自填。
+    const createdByPrincipal = scopeGate.auth.kind === "service_principal" ? scopeGate.auth.principal.id : null;
 
     if (
       email.length === 0 ||
@@ -4447,7 +4455,9 @@ export const createApp = (options: AppOptions) => {
           tenantId,
           email,
           username,
-          displayName
+          displayName,
+          createdByPrincipal,
+          testOrigin
         });
         provisioned = { user, invitationToken: null };
       } else {
@@ -4457,7 +4467,9 @@ export const createApp = (options: AppOptions) => {
           tenantId,
           email,
           username,
-          displayName
+          displayName,
+          createdByPrincipal,
+          testOrigin
         });
         provisioned = { user: result.user, invitationToken: result.invitationToken };
       }
@@ -4499,6 +4511,132 @@ export const createApp = (options: AppOptions) => {
       payload: {
         email: provisioned.user.email,
         kind
+      }
+    });
+
+    return context.json(
+      {
+        user: userAdminWire(provisioned.user),
+        invitation_token: provisioned.invitationToken,
+        activation_url: activationUrl,
+        ...(cancellationTokenHash ? { cancellable: true } : {})
+      },
+      201
+    );
+  });
+
+  // 专用 test-kit 开户入口（dot 复核终版）：显式来源证明——走这个路径本身就是
+  // 「这是测试账号」的声明，服务端据此写固定标记 test_origin="test-kit"，不做任何
+  // 主体/邮箱形状推断。普通入口 /users 永不打标，同主体走普通入口即使邮箱命中规则也无标记。
+  // 约束：仅服务主体 + user.provision scope；邮箱必须命中服务端配置的测试邮箱规则
+  // （规则未配置 = 入口整体关闭，fail closed）——标记与受限停用的邮箱条件保持同源。
+  app.post("/admin/tenants/:tenantId/users/test-provision", async (context) => {
+    const scopeGate = await requireAdminScope(context.req.header("authorization"), ["user.provision"]);
+    if (!scopeGate.ok) {
+      return context.json({ error: scopeGate.error }, scopeGate.status);
+    }
+    if (scopeGate.auth.kind !== "service_principal") {
+      return context.json({ error: "forbidden" }, 403);
+    }
+    const actor = auditActorFromAuthorization(scopeGate.auth);
+    const tenantId = context.req.param("tenantId");
+
+    const configuredRule = typeof options.testUserDisableEmailPattern === "function"
+      ? await options.testUserDisableEmailPattern().catch(() => null)
+      : options.testUserDisableEmailPattern ?? null;
+    if (typeof configuredRule !== "string" || configuredRule.length === 0) {
+      return context.json({ error: "test_provision_disabled" }, 403);
+    }
+
+    const payload = await context.req.json<{
+      display_name?: string;
+      email?: string;
+      username?: string | null;
+      cancellation_token_hash?: unknown;
+    }>();
+    const email = payload.email?.trim() ?? "";
+    const displayName = payload.display_name?.trim() ?? "";
+    const username = payload.username?.trim();
+    const cancellationTokenHash = payload.cancellation_token_hash;
+
+    let emailMatches = false;
+    try {
+      emailMatches = new RegExp(`^(?:${configuredRule})$`, "i").test(email);
+    } catch {
+      emailMatches = false;
+    }
+    if (
+      email.length === 0 ||
+      displayName.length === 0 ||
+      !emailMatches ||
+      (cancellationTokenHash !== undefined &&
+        (typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash)))
+    ) {
+      return context.json({ error: "invalid_request" }, 400);
+    }
+
+    // 限定 ck 租户（dot 复核）：测试物料只存在于 ck 产品线——非 ck 租户一律 403 零落盘，
+    // 避免该入口成为其他租户批量开户的旁路。
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null) {
+      return context.json({ error: "tenant_not_found" }, 404);
+    }
+    if (tenant.slug !== "ck") {
+      return context.json({ error: "forbidden" }, 403);
+    }
+
+    const createdByPrincipal = scopeGate.auth.principal.id;
+
+    let provisioned: { user: User; invitationToken: string | null };
+    try {
+      const result = await provisionUser({
+        cancellationTokenHash: typeof cancellationTokenHash === "string" ? cancellationTokenHash : undefined,
+        userRepository,
+        tenantId,
+        email,
+        username,
+        displayName,
+        createdByPrincipal,
+        testOrigin: "test-kit"
+      });
+      provisioned = { user: result.user, invitationToken: result.invitationToken };
+    } catch (error) {
+      await recordAuditEventBestEffort({
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        tenantId,
+        eventType: "user.provision.failed",
+        targetType: "user",
+        targetId: null,
+        payload: {
+          error: error instanceof Error ? error.message : "unknown_error",
+          email,
+          kind: "human",
+          test_provision: true
+        }
+      });
+      const conflict = isAdminProvisionConflictError(error);
+      return context.json({ error: conflict ? "conflict" : "internal_error" }, conflict ? 409 : 500);
+    }
+
+    let activationUrl: string | null = null;
+    if (provisioned.invitationToken !== null) {
+      const activationLink = new URL("/activate-account", context.req.url);
+      activationLink.searchParams.set("token", provisioned.invitationToken);
+      activationUrl = activationLink.toString();
+    }
+
+    await recordAuditEventBestEffort({
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      tenantId,
+      eventType: "user.provisioned",
+      targetType: "user",
+      targetId: provisioned.user.id,
+      payload: {
+        email: provisioned.user.email,
+        kind: "human",
+        test_provision: true
       }
     });
 
@@ -4607,11 +4745,28 @@ export const createApp = (options: AppOptions) => {
   });
 
   app.patch("/admin/tenants/:tenantId/users/:userId", async (context) => {
-    const scopeGate = await requireAdminScope(context.req.header("authorization"), "user.write");
-    if (!scopeGate.ok) {
-      return context.json({ error: scopeGate.error }, scopeGate.status);
+    // 最小能力（老板裁决 2026-12-10）：production provision 主体不授予 user.write——
+    // 该 scope 无租户与用户范围，等于能停用/恢复任意租户任意用户。
+    // 持 user.provision 的服务主体只允许：body 精确为 {"status":"disabled"}、
+    // ck 租户、目标由本主体创建（开户时 IdP 记录来源）+ 开户测试标记 +
+    // 邮箱整串命中服务端配置的测试邮箱规则；规则未配置或来源缺失即全拒。
+    // 恢复 active、其它邮箱、其它租户一律 403。人类 admin 与 user.write 主体不受影响。
+    const writeGate = await requireAdminScope(context.req.header("authorization"), "user.write");
+    let constrainedByProvisionScope = false;
+    let patchAuth;
+    if (writeGate.ok) {
+      patchAuth = writeGate.auth;
+    } else {
+      const provisionGate = await requireAdminScope(context.req.header("authorization"), "user.provision");
+      if (!provisionGate.ok) {
+        return context.json({ error: writeGate.error }, writeGate.status);
+      }
+      patchAuth = provisionGate.auth;
+      // requireAdminScope 只对 service_principal 校验 scope；人类 admin 走到这里说明
+      // writeGate 因其它原因失败——不落入受限路径（其失败原样返回，见上）。
+      constrainedByProvisionScope = provisionGate.auth.kind === "service_principal";
     }
-    const actor = auditActorFromAuthorization(scopeGate.auth);
+    const actor = auditActorFromAuthorization(patchAuth);
 
     const tenantId = context.req.param("tenantId");
     const userId = context.req.param("userId");
@@ -4628,8 +4783,64 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    if ((await tenantRepository.findById(tenantId)) === null) {
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null) {
       return context.json({ error: "tenant_not_found" }, 404);
+    }
+
+    if (constrainedByProvisionScope) {
+      const exactKeys = Object.keys(payload).filter((key) => (payload as Record<string, unknown>)[key] !== undefined);
+      const bodyAllowed = exactKeys.length === 1 && exactKeys[0] === "status" && requestedStatus === "disabled";
+      let emailAllowed = false;
+      let ruleConfigured = false;
+      const configuredRule = typeof options.testUserDisableEmailPattern === "function"
+        ? await options.testUserDisableEmailPattern().catch(() => null)
+        : options.testUserDisableEmailPattern ?? null;
+      // dot 复核项：ck 内只凭邮箱样式不够——同形邮箱的普通客户或管理员会被误停。
+      // 必须三重同时成立：目标由本主体创建（IdP 开户时记录，调用方不可自填）
+      // + 开户写入的测试标记 + 邮箱整串命中规则。存量无来源记录的一律拒绝。
+      let provenanceDeniedReason: "not_created_by_this_principal" | "missing_test_marker" | null = null;
+      if (bodyAllowed && tenant.slug === "ck" && typeof configuredRule === "string" && configuredRule.length > 0) {
+        ruleConfigured = true;
+        try {
+          const rule = new RegExp(`^(?:${configuredRule})$`, "i");
+          const target = await userRepository.findUserById(tenantId, userId);
+          const principalId = patchAuth.kind === "service_principal" ? patchAuth.principal.id : null;
+          emailAllowed = target !== null && rule.test(target.email.trim());
+          if (target !== null && emailAllowed) {
+            if (principalId === null || target.createdByPrincipal !== principalId) {
+              emailAllowed = false;
+              provenanceDeniedReason = "not_created_by_this_principal";
+            } else if (!target.testOrigin) {
+              emailAllowed = false;
+              provenanceDeniedReason = "missing_test_marker";
+            }
+          }
+        } catch {
+          emailAllowed = false;
+        }
+      }
+      if (!bodyAllowed || tenant.slug !== "ck" || !ruleConfigured || !emailAllowed) {
+        await recordAuditEventBestEffort({
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          tenantId,
+          eventType: "user.status_change.denied",
+          targetType: "user",
+          targetId: userId,
+          payload: {
+            via: "provision_constrained",
+            reason: !bodyAllowed
+              ? "only_status_disabled_allowed"
+              : tenant.slug !== "ck"
+                ? "tenant_not_ck"
+                : !ruleConfigured
+                  ? "disable_rule_unconfigured"
+                  : provenanceDeniedReason ?? "email_not_test_material"
+          }
+        });
+        return context.json({ error: "forbidden" }, 403);
+      }
     }
 
     const result = await changeUserStatus({
@@ -4668,7 +4879,8 @@ export const createApp = (options: AppOptions) => {
         targetId: result.user.id,
         payload: {
           from: result.previousStatus,
-          to: result.user.status
+          to: result.user.status,
+          ...(constrainedByProvisionScope ? { via: "provision_constrained" } : {})
         }
       });
     }
