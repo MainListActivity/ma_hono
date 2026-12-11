@@ -439,6 +439,27 @@ const mutableWorkspaceScopeClaimNames = new Map([
   ["RL", "RL"]
 ]);
 
+// Inspect the effective grant after fixed/user/hook claims and request overrides.
+// Alternative SurrealDB database spellings cannot coexist with the canonical
+// workspace grant: consumers may reject duplicates or resolve them differently.
+const isAllowedWorkspaceDatabaseGrant = (
+  claims: Record<string, unknown>,
+  contentDatabases: readonly string[]
+): boolean => {
+  for (const key of Object.keys(claims)) {
+    if (key !== "db" && /^(?:db|(?:https?:\/\/)?surrealdb\.com\/(?:claims\/)?(?:db|database))$/i.test(key)) {
+      return false;
+    }
+  }
+  if (!Object.hasOwn(claims, "db")) return true;
+  const db = claims.db;
+  if (typeof db !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(db)) return false;
+  const target = db.toLowerCase();
+  return !["_system", "platform_content", ...contentDatabases].some(
+    (name) => name.toLowerCase() === target
+  );
+};
+
 const contentReaderScopeClaimNames = new Set([
   "ac",
   "db",
@@ -1170,14 +1191,18 @@ export const issueScopeToken = async ({
       };
     }
 
+    const extraClaims = { ...configuredClaims, ...workspaceClaims };
+    if (!isAllowedWorkspaceDatabaseGrant(extraClaims, contentReaderPolicy?.allowedContentDatabases ?? [])) {
+      return {
+        kind: "error", clientId, error: "invalid_scope", mode: scopeMode,
+        status: 400, tenantId: issuerContext.tenant.id, userId
+      };
+    }
+
     try {
-      // Merge order: configured (fixed → user_field → hook) then request claims overlay.
       const accessToken = await issueClientAccessToken({
         client,
-        extraClaims: {
-          ...configuredClaims,
-          ...workspaceClaims
-        },
+        extraClaims,
         issuer: issuerContext.issuer,
         now,
         scope,
