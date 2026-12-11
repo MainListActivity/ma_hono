@@ -641,20 +641,61 @@ describe("prompt=none 与 frame-ancestors（dot 要求 2026-12-11）", () => {
     expect(response.headers.get("location") ?? "").toContain("/login");
   });
 
-  it("frame-ancestors：配置后授权响应携带 CSP 限定源；缺省为 none", async () => {
+  it("frame-ancestors：三元成立且回调属于内嵌方自己的源才放开；缺省为 none", async () => {
+    // 网页客户端形态：静默回调登记在内嵌方（l.maplayer.top）自己的源下
+    const webClient: Client = {
+      ...clients[0],
+      id: "client_record_web",
+      clientId: "client_web_silent",
+      redirectUris: ["https://l.maplayer.top/silent-callback.html"]
+    };
+    const buildWebApp = (frameAncestors?: string) => createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      authorizeSessionResolver: async (context) =>
+        context.req.header("x-user-id") === "user_123"
+          ? { tenantId: "tenant_acme", userId: "user_123" }
+          : null,
+      clientRepository: new MemoryClientRepository([webClient]),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      loginChallengeRepository: new MemoryLoginChallengeRepository(),
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0),
+      ...(frameAncestors === undefined ? {} : { frameAncestors })
+    });
+    const webQuery =
+      "client_id=client_web_silent&redirect_uri=https%3A%2F%2Fl.maplayer.top%2Fsilent-callback.html&response_type=code&scope=openid%20profile&state=opaque-state&code_challenge=pkce-challenge&code_challenge_method=S256&prompt=none";
+    const configured = buildWebApp("https://l.maplayer.top");
+    const response = await configured.request(
+      `https://idp.example.test/t/acme/authorize?${webQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors https://l.maplayer.top");
+
+    const unconfigured = buildWebApp();
+    const response2 = await unconfigured.request(
+      `https://idp.example.test/t/acme/authorize?${webQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response2.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+  });
+
+  it("回调不属于内嵌方自己的源：即使客户端+精确回调+prompt=none 三元成立也不放开（防 XSS 跨客户端收割授权码）", async () => {
+    // app.acme.test 是登记在册的精确回调、prompt=none 也在——但回调源 ≠ l.maplayer.top，
+    // 若放开则 l.maplayer.top 被 XSS 后可静默收割该客户端授权码
     const configured = buildApp("with", "https://l.maplayer.top");
     const response = await configured.request(
       `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=none`,
       { headers: { "x-user-id": "user_123" } }
     );
-    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors https://l.maplayer.top");
-
-    const unconfigured = buildApp("with");
-    const response2 = await unconfigured.request(
-      `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=none`,
-      { headers: { "x-user-id": "user_123" } }
-    );
-    expect(response2.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy") ?? "").not.toContain("l.maplayer.top");
   });
 
   it("无 prompt=none 的授权响应一律 frame-ancestors 'none'（交互路径不得内嵌）", async () => {

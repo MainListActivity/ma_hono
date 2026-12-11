@@ -561,8 +561,25 @@ export const createApp = (options: AppOptions) => {
     const promptNone = (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none");
     if (!promptNone) return false;
     const frameClient = await clientRepository.findByClientId(url.searchParams.get("client_id") ?? "");
-    return frameClient !== null
-      && frameClient.redirectUris.includes(url.searchParams.get("redirect_uri") ?? "");
+    const redirectUri = url.searchParams.get("redirect_uri") ?? "";
+    if (frameClient === null || !frameClient.redirectUris.includes(redirectUri)) return false;
+    // dot 复核（2026-12-11 第二轮）：「已验证的网页客户端」——回调必须属于内嵌方
+    // 自己的源。否则 l.maplayer.top 一旦 XSS，攻击者可用隐藏 iframe 走 prompt=none
+    // 静默收割其它登记客户端（连接器等）的授权码。redirect 源 ∈ frame-ancestors 源
+    // 清单时例外才成立——只有回到内嵌方自己的静默回调才能被它内嵌。
+    try {
+      const redirectOrigin = new URL(redirectUri).origin;
+      const frameOrigins = frameAncestorsValue.split(/\s+/u).filter((v) => v.startsWith("https://"));
+      return frameOrigins.length > 0 && frameOrigins.some((v) => {
+        try {
+          return new URL(v).origin === redirectOrigin;
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
   };
   app.use("/authorize", async (context, next) => {
     const eligible = await silentFrameEligible(context);
