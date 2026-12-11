@@ -484,6 +484,9 @@ export interface AppOptions {
   /** frame-ancestors 值（CSP）：授权/登录页只允许这些源内嵌——静默续期 iframe 的
    * 合法宿主。缺省 'none'（任何页面都不可被内嵌，最安全）。生产配置 l.maplayer.top。 */
   frameAncestors?: string;
+  /** refresh_token 停发名单（老板裁决 2026-12-11）：名单内客户端不签发不兑换；
+   * 其余客户端（含未登记 refresh_token 授权的）行为不变。 */
+  noRefreshTokenClientIds?: readonly string[];
   /** Root domain, e.g. "maplayer.top". Used to build login redirect URLs: https://auth.{authDomain}/login/{slug} */
   authDomain: string;
   browserSessionRepository?: BrowserSessionRepository;
@@ -3119,6 +3122,7 @@ export const createApp = (options: AppOptions) => {
         requestedClientId: formData.get("client_id")?.toString() ?? null,
         requestedClientSecret: formData.get("client_secret")?.toString() ?? null
       },
+      noRefreshTokenClientIds: options.noRefreshTokenClientIds,
       signer,
       userRepository,
       claimHookFetcher

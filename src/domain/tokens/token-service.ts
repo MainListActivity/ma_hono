@@ -825,10 +825,12 @@ const issueTokenSet = async ({
   remoteGrant,
   ttlSecondsOverride,
   userRepository,
-  claimHookFetcher
+  claimHookFetcher,
+  noRefreshTokenClientIds
 }: {
   remoteGrant?: { id: string; expiresAt: string };
   ttlSecondsOverride?: number;
+  noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
@@ -886,10 +888,11 @@ const issueTokenSet = async ({
     ttlSeconds,
     userId
   });
-  // grant_types 门禁（dot 复核 2026-12-11）：客户端未登记 refresh_token 授权时
-  // 不签发也不落库——此前无条件签发，网页客户端虽被代理剥离、refresh 链却
-  // 在 IdP 侧真实存在（泄露面与审计噪音）。登记了的连接器客户端不受影响。
-  const mayIssueRefreshToken = client.grantTypes.includes("refresh_token");
+  // 停发名单（老板裁决 2026-12-11，取代 grant_types 门禁——管理接口根本登记不了
+  // refresh_token，生产 6 个客户端未登记却在用）：只有名单内的客户端不签发不落库。
+  // 网页客户端在名单内——它经代理剥离本来就用不了 refresh 链，停发消除泄露面；
+  // 其余客户端（控制台、运营代理、连接器等）行为一字不变。
+  const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
       claims: idTokenClaims,
@@ -1431,8 +1434,10 @@ export const exchangeAuthorizationCode = async ({
   request,
   signer,
   userRepository,
-  claimHookFetcher
+  claimHookFetcher,
+  noRefreshTokenClientIds
 }: {
+  noRefreshTokenClientIds?: readonly string[];
   authorizationCodeRepository: AuthorizationCodeRepository;
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
@@ -1475,9 +1480,9 @@ export const exchangeAuthorizationCode = async ({
   }
 
   if (request.grantType === "refresh_token") {
-    // grant_types 门禁（dot 复核 2026-12-11）：未登记 refresh_token 授权的客户端
-    // 不得兑换——与签发侧对称，防御登记外客户端持票续期。
-    if (!authenticatedClient.client.grantTypes.includes("refresh_token")) {
+    // 停发名单（老板裁决 2026-12-11）：名单内客户端不得兑换——与签发侧对称，
+    // 已签发的旧票一并失效。名单外客户端（含未登记 refresh_token 授权的）照旧。
+    if ((noRefreshTokenClientIds ?? []).includes(authenticatedClient.client.clientId)) {
       return {
         kind: "error",
         clientId: authenticatedClient.client.clientId,
@@ -1622,6 +1627,7 @@ export const exchangeAuthorizationCode = async ({
 
     try {
       const tokenSet = await issueTokenSet({
+        noRefreshTokenClientIds,
         accessTokenClaimsRepository,
         client: authenticatedClient.client,
         clientAuthMethodPolicyRepository,
@@ -1717,6 +1723,7 @@ export const exchangeAuthorizationCode = async ({
 
   if (request.grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
     return await redeemRemoteGrant({
+      noRefreshTokenClientIds,
       accessTokenClaimsRepository,
       client: authenticatedClient.client,
       clientAuthMethodPolicyRepository,
@@ -1843,6 +1850,7 @@ export const exchangeAuthorizationCode = async ({
   try {
     const client = authenticatedClient.client;
     const response = await issueTokenSet({
+      noRefreshTokenClientIds,
       accessTokenClaimsRepository,
       client,
       clientAuthMethodPolicyRepository,
@@ -2137,6 +2145,7 @@ const redeemAgentToken = async ({
 };
 
 const redeemRemoteGrant = async ({
+  noRefreshTokenClientIds,
   accessTokenClaimsRepository,
   client,
   clientAuthMethodPolicyRepository,
@@ -2149,6 +2158,7 @@ const redeemRemoteGrant = async ({
   userRepository,
   claimHookFetcher
 }: {
+  noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
   refreshTokenRepository: RefreshTokenRepository;
@@ -2231,6 +2241,7 @@ const redeemRemoteGrant = async ({
   ).join(" ");
 
   const tokenSet = await issueTokenSet({
+    noRefreshTokenClientIds,
     accessTokenClaimsRepository,
     client,
     clientAuthMethodPolicyRepository,

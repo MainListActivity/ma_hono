@@ -153,6 +153,9 @@ export default {
       frameAncestors: typeof env.FRAME_ANCESTORS === "string" && env.FRAME_ANCESTORS.trim().length > 0
         ? env.FRAME_ANCESTORS.trim()
         : "'none'",
+      noRefreshTokenClientIds: typeof env.NO_REFRESH_TOKEN_CLIENT_IDS === "string"
+        ? env.NO_REFRESH_TOKEN_CLIENT_IDS.split(",").map((v) => v.trim()).filter((v) => v.length > 0)
+        : [],
       authorizeSessionResolver: async (context) => {
         const sessionToken = getCookieValue(context.req.header("cookie"), browserSessionCookieName);
 

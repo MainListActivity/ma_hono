@@ -554,19 +554,17 @@ describe("/token", () => {
     await expect(reusedResponse.json()).resolves.toEqual({ error: "invalid_grant" });
   });
 
-  it("grant_types 门禁（dot 2026-12-11）：未登记 refresh_token 的客户端不签发、不接受兑换", async () => {
+  it("停发名单（老板裁决 2026-12-11）：名单内客户端不签发、不接受兑换（即便登记了 refresh_token）", async () => {
     const { signer } = await createSigner();
-    // 网页形态客户端：grant_types 只有 authorization_code（生产 b10df483 同款形态）
-    const webLikeClient = await createClient({
+    const webClient = await createClient({
       authMethod: "client_secret_basic",
-      clientId: "client_web_no_refresh",
+      clientId: "client_web_denied",
       secret: "web-secret"
     });
-    const webClient = { ...webLikeClient, grantTypes: ["authorization_code"] };
     const codeRepository = new MemoryAuthorizationCodeRepository();
     const refreshTokenRepository = new MemoryRefreshTokenRepository();
     await seedAuthorizationCode({
-      code: "code-web-no-refresh",
+      code: "code-web-denied",
       clientId: webClient.clientId,
       codeRepository,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
@@ -581,6 +579,7 @@ describe("/token", () => {
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
       managementApiToken: "",
+      noRefreshTokenClientIds: ["client_web_denied"],
       oidcHost: "idp.example.test",
       authDomain: "auth.example.test",
       signer,
@@ -595,7 +594,7 @@ describe("/token", () => {
     const exchangeResponse = await exchangeCode({
       app,
       clientId: webClient.clientId,
-      code: "code-web-no-refresh",
+      code: "code-web-denied",
       codeVerifier: "verifier-123456",
       redirectUri: "https://app.acme.test/callback",
       secret: "web-secret",
@@ -607,7 +606,7 @@ describe("/token", () => {
     expect(exchangeBody.refresh_token).toBeUndefined();
     expect(refreshTokenRepository.listRefreshTokens()).toEqual([]);
 
-    // 兑换侧：即便持票（构造场景），未登记客户端的 refresh 请求直接 unauthorized_client
+    // 兑换侧：名单内客户端的 refresh 请求直接 unauthorized_client——旧票一并失效
     const refreshResponse = await exchangeRefreshToken({
       app,
       clientId: webClient.clientId,
@@ -618,6 +617,73 @@ describe("/token", () => {
     });
     expect(refreshResponse.status).toBe(400);
     expect(await refreshResponse.json()).toMatchObject({ error: "unauthorized_client" });
+  });
+
+  it("停发名单外：未登记 refresh_token 授权的客户端照旧签发与兑换（生产控制台形态回归）", async () => {
+    const { signer } = await createSigner();
+    // 生产公司控制台同款形态：grant_types 只有 authorization_code、不在停发名单——
+    // 管理接口登记不了 refresh_token，但它确实在用 refresh 续期，行为必须一字不变
+    const consoleLike = await createClient({
+      authMethod: "client_secret_basic",
+      clientId: "client_console_unlisted",
+      secret: "console-secret"
+    });
+    const consoleClient = { ...consoleLike, grantTypes: ["authorization_code"] };
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    const refreshTokenRepository = new MemoryRefreshTokenRepository();
+    await seedAuthorizationCode({
+      code: "code-console-unlisted",
+      clientId: consoleClient.clientId,
+      codeRepository,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      issuer: "https://idp.example.test/t/acme"
+    });
+
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository,
+      clientRepository: new MemoryClientRepository([consoleClient]),
+      refreshTokenRepository,
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      noRefreshTokenClientIds: ["some_other_client"],
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      signer,
+      tenantRepository,
+      userRepository: tokenTestUsers,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+
+    // 签发侧：照旧签发 refresh_token 并落库
+    const exchangeResponse = await exchangeCode({
+      app,
+      clientId: consoleClient.clientId,
+      code: "code-console-unlisted",
+      codeVerifier: "verifier-123456",
+      redirectUri: "https://app.acme.test/callback",
+      secret: "console-secret",
+      useBasicAuth: true,
+      requestUrl: "https://idp.example.test/t/acme/token"
+    });
+    expect(exchangeResponse.status).toBe(200);
+    const exchangeBody = (await exchangeResponse.json()) as { refresh_token?: string };
+    expect(typeof exchangeBody.refresh_token).toBe("string");
+    expect(refreshTokenRepository.listRefreshTokens()).toHaveLength(1);
+
+    // 兑换侧：照旧可续期
+    const refreshResponse = await exchangeRefreshToken({
+      app,
+      clientId: consoleClient.clientId,
+      refreshToken: exchangeBody.refresh_token!,
+      requestUrl: "https://idp.example.test/t/acme/token",
+      secret: "console-secret",
+      useBasicAuth: true
+    });
+    expect(refreshResponse.status).toBe(200);
   });
 
   it("失败即拒（dot 2026-12-11）：refresh 时用户缺行或已停用 → invalid_grant，不续票", async () => {
