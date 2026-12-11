@@ -474,6 +474,8 @@ class EmptyUserRepository implements UserRepository {
 }
 
 export interface AppOptions {
+  /** 测试物料账号停用邮箱规则（platform_config.test_user_disable_email_pattern）；未配置即受限路径全拒。函数形式按调用点懒加载。 */
+  testUserDisableEmailPattern?: string | null | (() => Promise<string | null>);
   adminBootstrapPasswordHash: string;
   adminWhitelist: string[];
   adminRepository?: AdminRepository;
@@ -531,6 +533,7 @@ export interface AppOptions {
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;
+
   const adminWhitelist = options.adminWhitelist;
   const authDomain = options.authDomain;
   const adminRepository = options.adminRepository ?? new EmptyAdminRepository();
@@ -4607,11 +4610,27 @@ export const createApp = (options: AppOptions) => {
   });
 
   app.patch("/admin/tenants/:tenantId/users/:userId", async (context) => {
-    const scopeGate = await requireAdminScope(context.req.header("authorization"), "user.write");
-    if (!scopeGate.ok) {
-      return context.json({ error: scopeGate.error }, scopeGate.status);
+    // 最小能力（老板裁决 2026-12-10）：production provision 主体不授予 user.write——
+    // 该 scope 无租户与用户范围，等于能停用/恢复任意租户任意用户。
+    // 持 user.provision 的服务主体只允许：body 精确为 {"status":"disabled"}、
+    // ck 租户、目标邮箱整串命中服务端配置的测试邮箱规则；规则未配置即全拒。
+    // 恢复 active、其它邮箱、其它租户一律 403。人类 admin 与 user.write 主体不受影响。
+    const writeGate = await requireAdminScope(context.req.header("authorization"), "user.write");
+    let constrainedByProvisionScope = false;
+    let patchAuth;
+    if (writeGate.ok) {
+      patchAuth = writeGate.auth;
+    } else {
+      const provisionGate = await requireAdminScope(context.req.header("authorization"), "user.provision");
+      if (!provisionGate.ok) {
+        return context.json({ error: writeGate.error }, writeGate.status);
+      }
+      patchAuth = provisionGate.auth;
+      // requireAdminScope 只对 service_principal 校验 scope；人类 admin 走到这里说明
+      // writeGate 因其它原因失败——不落入受限路径（其失败原样返回，见上）。
+      constrainedByProvisionScope = provisionGate.auth.kind === "service_principal";
     }
-    const actor = auditActorFromAuthorization(scopeGate.auth);
+    const actor = auditActorFromAuthorization(patchAuth);
 
     const tenantId = context.req.param("tenantId");
     const userId = context.req.param("userId");
@@ -4628,8 +4647,50 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    if ((await tenantRepository.findById(tenantId)) === null) {
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null) {
       return context.json({ error: "tenant_not_found" }, 404);
+    }
+
+    if (constrainedByProvisionScope) {
+      const exactKeys = Object.keys(payload).filter((key) => (payload as Record<string, unknown>)[key] !== undefined);
+      const bodyAllowed = exactKeys.length === 1 && exactKeys[0] === "status" && requestedStatus === "disabled";
+      let emailAllowed = false;
+      let ruleConfigured = false;
+      const configuredRule = typeof options.testUserDisableEmailPattern === "function"
+        ? await options.testUserDisableEmailPattern().catch(() => null)
+        : options.testUserDisableEmailPattern ?? null;
+      if (bodyAllowed && tenant.slug === "ck" && typeof configuredRule === "string" && configuredRule.length > 0) {
+        ruleConfigured = true;
+        try {
+          const rule = new RegExp(`^(?:${configuredRule})$`, "i");
+          const target = await userRepository.findUserById(tenantId, userId);
+          emailAllowed = target !== null && rule.test(target.email.trim());
+        } catch {
+          emailAllowed = false;
+        }
+      }
+      if (!bodyAllowed || tenant.slug !== "ck" || !ruleConfigured || !emailAllowed) {
+        await recordAuditEventBestEffort({
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          tenantId,
+          eventType: "user.status_change.denied",
+          targetType: "user",
+          targetId: userId,
+          payload: {
+            via: "provision_constrained",
+            reason: !bodyAllowed
+              ? "only_status_disabled_allowed"
+              : tenant.slug !== "ck"
+                ? "tenant_not_ck"
+                : !ruleConfigured
+                  ? "disable_rule_unconfigured"
+                  : "email_not_test_material"
+          }
+        });
+        return context.json({ error: "forbidden" }, 403);
+      }
     }
 
     const result = await changeUserStatus({
@@ -4668,7 +4729,8 @@ export const createApp = (options: AppOptions) => {
         targetId: result.user.id,
         payload: {
           from: result.previousStatus,
-          to: result.user.status
+          to: result.user.status,
+          ...(constrainedByProvisionScope ? { via: "provision_constrained" } : {})
         }
       });
     }

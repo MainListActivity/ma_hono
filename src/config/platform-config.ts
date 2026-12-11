@@ -98,3 +98,19 @@ export const loadContentReaderIssuancePolicy = async (
     return null;
   }
 };
+
+/**
+ * 可选的测试物料账号停用规则（老板裁决 2026-12-10：production provision 主体不授予
+ * user.write——它无租户与用户范围）。持 user.provision 的服务主体只允许 PATCH
+ * 停用「邮箱整串命中该正则」的账号且仅限 ck 租户；规则未配置即全拒。
+ */
+export const loadTestUserDisableEmailPattern = async (
+  db: D1Database
+): Promise<string | null> => {
+  const { results } = await db
+    .prepare(`SELECT value FROM platform_config WHERE key = ?`)
+    .bind("test_user_disable_email_pattern")
+    .all<{ value: string }>();
+  const value = results[0]?.value?.trim();
+  return value ? value : null;
+};

@@ -6,7 +6,8 @@ import { createRuntimeRepositories } from "./adapters/db/drizzle/runtime";
 import { readRuntimeConfig } from "./config/env";
 import {
   loadContentReaderIssuancePolicy,
-  loadPlatformConfig
+  loadPlatformConfig,
+  loadTestUserDisableEmailPattern
 } from "./config/platform-config";
 import type { BrowserSessionRepository } from "./domain/authentication/repository";
 import {
@@ -142,6 +143,8 @@ export default {
     };
 
     const app = createApp({
+      testUserDisableEmailPattern: () =>
+        cachedMetadataRead("test-user-disable-pattern", "singleton", () => loadTestUserDisableEmailPattern(runtimeConfig.db), runtimeConfig.db),
       adminBootstrapPasswordHash: platformConfig.adminBootstrapPasswordHash,
       adminWhitelist: platformConfig.adminWhitelist,
       adminRepository: repositories.adminRepository,

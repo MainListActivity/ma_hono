@@ -1,0 +1,244 @@
+import { describe, expect, it } from "vitest";
+
+import { MemoryAccessTokenClaimsRepository } from "../../src/adapters/db/memory/memory-access-token-claims-repository";
+import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
+import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
+import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
+import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
+import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
+import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
+import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
+import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
+import { createApp } from "../../src/app/app";
+import type { KeyRepository } from "../../src/domain/keys/repository";
+import type { SigningKeySigner } from "../../src/domain/keys/signer";
+import type { User } from "../../src/domain/users/types";
+
+const bootstrapHash = "1:AQEBAQEBAQEBAQEBAQEBAQ:-niO1HggQYX5120bMdQ1NLtflreXdKdYKUoUQe1oPdI";
+const timestamp = "2026-01-01T00:00:00.000Z";
+const TEST_PATTERN = "(?:yyx6953119[+][a-z0-9-]{1,40}@gmail[.]com|qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top)";
+
+const keyRotationRepository: KeyRepository = {
+  async listActiveKeysForTenant() {
+    return [];
+  },
+  async retireActiveKeysForTenant() {}
+};
+
+const keyRotationSigner: SigningKeySigner = {
+  async loadActiveSigningKeyMaterial() {
+    return null;
+  },
+  async ensureActiveSigningKeyMaterial(tenantId: string) {
+    return {
+      key: {
+        id: "key_rotated",
+        tenantId,
+        kid: "kid_rotated",
+        alg: "RS256",
+        kty: "RSA",
+        status: "active",
+        publicJwk: { kty: "RSA", kid: "kid_rotated", alg: "RS256", use: "sig" }
+      },
+      privateJwk: { kty: "RSA", kid: "kid_rotated", alg: "RS256" }
+    };
+  }
+};
+
+const makeUser = (tenantId: string, id: string, email: string): User => ({
+  id,
+  tenantId,
+  email,
+  emailVerified: true,
+  username: null,
+  displayName: id,
+  status: "active",
+  kind: "human",
+  createdAt: timestamp,
+  updatedAt: timestamp
+});
+
+const createFixture = (options: { withPattern?: boolean } = {}) => {
+  const adminRepository = new MemoryAdminRepository({
+    adminUsers: [{ email: "admin@example.test", id: "admin_1", status: "active" }]
+  });
+  const auditRepository = new MemoryAuditRepository();
+  const tenantRepository = new MemoryTenantRepository([
+    {
+      id: "tenant_ck",
+      slug: "ck",
+      displayName: "CK",
+      status: "active",
+      issuers: []
+    },
+    {
+      id: "tenant_company",
+      slug: "company",
+      displayName: "Company",
+      status: "active",
+      issuers: []
+    }
+  ]);
+  const userRepository = new MemoryUserRepository({
+    users: [
+      makeUser("tenant_ck", "u_testkit", "qa-cce-synth@qa.maplayer.top"),
+      makeUser("tenant_ck", "u_gmail_alias", "yyx6953119+qa-synthmon3@gmail.com"),
+      makeUser("tenant_ck", "u_customer", "lawyer@example.com"),
+      makeUser("tenant_ck", "u_admin_member", "admin@example.test"),
+      makeUser("tenant_company", "u_company_testish", "qa-cce-synth@qa.maplayer.top"),
+      makeUser("tenant_company", "u_company_staff", "ops@company.test")
+    ]
+  });
+  const app = createApp({
+    accessTokenClaimsRepository: new MemoryAccessTokenClaimsRepository(),
+    adminBootstrapPasswordHash: bootstrapHash,
+    adminWhitelist: ["admin@example.test"],
+    adminRepository,
+    auditRepository,
+    clientAuthMethodPolicyRepository: new MemoryClientAuthMethodPolicyRepository(),
+    clientRepository: new MemoryClientRepository(),
+    keyRepository: keyRotationRepository,
+    managementApiToken: "mgmt-token",
+    oidcHost: "idp.example.test",
+    authDomain: "auth.example.test",
+    signer: keyRotationSigner,
+    tenantRepository,
+    totpRepository: new MemoryTotpRepository(),
+    mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+    totpEncryptionKey: new Uint8Array(32).fill(0),
+    userRepository,
+    ...(options.withPattern === false ? {} : { testUserDisableEmailPattern: TEST_PATTERN })
+  });
+  return { app, adminRepository, auditRepository, tenantRepository, userRepository };
+};
+
+const loginAsAdmin = async (app: ReturnType<typeof createFixture>["app"]) => {
+  const response = await app.request("https://idp.example.test/admin/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "admin@example.test", password: "bootstrap-secret" })
+  });
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { session_token: string }).session_token;
+};
+
+const mintPrincipal = async (
+  app: ReturnType<typeof createFixture>["app"],
+  sessionToken: string,
+  scopes: string[]
+) => {
+  const response = await app.request("https://idp.example.test/admin/service-principals", {
+    method: "POST",
+    headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ label: "scope-check", scopes })
+  });
+  expect(response.status).toBe(201);
+  return (await response.json()) as { id: string; token: string };
+};
+
+const patchUser = (
+  app: ReturnType<typeof createFixture>["app"],
+  token: string,
+  tenantId: string,
+  userId: string,
+  body: unknown
+) =>
+  app.request(`https://idp.example.test/admin/tenants/${tenantId}/users/${userId}`, {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+
+describe("user.provision 受限停用（最小能力）", () => {
+  it("允许停用 ck 租户内邮箱命中测试规则的账号并写审计", async () => {
+    const { app, auditRepository, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["tenant.read", "user.read", "user.provision"]);
+
+    const res = await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "disabled" });
+    expect(res.status).toBe(200);
+    await expect(userRepository.findUserById("tenant_ck", "u_testkit")).resolves.toMatchObject({ status: "disabled" });
+
+    const gmail = await patchUser(app, provisioner.token, "tenant_ck", "u_gmail_alias", { status: "disabled" });
+    expect(gmail.status).toBe(200);
+
+    const events = auditRepository.listEvents();
+    expect(events.find((event) => event.eventType === "user.status_changed" && event.targetId === "u_testkit")).toMatchObject({
+      actorType: "service_principal",
+      payload: { from: "active", to: "disabled", via: "provision_constrained" }
+    });
+  });
+
+  it("负例：普通客户邮箱不命中规则 → 403 且状态不变", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const res = await patchUser(app, provisioner.token, "tenant_ck", "u_customer", { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", "u_customer")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("负例：owner/admin 成员邮箱不命中规则 → 403", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const res = await patchUser(app, provisioner.token, "tenant_ck", "u_admin_member", { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", "u_admin_member")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("负例：公司租户即使邮箱命中规则也 → 403", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const res = await patchUser(app, provisioner.token, "tenant_company", "u_company_testish", { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_company", "u_company_testish")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("负例：恢复 active、附加字段、规则未配置 → 一律 403", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    // 恢复 active
+    expect((await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "active" })).status).toBe(403);
+    // 附加字段
+    expect((await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "disabled", display_name: "x" })).status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", "u_testkit")).resolves.toMatchObject({ status: "active" });
+
+    // 规则未配置即全拒
+    const bare = createFixture({ withPattern: false });
+    const bareSession = await loginAsAdmin(bare.app);
+    const bareProvisioner = await mintPrincipal(bare.app, bareSession, ["user.provision"]);
+    expect((await patchUser(bare.app, bareProvisioner.token, "tenant_ck", "u_testkit", { status: "disabled" })).status).toBe(403);
+
+    // 拒绝也写审计
+    const denied = bare.auditRepository.listEvents().find((event) => event.eventType === "user.status_change.denied");
+    expect(denied).toMatchObject({ payload: { via: "provision_constrained", reason: "disable_rule_unconfigured" } });
+  });
+
+  it("user.write 主体与人类 admin 不受限：恢复 active 与普通客户均可", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const writer = await mintPrincipal(app, sessionToken, ["user.write"]);
+
+    // user.write：普通客户可停用、可恢复
+    expect((await patchUser(app, writer.token, "tenant_ck", "u_customer", { status: "disabled" })).status).toBe(200);
+    expect((await patchUser(app, writer.token, "tenant_ck", "u_customer", { status: "active" })).status).toBe(200);
+
+    // 人类 admin：公司租户不受影响
+    expect((await patchUser(app, sessionToken, "tenant_company", "u_company_staff", { status: "disabled" })).status).toBe(200);
+    await expect(userRepository.findUserById("tenant_company", "u_company_staff")).resolves.toMatchObject({ status: "disabled" });
+  });
+
+  it("没有任何 scope 的 token 依旧 403", async () => {
+    const { app } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const reader = await mintPrincipal(app, sessionToken, ["user.read"]);
+    expect((await patchUser(app, reader.token, "tenant_ck", "u_testkit", { status: "disabled" })).status).toBe(403);
+  });
+});
