@@ -1,3 +1,4 @@
+import { listedOwner, protectsClient, type OwnerPolicy } from "../tokens/owner-policy";
 import type { ClientRepository } from "../clients/repository";
 import type { ResolvedIssuerContext } from "../tenants/types";
 import { sha256Base64Url } from "../../lib/hash";
@@ -192,6 +193,7 @@ const buildValidatedAuthorizeRequest = async ({
 };
 
 export const authorizeRequest = async ({
+  ownerPolicy,
   authMethod = null,
   authorizationCodeRepository,
   clientRepository,
@@ -218,6 +220,7 @@ export const authorizeRequest = async ({
   /** OIDC prompt=none：禁止任何交互。无会话/需同意时必须按协议回错误重定向，
    * 绝不跳转登录页或同意页（否则 iframe 静默续期会变成框内登录页）。 */
   promptNone?: boolean;
+  ownerPolicy?: OwnerPolicy;
 }): Promise<AuthorizeRequestResult> => {
   const validatedRequest = await buildValidatedAuthorizeRequest({
     clientRepository,
@@ -276,6 +279,11 @@ export const authorizeRequest = async ({
     };
   }
 
+  if (protectsClient(ownerPolicy, validatedRequest.tenantId, validatedRequest.clientId)
+    && (session.tenantId !== validatedRequest.tenantId || !listedOwner(ownerPolicy, session.tenantId, validatedRequest.clientId, session.userId))) {
+    return { kind:"error", error:"access_denied", clientId:validatedRequest.clientId, redirectUri:validatedRequest.redirectUri,
+      state:validatedRequest.state, shouldRedirect:true };
+  }
   if (!canAutoApproveAuthorization(validatedRequest) && !consentGranted) {
     if (promptNone) {
       return {

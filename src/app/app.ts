@@ -1,3 +1,4 @@
+import { type OwnerPolicy, OwnerGrantDenied } from "../domain/tokens/owner-policy";
 import {
   backgroundEmailWork, connectingIp, deliverAccountEmail, emailActionUrl,
   mountTransactionalEmailRoutes, normalizeEmailInput, type TransactionalEmailOptions
@@ -494,6 +495,7 @@ export interface AppOptions {
   /** refresh_token 停发名单（老板裁决 2026-12-11）：名单内客户端不签发不兑换；
    * 其余客户端（含未登记 refresh_token 授权的）行为不变。 */
   noRefreshTokenClientIds?: readonly string[];
+  ownerPolicy?: OwnerPolicy;
   /** Root domain, e.g. "maplayer.top". Used to build login redirect URLs: https://auth.{authDomain}/login/{slug} */
   authDomain: string;
   browserSessionRepository?: BrowserSessionRepository;
@@ -1217,6 +1219,7 @@ export const createApp = (options: AppOptions) => {
         ? null
         : resolvedSession;
     const result = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authorizationCodeRepository,
       clientRepository,
       issuerContext,
@@ -1477,6 +1480,7 @@ export const createApp = (options: AppOptions) => {
     }
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: null,
       authorizationCodeRepository,
       clientRepository,
@@ -1792,6 +1796,7 @@ export const createApp = (options: AppOptions) => {
     );
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: "password",
       authorizationCodeRepository,
       clientRepository,
@@ -2077,6 +2082,7 @@ export const createApp = (options: AppOptions) => {
     );
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: "magic_link",
       authorizationCodeRepository,
       clientRepository,
@@ -2440,6 +2446,7 @@ export const createApp = (options: AppOptions) => {
     );
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: "passkey",
       authorizationCodeRepository,
       clientRepository,
@@ -2567,6 +2574,7 @@ export const createApp = (options: AppOptions) => {
     );
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: challenge.authMethod ?? null,
       authorizationCodeRepository,
       clientRepository,
@@ -3117,6 +3125,7 @@ export const createApp = (options: AppOptions) => {
     const subjectTokenType = formData.get("subject_token_type")?.toString() ?? null;
     const isAgentExchange = isAgentTokenExchangeRequest({ grantType, subjectTokenType });
     const result = await exchangeAuthorizationCode({
+      ownerPolicy: options.ownerPolicy,
       authorizationCodeRepository,
       accessTokenClaimsRepository,
       clientAuthMethodPolicyRepository,
@@ -3143,7 +3152,14 @@ export const createApp = (options: AppOptions) => {
       signer,
       userRepository,
       claimHookFetcher
+    }).catch((error: unknown) => {
+      if (error instanceof OwnerGrantDenied) return null;
+      throw error;
     });
+    if (result === null) {
+      context.header("Cache-Control", "no-store");
+      return context.json({ error: "invalid_grant" }, 400);
+    }
 
     if (result.kind === "error") {
       await recordAuditEventBestEffort({
@@ -3361,6 +3377,7 @@ export const createApp = (options: AppOptions) => {
         ? (body as Record<string, unknown>)
         : {};
     const result = await issueScopeToken({
+      ownerPolicy: options.ownerPolicy,
       accessTokenClaimsRepository,
       clientRepository,
       contentReaderPolicy: await resolveContentReaderPolicy(),
@@ -3378,7 +3395,14 @@ export const createApp = (options: AppOptions) => {
       signer,
       userRepository,
       claimHookFetcher
+    }).catch((error: unknown) => {
+      if (error instanceof OwnerGrantDenied) return null;
+      throw error;
     });
+    if (result === null) {
+      context.header("Cache-Control", "no-store");
+      return context.json({ error: "invalid_grant" }, 400);
+    }
 
     if (result.kind === "error") {
       await recordAuditEventBestEffort({
@@ -4145,6 +4169,7 @@ export const createApp = (options: AppOptions) => {
     );
 
     const authorizationResult = await authorizeRequest({
+      ownerPolicy: options.ownerPolicy,
       authMethod: "password",
       authorizationCodeRepository,
       clientRepository,
@@ -6033,7 +6058,14 @@ export const createApp = (options: AppOptions) => {
       subject: "admin",
       tenantId: issuerContext.tenant.id,
       username: "admin"
+    }).catch((error: unknown) => {
+      if (error instanceof OwnerGrantDenied) return null;
+      throw error;
     });
+    if (surrealAccessToken === null) {
+      context.header("Cache-Control", "no-store");
+      return context.json({ error: "invalid_grant" }, 400);
+    }
 
     let surrealResponse: Response;
     try {

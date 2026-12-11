@@ -23,6 +23,7 @@ import { sha256Base64Url } from "../../src/lib/hash";
 const tokenTestUsers = new MemoryUserRepository({
   users: [{
     id: "user_123",
+    kind: "human",
     tenantId: "tenant_acme",
     email: "user123@acme.test",
     emailVerified: true,
@@ -1769,5 +1770,53 @@ describe("/token", () => {
     });
     expect(revoked.status).toBe(200);
     await expect((await introspect()).json()).resolves.toEqual({ active: false });
+  });
+});
+
+describe("deployment protected owner client (synthetic)", () => {
+  it("re-evaluates stored userId on code/refresh, refuses wrong tuple and missing configuration before returning any tokens", async () => {
+    const { MemoryAccessTokenClaimsRepository } = await import("../../src/adapters/db/memory/memory-access-token-claims-repository");
+    const { readOwnerPolicy } = await import("../../src/domain/tokens/owner-policy");
+    const claims = new MemoryAccessTokenClaimsRepository();
+    const {signer} = await createSigner();
+    const client = await createClient({authMethod:"client_secret_basic",clientId:"test_owner_console",secret:"fixture-secret"});
+    const ordinary = await createClient({authMethod:"client_secret_basic",clientId:"test_other",secret:"fixture-secret"});
+    const issuer="https://idp.example.test/t/acme", requestUrl=issuer+"/token";
+    const codes=new MemoryAuthorizationCodeRepository(), refresh=new MemoryRefreshTokenRepository();
+    const bind=(subjects:string[], clientId=client.clientId)=>readOwnerPolicy({COMPANY_OWNER_POLICY:JSON.stringify({tenant:client.tenantId,client:clientId,subjects})});
+    const app=(ownerPolicy: ReturnType<typeof bind>,users=tokenTestUsers)=>createApp({
+      ownerPolicy, signer,tenantRepository,userRepository:users,auditRepository:new MemoryAuditRepository(),
+      authorizationCodeRepository:codes,accessTokenClaimsRepository:claims,refreshTokenRepository:refresh,
+      clientRepository:new MemoryClientRepository([client,ordinary]),adminBootstrapPasswordHash:"",adminWhitelist:[],managementApiToken:"",
+      oidcHost:"idp.example.test",authDomain:"auth.example.test",totpRepository:new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository:new MemoryMfaPasskeyChallengeRepository(),totpEncryptionKey:new Uint8Array(32)
+    });
+    const grant=async (clientId:string,ownerPolicy:ReturnType<typeof bind>, resource?:string,users=tokenTestUsers)=>{
+      const code=crypto.randomUUID();
+      await seedAuthorizationCode({code,clientId,resource,codeRepository:codes,expiresAt:new Date(Date.now()+60_000).toISOString(),issuer});
+      return exchangeCode({app:app(ownerPolicy,users),clientId,code,codeVerifier:"verifier-123456",redirectUri:"https://app.acme.test/callback",secret:"fixture-secret",useBasicAuth:true,requestUrl});
+    };
+    await claims.createMany(Object.entries({ns:"company",db:"main",ac:"owner",rl:'["Owner"]'}).map(([name,value])=>({
+      id:"fixture-"+name,clientId:client.id,tenantId:client.tenantId,claimName:name,sourceType:"fixed",fixedValue:value,
+      valueType:name==="rl"?"json":"string",userField:null,hookField:null,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()
+    })));
+    const allowed=bind(["user_123"]), denied=bind(["unrelated"]);
+    for(const policy of [denied,bind([]),bind(["user_123"],"wrong"),readOwnerPolicy({}),readOwnerPolicy({COMPANY_OWNER_POLICY:"{"})]){
+      const response=await grant(client.clientId,policy); expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({error:"invalid_grant"});
+    }
+    const otherAudience = await grant(client.clientId, allowed, "https://alternate.example.test");
+    expect(await otherAudience.json()).toEqual({error:"invalid_grant"});
+    const unavailable = new MemoryUserRepository({users:[]});
+    unavailable.findUserById = async () => { throw new Error("unavailable"); };
+    const unavailableGrant = await grant(client.clientId, allowed, undefined, unavailable);
+    expect(await unavailableGrant.json()).toEqual({error:"invalid_grant"});
+    const first=await grant(client.clientId,allowed); expect(first.status).toBe(200);
+    const token=(await first.json() as {refresh_token:string}).refresh_token;
+    const renew=(policy:ReturnType<typeof bind>)=>exchangeRefreshToken({app:app(policy),clientId:client.clientId,secret:"fixture-secret",refreshToken:token,useBasicAuth:true,requestUrl});
+    const stale=await renew(denied); expect(stale.status).toBe(400);expect(await stale.json()).toEqual({error:"invalid_grant"});
+    expect((await renew(allowed)).status).toBe(200);
+    const unrelated=await grant(ordinary.clientId,denied);expect(unrelated.status).toBe(200);
+    expect((await unrelated.json() as {refresh_token?:string}).refresh_token).toBeTruthy();
   });
 });

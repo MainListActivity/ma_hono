@@ -1,3 +1,4 @@
+import { readOwnerPolicy } from "./domain/tokens/owner-policy";
 import { Hono } from "hono";
 import { browserAuthorizationRedirect } from "./app/browser-authorization-redirect";
 import { createApp } from "./app/app";
@@ -181,6 +182,7 @@ export default {
       frameAncestors: typeof env.FRAME_ANCESTORS === "string" && env.FRAME_ANCESTORS.trim().length > 0
         ? env.FRAME_ANCESTORS.trim()
         : "'none'",
+      ownerPolicy: readOwnerPolicy(env),
       noRefreshTokenClientIds: typeof env.NO_REFRESH_TOKEN_CLIENT_IDS === "string"
         ? env.NO_REFRESH_TOKEN_CLIENT_IDS.split(",").map((v) => v.trim()).filter((v) => v.length > 0)
         : [],
