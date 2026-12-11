@@ -1,0 +1,119 @@
+import { Hono } from "hono";
+import { readFile, readdir } from "node:fs/promises";
+import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
+import { expect, it, vi } from "vitest";
+import { emailActionUrl, mountTransactionalEmailRoutes } from "../../src/app/transactional-email";
+import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
+import { createAccountEmailSignup } from "../../src/domain/messaging/account-email";
+import { provisionUser } from "../../src/domain/users/provision-user";
+import { readMailAlertConfig, drainMailAlerts } from "../../src/domain/transactional-email/company-alert";
+
+it("D63 routes stay neutral, bind POST to origin, and GET does not consume", async () => {
+  const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
+  try {
+    const db = platform.env.DB;
+    for (const name of (await readdir("drizzle/migrations")).filter(n=>n.endsWith(".sql")).sort()) {
+      await db.batch(unstable_splitSqlQuery(await readFile("drizzle/migrations/"+name,"utf8")).map(s=>db.prepare(s)));
+    }
+    const tenant = { id: "t", slug: "fixture" };
+    await db.prepare("INSERT INTO tenants VALUES (?,?,?,'active','0','0')").bind(tenant.id, tenant.slug, "Fixture").run();
+    const app = new Hono();
+    const users = new MemoryUserRepository();
+    const host = "auth.example.test", origin = "https://"+host;
+    const base = origin + "/t/fixture/email/";
+    const sent: Array<{ url: string; kind: string }> = [];
+    const send = vi.fn(async (input: { url: string; kind: string }) => { sent.push(input); return "sent" as const; });
+    const allowRequest = vi.fn(async () => true);
+    mountTransactionalEmailRoutes(app, { db, transport: { send, allowRequest } }, host, users,
+      async slug => slug === tenant.slug ? tenant : null);
+    await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"});
+    const post = (route: string, body: unknown, caller = origin) => app.request(base + route, {
+      method: "POST", headers: { Origin: caller, "Content-Type": "application/json" }, body: JSON.stringify(body)
+    });
+    const known = await post("verification/resend", { email: "known@example.test" });
+    const unknown = await post("verification/resend", { email: "unknown@example.test" });
+    expect([known.status, unknown.status]).toEqual([202,202]);
+    expect(await known.text()).toBe(await unknown.text());
+    expect(allowRequest).toHaveBeenCalledTimes(2);
+    expect(sent).toHaveLength(1);
+    const verifyUrl = new URL(sent[0]!.url);
+    const token = new URLSearchParams(verifyUrl.hash.slice(1)).get("token")!;
+    expect(verifyUrl.search).toBe("");
+    const landing = await app.request(base + "action/verify");
+    expect(landing.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(landing.headers.get("cache-control")).toContain("no-store");
+    expect(landing.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await landing.text()).not.toContain(token);
+    expect((await post("action/verify", { token, password: "fixture-only" }, "https://sibling.example.test")).status).toBe(400);
+    expect((await post("action/verify", { token, password: "fixture-only" })).status).toBe(200);
+    expect((await post("action/verify", { token, password: "fixture-only" })).status).toBe(400);
+    expect(await db.prepare("SELECT email_verified FROM users WHERE email='known@example.test'").first("email_verified")).toBe(1);
+    const reset = await post("password/request", { email: "known@example.test" });
+    expect(reset.status).toBe(202);
+    expect(sent.map(x=>x.kind)).toEqual(["verify","reset"]);
+
+    const invite = await provisionUser({ userRepository: users, tenantId: tenant.id,
+      email: "invite@example.test", displayName: "Fixture", invitationTtlMs: 30*60*1000 });
+    const invitationUrl = new URL(emailActionUrl(host, tenant.slug, "invite", invite.invitationToken, invite.user.id));
+    expect(invitationUrl.search).toBe("");
+    const payload = { token: invite.invitationToken, user: invite.user.id, password: "fixture-new" };
+    expect((await post("action/invite", {...payload, user: crypto.randomUUID()})).status).toBe(400);
+    expect((await post("action/invite", payload)).status).toBe(200);
+    expect((await post("action/invite", payload)).status).toBe(400);
+
+    await db.prepare("INSERT INTO transactional_email_alert(category,bucket) VALUES('day_limit','2026-01-02')").run();
+    const cfg = readMailAlertConfig({
+      EMAIL_ALERT_URL: "https://ops.example.test/rpc", EMAIL_ALERT_NS: "example",
+      EMAIL_ALERT_DB: "incidents", EMAIL_ALERT_ACCESS: "write_only",
+      EMAIL_ALERT_SOURCE: "example-service", EMAIL_ALERT_KEY: "fixture-only"
+    });
+    let accepted = false;
+    const mock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const method = JSON.parse(String(init?.body)).method;
+      return method === "signin" ? Response.json({result:"fixture-signed"})
+        : Response.json({result:[{status:accepted ? "OK" : "ERR"}]});
+    });
+    const now = () => new Date("2026-01-02T00:00:00Z");
+    await Promise.all([drainMailAlerts(db, cfg, mock, now), drainMailAlerts(db, cfg, mock, now)]);
+    expect(mock).toHaveBeenCalledTimes(2);
+    expect(await db.prepare("SELECT delivered FROM transactional_email_alert").first("delivered")).toBe(0);
+    accepted = true;
+    await drainMailAlerts(db, cfg, mock, () => new Date("2026-01-02T00:05:00Z"));
+    expect(await db.prepare("SELECT delivered FROM transactional_email_alert").first("delivered")).toBe(1);
+  } finally {
+    await platform.dispose();
+  }
+}, 60000);
+
+it("applies company-alert ACK semantics and ships only bounded category metadata", async () => {
+  const env = {
+    EMAIL_ALERT_URL: "https://ops.example.test/rpc", EMAIL_ALERT_NS: "example",
+    EMAIL_ALERT_DB: "incidents", EMAIL_ALERT_ACCESS: "write_only",
+    EMAIL_ALERT_SOURCE: "example-service", EMAIL_ALERT_KEY: "fixture-only"
+  };
+  const config = readMailAlertConfig(env);
+  expect(readMailAlertConfig({ ...env, EMAIL_ALERT_URL: "http://ops.example.test/rpc" })).toBe(null);
+  expect(readMailAlertConfig({ ...env, EMAIL_ALERT_KEY: "" })).toBe(null);
+  const run = vi.fn(async () => ({}));
+  const db = { prepare: () => ({
+    all: async () => ({ results: [{ category: "day_limit", bucket: "2026-01-02" }] }),
+    bind: () => ({ run, all: async () => ({ results: [{ category: "day_limit", bucket: "2026-01-02" }] }) })
+  }) } as unknown as D1Database;
+  const calls: unknown[] = [];
+  let accepted = false;
+  const mock = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body);
+    if (body.method === "signin") return Response.json({ result: "case-fixture" });
+    return Response.json({ result: [{ status: accepted ? "OK" : "ERR" }] });
+  }) as typeof fetch;
+  await drainMailAlerts(db, config, mock);
+  expect(run).not.toHaveBeenCalled();
+  accepted = true;
+  await drainMailAlerts(db, config, mock);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(calls[3]).toMatchObject({ params: [expect.any(String), {
+    key: "transactional-email:day_limit:2026-01-02", severity: "warning", detail: {}
+  }]});
+  expect(JSON.stringify(calls[3])).not.toContain("fixture-only");
+});

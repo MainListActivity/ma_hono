@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { TransactionalEmailOptions } from "../../src/app/transactional-email";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
@@ -143,9 +144,11 @@ const clientRepository = new MemoryClientRepository([
 
 const makeApp = (
   challengeRepo: TestLoginChallengeRepository,
-  policyRepo: MemoryClientAuthMethodPolicyRepository
+  policyRepo: MemoryClientAuthMethodPolicyRepository,
+  transactionalEmail?: TransactionalEmailOptions
 ) =>
   createApp({
+    transactionalEmail,
     adminBootstrapPasswordHash: "",
     adminWhitelist: [],
     managementApiToken: "",
@@ -338,4 +341,29 @@ describe("GET /login/:tenant/challenge-info", () => {
     expect(passwordMethod).toBeDefined();
     expect(passwordMethod?.allow_registration).toBe(true);
   });
+});
+
+it("D63 gates the new API and never makes a registration session before email confirmation", async () => {
+  const raw = "d63-signup-challenge";
+  const challenge = await buildChallenge(raw);
+  const repo = new TestLoginChallengeRepository([challenge]);
+  const policies = new MemoryClientAuthMethodPolicyRepository();
+  await policies.create(makePolicy({ password: { enabled: true, allowRegistration: true } }));
+  const origin = "https://auth.example.test";
+  const challengeInfo = origin + "/login/acme/challenge-info?login_challenge=" + raw;
+  const off = makeApp(repo, policies);
+  expect(await (await off.request(challengeInfo)).json()).not.toHaveProperty("transactional_email_available");
+  expect((await off.request(origin + "/t/acme/email/action/verify")).status).toBe(404);
+  const send = vi.fn(async () => "sent" as const);
+  const run = vi.fn(async () => false); // the same public response even for a throttled/unknown request
+  const on = makeApp(repo, policies, {db: {} as D1Database, transport: { allowRequest: run, send }});
+  expect(await (await on.request(challengeInfo)).json()).toHaveProperty("transactional_email_available", true);
+  const response = await on.request(origin + "/t/acme/register", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ login_challenge: raw, email: "fixture@example.test" })
+  });
+  expect(response.status).toBe(202);
+  expect(response.headers.get("set-cookie")).toBe(null);
+  expect(await response.json()).toEqual({accepted:true});
+  expect(send).not.toHaveBeenCalled();
 });

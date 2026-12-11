@@ -15,6 +15,9 @@ import {
 } from "./domain/authentication/session-service";
 import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
+import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
+import { createTransactionalMailTransport } from "./domain/transactional-email/transport";
+import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
 
@@ -22,7 +25,7 @@ type RuntimeEnv = Record<string, unknown>;
 
 const userSessionPrefix = "user_session:";
 
-const createKvBrowserSessionRepository = (kv: KVNamespace): BrowserSessionRepository => ({
+const createKvBrowserSessionRepository = (kv: KVNamespace, db: D1Database): BrowserSessionRepository => ({
   async create(session: BrowserSession): Promise<void> {
     const expirationTtl = Math.max(
       60,
@@ -42,7 +45,8 @@ const createKvBrowserSessionRepository = (kv: KVNamespace): BrowserSessionReposi
     }
 
     try {
-      return JSON.parse(storedSession) as BrowserSession;
+      const parsed = JSON.parse(storedSession) as BrowserSession;
+      return await isAccountEmailSessionCurrent(db, parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -121,7 +125,7 @@ export default {
       );
     }
     const browserSessionRepository = wrapWithTiming(
-      createKvBrowserSessionRepository(runtimeConfig.userSessionsKv),
+      createKvBrowserSessionRepository(runtimeConfig.userSessionsKv, runtimeConfig.db),
       "kv.session",
       timing
     );
@@ -142,7 +146,28 @@ export default {
       return new Uint8Array(await totpKeyObject!.arrayBuffer());
     };
 
+    const optionalVar = (name: string) => typeof env[name] === "string" ? env[name] as string : undefined;
+    const alertConfig = readMailAlertConfig(env);
+    const mailTransport = alertConfig ? createTransactionalMailTransport({
+      DB: runtimeConfig.db,
+      RESEND_API_KEY: optionalVar("RESEND_API_KEY"),
+      EMAIL_FROM_DOMAIN: optionalVar("EMAIL_FROM_DOMAIN"),
+      EMAIL_FROM: optionalVar("EMAIL_FROM")
+    }) : null;
+
     const app = createApp({
+      ...(mailTransport ? { transactionalEmail: { db: runtimeConfig.db, transport: {
+        ...mailTransport,
+        send: async (mail) => {
+          const result = await mailTransport.send(mail);
+          // Threshold alerts arrive on the request which reaches the cap; the existing
+          // daily Worker cron retries pending alerts even if mail traffic stops.
+          if (typeof executionContext?.waitUntil === "function") {
+            executionContext.waitUntil(drainMailAlerts(runtimeConfig.db, alertConfig));
+          }
+          return result;
+        }
+      } } } : {}),
       testUserDisableEmailPattern: () =>
         cachedMetadataRead("test-user-disable-pattern", "singleton", () => loadTestUserDisableEmailPattern(runtimeConfig.db), runtimeConfig.db),
       adminBootstrapPasswordHash: platformConfig.adminBootstrapPasswordHash,
@@ -269,6 +294,7 @@ export default {
 ,
   async scheduled(_event: unknown, env: RuntimeEnv, _ctx: unknown) {
     const runtimeConfig = readRuntimeConfig(env);
+    await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
     const repositories = await createRuntimeRepositories(runtimeConfig);
     const { purgeExpiredTestUsers } = await import("./domain/users/expired-user-purge");
     await purgeExpiredTestUsers({

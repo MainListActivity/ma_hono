@@ -256,7 +256,7 @@ export const registerUser = async (
     login_challenge: string;
     email: string;
     username?: string;
-    password: string;
+    password?: string;
   }
 ): Promise<Response> => {
   return fetch(`${BASE_URL}/t/${tenantSlug}/register`, {
@@ -363,6 +363,7 @@ export const updateClient = async (
 // ─── Tenant login API ────────────────────────────────────────────────────────
 
 export interface ChallengeInfo {
+  transactional_email_available?: boolean;
   tenant_display_name: string;
   methods: { method: string; allow_registration: boolean }[];
 }
@@ -381,6 +382,20 @@ export const getChallengeInfo = async (
     info: res.ok ? await res.json() as ChallengeInfo : null,
     locale: language === "en" || language === "zh" ? language : undefined
   };
+};
+
+export type EmailRequestKind = "password/request" | "verification/resend";
+
+export const requestAccountEmail = async (
+  tenantSlug: string, kind: EmailRequestKind, email: string
+): Promise<void> => {
+  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/${kind}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify({ email })
+  });
+  if (!response.ok || (await response.json()).accepted !== true) throw new Error("email_request_unavailable");
 };
 
 export const loginWithPassword = async (
