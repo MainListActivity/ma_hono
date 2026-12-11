@@ -912,6 +912,7 @@ describe("worker entrypoint wiring", () => {
               id: "session_123",
               tenantId: "tenant_acme",
               userId: "user_123",
+              createdAt: new Date(Date.now() - 60_000).toISOString(),
               expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString()
             })
           : null
@@ -944,9 +945,11 @@ describe("worker entrypoint wiring", () => {
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository()
     }));
     const totpKeyBytes2 = new Uint8Array(32).fill(0);
+    const cutoff = vi.fn(async () => null as {cutoff_at:string} | null);
+    const sessionDb = { prepare: vi.fn(() => ({bind: () => ({ first: cutoff })})) } as unknown as D1Database;
     const readRuntimeConfig = vi.fn(() => ({
       adminSessionsKv: {} as KVNamespace,
-      db: {} as D1Database,
+      db: sessionDb,
       keyMaterialBucket: {
         get: vi.fn(async (key: string) =>
           key === "totp-encryption-key"
@@ -1001,6 +1004,15 @@ describe("worker entrypoint wiring", () => {
       expect(loginChallengeRepository.listChallenges()).toEqual([]);
       expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(1);
       expect(authorizationCodeRepository.listAuthorizationCodes()[0]?.userId).toBe("user_123");
+      // Deleting a mail secret must not restore older KV sessions after a password reset.
+      cutoff.mockResolvedValueOnce({cutoff_at: new Date().toISOString()});
+      const stale = await worker.fetch(
+        new Request(`https://auth.example.test/api/t/acme/authorize?${authorizeQuery}`, {
+          headers: {cookie: `user_session=${browserSessionToken}`}
+        }), {}, {} as ExecutionContext
+      );
+      expect(stale.headers.get("location")).toContain("login");
+      expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(1);
       expect(close).toHaveBeenCalled();
     } finally {
       vi.doUnmock("../../src/adapters/db/drizzle/runtime");

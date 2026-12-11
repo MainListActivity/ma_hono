@@ -1,3 +1,8 @@
+import {
+  backgroundEmailWork, connectingIp, deliverAccountEmail, emailActionUrl,
+  mountTransactionalEmailRoutes, normalizeEmailInput, type TransactionalEmailOptions
+} from "./transactional-email";
+import { createAccountEmailSignup } from "../domain/messaging/account-email";
 import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import { cors } from "hono/cors";
@@ -502,6 +507,7 @@ export interface AppOptions {
   magicLinkRepository?: MagicLinkRepository;
   /** 邮件投递适配层。缺省 = 无邮件通道：magic_link fail-closed（请求拒绝、配置校验拒绝启用）。 */
   emailSender?: EmailSender;
+  transactionalEmail?: TransactionalEmailOptions;
   managementApiToken: string;
   /** Public protected-resource URI for the operations MCP, when enabled. */
   mcpResource?: string;
@@ -625,6 +631,7 @@ export const createApp = (options: AppOptions) => {
     options.loginChallengeRepository ?? new EmptyLoginChallengeRepository();
   const magicLinkRepository = options.magicLinkRepository ?? new EmptyMagicLinkRepository();
   const emailSender = options.emailSender;
+  const transactionalEmail = options.transactionalEmail;
   const managementApiToken = options.managementApiToken;
   const mcpResourcePolicy: ManagedResourcePolicy | null =
     options.mcpResource === undefined
@@ -677,6 +684,12 @@ export const createApp = (options: AppOptions) => {
   const accessTokenRevocationRepository =
     options.accessTokenRevocationRepository ?? new EmptyAccessTokenRevocationRepository();
   const oidcHost = options.oidcHost;
+  if (transactionalEmail) {
+    mountTransactionalEmailRoutes(app, transactionalEmail, options.authDomain, userRepository, async (slug) => {
+      const resolved = await resolveIssuerContextBySlug({ slug, oidcHost, tenantRepository });
+      return resolved?.tenant ?? null;
+    });
+  }
   const mcpRegistrationBuckets = new Map<string, { windowStartedAt: number; count: number }>();
 
 
@@ -1588,6 +1601,7 @@ export const createApp = (options: AppOptions) => {
 
     return context.json({
       tenant_display_name: issuerContext.tenant.displayName,
+      ...(transactionalEmail ? { transactional_email_available: true } : {}),
       methods
     });
   };
@@ -4028,6 +4042,22 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "registration_not_allowed" }, 403);
     }
 
+    if (transactionalEmail) {
+      // Email-enabled signup creates no credential or session. Only the recipient chooses
+      // a password on confirmation. Known/new/limited addresses all return the same ACK.
+      const email = normalizeEmailInput(payload.email);
+      const username = typeof payload.username === "string" && payload.username.trim().length <= 64
+        ? payload.username.trim() || null : null;
+      const ip = connectingIp(context);
+      await backgroundEmailWork(context, async () => {
+        if (!email || !(await transactionalEmail.transport.allowRequest(email, ip))) return;
+        await createAccountEmailSignup(transactionalEmail.db, { tenantId: issuerContext.tenant.id, email, username });
+        await deliverAccountEmail(transactionalEmail, authDomain, issuerContext.tenant, email, "verify");
+      });
+      context.header("Cache-Control", "no-store");
+      return context.json({ accepted: true }, 202);
+    }
+
     // Validate input
     const email = (payload.email ?? "").trim().toLowerCase();
     const username = (payload.username ?? "").trim() || null;
@@ -4487,12 +4517,24 @@ export const createApp = (options: AppOptions) => {
       kind?: unknown;
       username?: string | null;
       cancellation_token_hash?: unknown;
+      send_invitation?: unknown;
     }>();
     const email = payload.email?.trim() ?? "";
     const displayName = payload.display_name?.trim() ?? "";
     const username = payload.username?.trim();
     const requestedKind = payload.kind ?? "human";
     const cancellationTokenHash = payload.cancellation_token_hash;
+    const sendInvitation = payload.send_invitation === true;
+    if (payload.send_invitation !== undefined && typeof payload.send_invitation !== "boolean") {
+      return context.json({ error: "invalid_request" }, 400);
+    }
+    if (sendInvitation && scopeGate.auth.kind !== "session") {
+      return context.json({ error: "forbidden" }, 403);
+    }
+    if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
+    if (sendInvitation && (requestedKind !== "human" || cancellationTokenHash !== undefined || !normalizeEmailInput(email))) {
+      return context.json({ error: "invalid_request" }, 400);
+    }
     // dot 复核终版：普通开户入口一律无测试标记——推断（主体+邮箱形状）不等于来源证明。
     // 测试标记只由专用入口 /users/test-provision 显式写入。
     const testOrigin: string | null = null;
@@ -4510,10 +4552,15 @@ export const createApp = (options: AppOptions) => {
     }
     const kind: UserKind = requestedKind;
 
-    if ((await tenantRepository.findById(tenantId)) === null) {
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null || (sendInvitation && tenant.status !== "active")) {
       return context.json({ error: "tenant_not_found" }, 404);
     }
 
+    if (sendInvitation && transactionalEmail
+      && !(await transactionalEmail.transport.allowRequest(email, connectingIp(context)))) {
+      return context.json({ error: "email_rate_limited" }, 429);
+    }
     let provisioned: { user: User; invitationToken: string | null };
 
     try {
@@ -4531,6 +4578,7 @@ export const createApp = (options: AppOptions) => {
       } else {
         const result = await provisionUser({
           cancellationTokenHash: typeof cancellationTokenHash === "string" ? cancellationTokenHash : undefined,
+          ...(sendInvitation ? { invitationTtlMs: 30 * 60 * 1000 } : {}),
           userRepository,
           tenantId,
           email,
@@ -4550,8 +4598,9 @@ export const createApp = (options: AppOptions) => {
         targetType: "user",
         targetId: null,
         payload: {
-          error: error instanceof Error ? error.message : "unknown_error",
-          email,
+          ...(sendInvitation ? {} : {
+            error: error instanceof Error ? error.message : "unknown_error", email
+          }),
           kind
         }
       });
@@ -4560,6 +4609,22 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: conflict ? "conflict" : "internal_error" }, conflict ? 409 : 500);
     }
 
+    if (sendInvitation && transactionalEmail && provisioned.invitationToken !== null) {
+      const token = provisioned.invitationToken;
+      const delivery = await transactionalEmail.transport.send({
+        to: provisioned.user.email,
+        kind: "invite",
+        url: emailActionUrl(authDomain, tenant.slug, "invite", token, provisioned.user.id),
+        requestId: await sha256Base64Url(token)
+      });
+      await recordAuditEventBestEffort({
+        actorType: actor.actorType, actorId: actor.actorId, tenantId,
+        eventType: "user.invitation.delivery", targetType: "user",
+        targetId: provisioned.user.id, payload: { delivery }
+      });
+      context.header("Cache-Control", "no-store");
+      return context.json({ user_id: provisioned.user.id, email_delivery: delivery }, 201);
+    }
     let activationUrl: string | null = null;
 
     if (provisioned.invitationToken !== null) {
@@ -4758,12 +4823,32 @@ export const createApp = (options: AppOptions) => {
     const tenantId = context.req.param("tenantId");
     const userId = context.req.param("userId");
 
-    if ((await tenantRepository.findById(tenantId)) === null) {
+    const body = context.req.header("content-type")?.startsWith("application/json")
+      ? await context.req.json<{ send_invitation?: unknown }>().catch(() => null)
+      : {};
+    if (!body || (body.send_invitation !== undefined && typeof body.send_invitation !== "boolean")) {
+      return context.json({ error: "invalid_request" }, 400);
+    }
+    const sendInvitation = body.send_invitation === true;
+    if (sendInvitation && scopeGate.auth.kind !== "session") {
+      return context.json({ error: "forbidden" }, 403);
+    }
+    if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null || (sendInvitation && tenant.status !== "active")) {
       return context.json({ error: "tenant_not_found" }, 404);
+    }
+    if (sendInvitation && transactionalEmail) {
+      const recipient = await userRepository.findUserById(tenantId, userId);
+      if (!recipient) return context.json({ error: "user_not_found" }, 404);
+      if (!(await transactionalEmail.transport.allowRequest(recipient.email, connectingIp(context)))) {
+        return context.json({ error: "email_rate_limited" }, 429);
+      }
     }
 
     const result = await reissueUserActivation({
       userRepository,
+      ...(sendInvitation ? { invitationTtlMs: 30 * 60 * 1000 } : {}),
       tenantId,
       userId
     });
@@ -4784,6 +4869,22 @@ export const createApp = (options: AppOptions) => {
       return result.reason === "user_not_found"
         ? context.json({ error: "user_not_found" }, 404)
         : context.json({ error: "invalid_state" }, 409);
+    }
+
+    if (sendInvitation && transactionalEmail) {
+      const token = result.invitationToken;
+      const delivery = await transactionalEmail.transport.send({
+        to: result.user.email, kind: "invite",
+        url: emailActionUrl(authDomain, tenant.slug, "invite", token, result.user.id),
+        requestId: await sha256Base64Url(token)
+      });
+      await recordAuditEventBestEffort({
+        actorType: actor.actorType, actorId: actor.actorId, tenantId,
+        eventType: "user.invitation.delivery", targetType: "user",
+        targetId: result.user.id, payload: { delivery }
+      });
+      context.header("Cache-Control", "no-store");
+      return context.json({ user_id: result.user.id, email_delivery: delivery });
     }
 
     const activationUrl = new URL("/activate-account", context.req.url);
