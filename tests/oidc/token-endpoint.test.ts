@@ -8,6 +8,7 @@ import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-clie
 import { MemoryRefreshTokenRepository } from "../../src/adapters/db/memory/memory-refresh-token-repository";
 import { MemoryAccessTokenRevocationRepository } from "../../src/adapters/db/memory/memory-access-token-revocation-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
+import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { createApp } from "../../src/app/app";
@@ -16,6 +17,22 @@ import type { Client } from "../../src/domain/clients/types";
 import type { SigningKeySigner } from "../../src/domain/keys/signer";
 import type { SigningKeyMaterial } from "../../src/domain/keys/types";
 import { sha256Base64Url } from "../../src/lib/hash";
+
+/** dot 失败即拒配套：token 签发链路现在要求用户存在且 active——
+ * 这些测试不关心用户态，统一供一个 active 的 user_123。 */
+const tokenTestUsers = new MemoryUserRepository({
+  users: [{
+    id: "user_123",
+    tenantId: "tenant_acme",
+    email: "user123@acme.test",
+    emailVerified: true,
+    username: null,
+    displayName: "User 123",
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  }]
+});
 
 const tenantRepository = new MemoryTenantRepository([
   {
@@ -294,6 +311,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -408,6 +426,7 @@ describe("/token", () => {
       authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -476,6 +495,7 @@ describe("/token", () => {
       authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -533,6 +553,124 @@ describe("/token", () => {
     await expect(reusedResponse.json()).resolves.toEqual({ error: "invalid_grant" });
   });
 
+  it("失败即拒（dot 2026-12-11）：refresh 时用户缺行或已停用 → invalid_grant，不续票", async () => {
+    const { signer } = await createSigner();
+    const client = await createClient({
+      authMethod: "client_secret_post",
+      clientId: "client_refresh_failclosed",
+      secret: "post-secret"
+    });
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    const refreshTokenRepository = new MemoryRefreshTokenRepository();
+
+    await seedAuthorizationCode({
+      code: "code-refresh-failclosed",
+      clientId: client.clientId,
+      codeRepository,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      issuer: "https://idp.example.test/t/acme"
+    });
+
+    // 仓库里先放 active 用户完成兑换；随后用「无该用户」的仓库续期——缺行即拒
+    const usersWithActive = tokenTestUsers;
+    const usersMissing = new MemoryUserRepository({ users: [] });
+
+    const buildApp = (userRepository: typeof tokenTestUsers) => createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository,
+      clientRepository: new MemoryClientRepository([client]),
+      refreshTokenRepository,
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      signer,
+      tenantRepository,
+      userRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+
+    const initialResponse = await exchangeCode({
+      app: buildApp(usersWithActive),
+      clientId: client.clientId,
+      code: "code-refresh-failclosed",
+      codeVerifier: "verifier-123456",
+      redirectUri: "https://app.acme.test/callback",
+      secret: "post-secret",
+      useBasicAuth: false,
+      requestUrl: "https://idp.example.test/t/acme/token"
+    });
+    expect(initialResponse.status).toBe(200);
+    const initialBody = (await initialResponse.json()) as { refresh_token?: string };
+    expect(initialBody.refresh_token).toBeTypeOf("string");
+
+    // 负例一：用户行缺失（如被物理删除）——续期即拒
+    const missingResponse = await exchangeRefreshToken({
+      app: buildApp(usersMissing),
+      clientId: client.clientId,
+      refreshToken: initialBody.refresh_token!,
+      requestUrl: "https://idp.example.test/t/acme/token",
+      secret: "post-secret",
+      useBasicAuth: false
+    });
+    expect(missingResponse.status).toBe(400);
+    expect(await missingResponse.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
+  it("失败即拒（dot 2026-12-11）：授权码兑换时用户缺行 → invalid_grant，不签票", async () => {
+    const { signer } = await createSigner();
+    const client = await createClient({
+      authMethod: "client_secret_post",
+      clientId: "client_exchange_failclosed",
+      secret: "post-secret"
+    });
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    await seedAuthorizationCode({
+      code: "code-exchange-failclosed",
+      clientId: client.clientId,
+      codeRepository,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      issuer: "https://idp.example.test/t/acme"
+    });
+
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository,
+      clientRepository: new MemoryClientRepository([client]),
+      refreshTokenRepository: new MemoryRefreshTokenRepository(),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      signer,
+      tenantRepository,
+      // 空仓库：user_123 缺行——兑换必须拒
+      userRepository: new MemoryUserRepository({ users: [] }),
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+
+    const response = await app.request("https://idp.example.test/t/acme/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: "code-exchange-failclosed",
+        redirect_uri: "https://app.acme.test/callback",
+        code_verifier: "verifier-123456",
+        client_id: client.clientId,
+        client_secret: "post-secret"
+      }).toString()
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
   it("rejects reused and expired authorization codes", async () => {
     const { signer } = await createSigner();
     const client = await createClient({
@@ -567,6 +705,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -669,6 +808,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -776,6 +916,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -867,6 +1008,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -932,6 +1074,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1007,6 +1150,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1063,6 +1207,7 @@ describe("/token", () => {
       managementApiToken: "",
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1113,6 +1258,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1168,6 +1314,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1235,6 +1382,7 @@ describe("/token", () => {
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1309,6 +1457,7 @@ describe("/token", () => {
       authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1375,6 +1524,7 @@ describe("/token", () => {
       authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -1445,6 +1595,7 @@ describe("/token", () => {
       authDomain: "auth.example.test",
       signer,
       tenantRepository,
+      userRepository: tokenTestUsers,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32).fill(0)

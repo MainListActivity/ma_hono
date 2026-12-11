@@ -1543,9 +1543,12 @@ export const exchangeAuthorizationCode = async ({
           refreshTokenRecord.tenantId,
           refreshTokenRecord.userId
         );
+    // 失败即拒（dot 复核 2026-12-11）：用户行缺失同样拒绝——不得为无法核实
+    // 状态的身份续票。
     if (
-      refreshUser !== null &&
-      (refreshUser.status !== "active" || isUserExpired(refreshUser, now))
+      refreshUser === null ||
+      refreshUser.status !== "active" ||
+      isUserExpired(refreshUser, now)
     ) {
       return {
         kind: "error",
@@ -1794,6 +1797,28 @@ export const exchangeAuthorizationCode = async ({
       kind: "error",
       clientId: authenticatedClient.client.clientId,
       error: "server_error",
+      status: 400
+    };
+  }
+
+  // 失败即拒（dot 复核 2026-12-11）：授权码兑换在铸票前必须核实用户存在、
+  // active 且未到期——authorize 到 exchange 之间账号可能已被停用；缺行或
+  // 读库异常一律 invalid_grant，不为无法核实状态的身份签票。
+  let exchangeUser: Awaited<ReturnType<UserRepository["findUserById"]>> = null;
+  try {
+    exchangeUser = await userRepository.findUserById(codeRecord.tenantId, codeRecord.userId);
+  } catch {
+    exchangeUser = null;
+  }
+  if (
+    exchangeUser === null ||
+    exchangeUser.status !== "active" ||
+    isUserExpired(exchangeUser, now)
+  ) {
+    return {
+      kind: "error",
+      clientId: authenticatedClient.client.clientId,
+      error: "invalid_grant",
       status: 400
     };
   }

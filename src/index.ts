@@ -150,6 +150,9 @@ export default {
       authorizationCodeRepository: repositories.authorizationCodeRepository,
       consentChallengeRepository: repositories.consentChallengeRepository,
       accessTokenClaimsRepository: repositories.accessTokenClaimsRepository,
+      frameAncestors: typeof env.FRAME_ANCESTORS === "string" && env.FRAME_ANCESTORS.trim().length > 0
+        ? env.FRAME_ANCESTORS.trim()
+        : "'none'",
       authorizeSessionResolver: async (context) => {
         const sessionToken = getCookieValue(context.req.header("cookie"), browserSessionCookieName);
 
@@ -177,10 +180,12 @@ export default {
         } catch {
           sessionUser = null;
         }
+        // 失败即拒（dot 复核 2026-12-11）：用户行缺失或读库异常（sessionUser === null）
+        // 一律视为无会话——不得因依赖故障把票签给无法核实状态的身份。
         if (
-          sessionUser !== null &&
-          (sessionUser.status !== "active" ||
-            (sessionUser.expiresAt != null && Date.parse(sessionUser.expiresAt) <= Date.now()))
+          sessionUser === null ||
+          sessionUser.status !== "active" ||
+          (sessionUser.expiresAt != null && Date.parse(sessionUser.expiresAt) <= Date.now())
         ) {
           return null;
         }

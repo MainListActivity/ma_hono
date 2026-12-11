@@ -481,6 +481,9 @@ export interface AppOptions {
   authorizationCodeRepository?: AuthorizationCodeRepository;
   consentChallengeRepository?: ConsentChallengeRepository;
   authorizeSessionResolver?: (context: Context) => Promise<AuthorizeSession | null> | AuthorizeSession | null;
+  /** frame-ancestors 值（CSP）：授权/登录页只允许这些源内嵌——静默续期 iframe 的
+   * 合法宿主。缺省 'none'（任何页面都不可被内嵌，最安全）。生产配置 l.maplayer.top。 */
+  frameAncestors?: string;
   /** Root domain, e.g. "maplayer.top". Used to build login redirect URLs: https://auth.{authDomain}/login/{slug} */
   authDomain: string;
   browserSessionRepository?: BrowserSessionRepository;
@@ -528,8 +531,29 @@ export interface AppOptions {
   userRepository?: UserRepository;
 }
 
+
+/** 追加 frame-ancestors 到现有 CSP（无 CSP 则新建最小头）。 */
+function mergeFrameAncestors(context: Context, value: string): void {
+  if (!value || value === "") return;
+  const existing = context.res.headers.get("content-security-policy");
+  if (existing !== null && existing.includes("frame-ancestors")) return;
+  const merged = existing !== null
+    ? `${existing}; frame-ancestors ${value}`
+    : `frame-ancestors ${value}`;
+  context.res.headers.set("content-security-policy", merged);
+}
+
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
+
+  // frame-ancestors（dot 要求 2026-12-11）：授权与登录页只允许配置的源内嵌——
+  // 静默续期 iframe 的宿主白名单，同时是点击劫持防线。post-processing：
+  // 若 handler 已写完整 CSP（如同意页 form-action），追加而非覆盖。
+  const frameAncestorsValue = options.frameAncestors ?? "'none'";
+  app.use("/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
+  app.use("/t/:tenant/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
+  app.use("/login", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
+  app.use("/login/*", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;
   const adminWhitelist = options.adminWhitelist;
   const authDomain = options.authDomain;
@@ -1151,6 +1175,7 @@ export const createApp = (options: AppOptions) => {
         codeChallengeMethod: url.searchParams.get("code_challenge_method")
       },
       session,
+      promptNone: (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none"),
       resourcePolicy: mcpResourcePolicyFor(issuerContext)
     });
 

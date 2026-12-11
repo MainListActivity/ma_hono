@@ -34,6 +34,22 @@ const baseUser: User = {
   updatedAt: "2026-01-01T00:00:00Z"
 };
 
+/** dot 失败即拒配套：token 签发链路现在要求用户存在且 active——
+ * 这些测试不关心用户态，统一供一个 active 的 user_123。 */
+const tokenTestUsers = new MemoryUserRepository({
+  users: [{
+    id: "user_123",
+    tenantId: "tenant_acme",
+    email: "user123@acme.test",
+    emailVerified: true,
+    username: null,
+    displayName: "User 123",
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  }]
+});
+
 const tenantRepository = new MemoryTenantRepository([
   {
     id: "tenant_acme",
@@ -609,21 +625,23 @@ describe("content_reader scope issuance", () => {
       codeRepository: authorizationCodeRepository,
       issuer: "https://idp.example.test/t/acme"
     });
-    const tokenBody = await exchangeCode({
-      app,
-      clientId: client.clientId,
-      code: "code-disabled",
-      requestUrl: "https://idp.example.test/t/acme/token"
+    // dot 失败即拒（2026-12-11）：disabled 用户在授权码兑换处即拒，根本拿不到
+    // 令牌——scope 端点的二次防线由伪造令牌用例覆盖。
+    const exchangeResponse = await app.request("https://idp.example.test/t/acme/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${btoa(`${client.clientId}:${scopeClientSecret}`)}`
+      },
+      body: new URLSearchParams({
+        code: "code-disabled",
+        code_verifier: "verifier-123456",
+        grant_type: "authorization_code",
+        redirect_uri: "https://app.acme.test/callback"
+      }).toString()
     });
-
-    const response = await callScopeEndpoint({
-      app,
-      subjectToken: tokenBody.access_token,
-      claims: contentReaderClaims()
-    });
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: "invalid_grant" });
+    expect(exchangeResponse.status).toBe(400);
+    expect(await exchangeResponse.json()).toMatchObject({ error: "invalid_grant" });
   });
 
   it("rejects agent accounts even when they hold a token minted for them", async () => {

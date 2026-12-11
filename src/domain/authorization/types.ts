@@ -82,7 +82,9 @@ export type AuthorizeFailureError =
   | "invalid_scope"
   | "invalid_request"
   | "unauthorized_client"
-  | "unsupported_response_type";
+  | "unsupported_response_type"
+  | "login_required"
+  | "consent_required";
 
 export interface AuthorizeFailureResult {
   kind: "error";

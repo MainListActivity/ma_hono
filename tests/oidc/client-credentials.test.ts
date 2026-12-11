@@ -10,6 +10,7 @@ import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-clie
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { MemoryRefreshTokenRepository } from "../../src/adapters/db/memory/memory-refresh-token-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
+import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { createApp } from "../../src/app/app";
 import type { AccessTokenCustomClaim } from "../../src/domain/clients/access-token-claims-types";
@@ -20,6 +21,22 @@ import { sha256Base64Url } from "../../src/lib/hash";
 
 const ISSUER = "https://idp.example.test/t/acme";
 const TOKEN_URL = "https://idp.example.test/t/acme/token";
+
+/** dot 失败即拒配套：token 签发链路现在要求用户存在且 active——
+ * 这些测试不关心用户态，统一供一个 active 的 user_123。 */
+const tokenTestUsers = new MemoryUserRepository({
+  users: [{
+    id: "user_123",
+    tenantId: "tenant_acme",
+    email: "user123@acme.test",
+    emailVerified: true,
+    username: null,
+    displayName: "User 123",
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  }]
+});
 
 const tenantRepository = new MemoryTenantRepository([
   {
@@ -164,6 +181,7 @@ const createTestApp = async ({
     refreshTokenRepository: new MemoryRefreshTokenRepository(),
     signer,
     tenantRepository,
+    userRepository: tokenTestUsers,
     totpRepository: new MemoryTotpRepository(),
     mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
     totpEncryptionKey: new Uint8Array(32).fill(0)

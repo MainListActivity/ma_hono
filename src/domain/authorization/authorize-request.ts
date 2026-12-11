@@ -201,7 +201,8 @@ export const authorizeRequest = async ({
   request,
   resourcePolicy = null,
   consentGranted = false,
-  session
+  session,
+  promptNone = false
 }: {
   authMethod?: AuthorizationCode["authMethod"];
   authorizationCodeRepository: AuthorizationCodeRepository;
@@ -214,6 +215,9 @@ export const authorizeRequest = async ({
   /** Set only after an authenticated user approved a server-stored consent challenge. */
   consentGranted?: boolean;
   session: AuthorizeSession | null;
+  /** OIDC prompt=none：禁止任何交互。无会话/需同意时必须按协议回错误重定向，
+   * 绝不跳转登录页或同意页（否则 iframe 静默续期会变成框内登录页）。 */
+  promptNone?: boolean;
 }): Promise<AuthorizeRequestResult> => {
   const validatedRequest = await buildValidatedAuthorizeRequest({
     clientRepository,
@@ -224,6 +228,17 @@ export const authorizeRequest = async ({
 
   if ("kind" in validatedRequest) {
     return validatedRequest;
+  }
+
+  if (session === null && promptNone) {
+    return {
+      kind: "error",
+      error: "login_required",
+      clientId: validatedRequest.clientId,
+      redirectUri: validatedRequest.redirectUri,
+      state: validatedRequest.state,
+      shouldRedirect: true
+    };
   }
 
   if (session === null) {
@@ -262,6 +277,16 @@ export const authorizeRequest = async ({
   }
 
   if (!canAutoApproveAuthorization(validatedRequest) && !consentGranted) {
+    if (promptNone) {
+      return {
+        kind: "error",
+        error: "consent_required",
+        clientId: validatedRequest.clientId,
+        redirectUri: validatedRequest.redirectUri,
+        state: validatedRequest.state,
+        shouldRedirect: true
+      };
+    }
     return {
       kind: "consent_required",
       request: validatedRequest
