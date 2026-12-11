@@ -170,11 +170,17 @@ describe("user.provision 受限停用（最小能力）", () => {
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["tenant.read", "user.read", "user.provision"]);
 
-    // 开户时 IdP 记录创建来源 + 测试标记（真实路径：provision API 携带 test_origin）
+    // 服务端生成固定标记：调用方即使携带 test_origin 也被忽略；命中规则的
+    // 服务主体开户自动获固定标记 "test-kit"（dot 复核：调用方输入不可信）
     const created = await provisionViaApi(app, provisioner.token, "tenant_ck", {
       email: "qa-positive-path@qa.maplayer.top",
       display_name: "cce 合成监控",
-      test_origin: "test-kit:self"
+      test_origin: "attacker-controlled-junk"
+    });
+    // 开户调用方传入的垃圾值不得生效——服务端固定值
+    await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({
+      testOrigin: "test-kit",
+      createdByPrincipal: expect.any(String)
     });
     const res = await patchUser(app, provisioner.token, "tenant_ck", created.id, { status: "disabled" });
     expect(res.status).toBe(200);
@@ -195,26 +201,29 @@ describe("user.provision 受限停用（最小能力）", () => {
 
     const created = await provisionViaApi(app, owner.token, "tenant_ck", {
       email: "qa-other-owner@qa.maplayer.top",
-      display_name: "别人的测试号",
-      test_origin: "test-kit:other"
+      display_name: "别人的测试号"
     });
     const res = await patchUser(app, attacker.token, "tenant_ck", created.id, { status: "disabled" });
     expect(res.status).toBe(403);
     await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "provisioned" });
   });
 
-  it("负例：同形邮箱但缺测试标记 → 403", async () => {
+  it("服务端标记生成语义：命中规则邮箱自动标记；不命中邮箱即使服务主体所建也无标记 → 403", async () => {
     const { app, userRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
 
-    const created = await provisionViaApi(app, provisioner.token, "tenant_ck", {
-      email: "qa-no-marker@qa.maplayer.top",
-      display_name: "无标记同形号"
+    // 不命中规则的邮箱：服务主体所建也不带标记（与普通账号无异），且 PATCH 必拒
+    const plain = await provisionViaApi(app, provisioner.token, "tenant_ck", {
+      email: "customer-like@example.com",
+      display_name: "客户形态邮箱"
     });
-    const res = await patchUser(app, provisioner.token, "tenant_ck", created.id, { status: "disabled" });
+    await expect(userRepository.findUserById("tenant_ck", plain.id)).resolves.toMatchObject({
+      testOrigin: null
+    });
+    const res = await patchUser(app, provisioner.token, "tenant_ck", plain.id, { status: "disabled" });
     expect(res.status).toBe(403);
-    await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "provisioned" });
+    await expect(userRepository.findUserById("tenant_ck", plain.id)).resolves.toMatchObject({ status: "provisioned" });
   });
 
   it("负例：同形邮箱存量账号（无来源记录/人类 admin 所建）→ 一律 403", async () => {

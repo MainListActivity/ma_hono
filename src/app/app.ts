@@ -4419,17 +4419,26 @@ export const createApp = (options: AppOptions) => {
       kind?: unknown;
       username?: string | null;
       cancellation_token_hash?: unknown;
-      test_origin?: unknown;
     }>();
     const email = payload.email?.trim() ?? "";
     const displayName = payload.display_name?.trim() ?? "";
     const username = payload.username?.trim();
     const requestedKind = payload.kind ?? "human";
     const cancellationTokenHash = payload.cancellation_token_hash;
-    // 测试标记：只在开户时写入、之后不可改——受限停用据此核验（dot 复核项）。
-    const testOrigin = typeof payload.test_origin === "string" && payload.test_origin.trim().length > 0
-      ? payload.test_origin.trim()
-      : null;
+    // dot 复核项：测试标记不接受调用方输入——「不可改」不等于「可信」。
+    // 由服务端在开户时生成固定标记：仅当开户者是持 user.provision 的服务主体
+    // 且邮箱整串命中服务端配置的测试邮箱规则。不满足即无标记（与普通账号无异）。
+    const configuredRule = typeof options.testUserDisableEmailPattern === "function"
+      ? await options.testUserDisableEmailPattern().catch(() => null)
+      : options.testUserDisableEmailPattern ?? null;
+    let testOrigin: string | null = null;
+    if (scopeGate.auth.kind === "service_principal" && typeof configuredRule === "string" && configuredRule.length > 0) {
+      try {
+        if (new RegExp(`^(?:${configuredRule})$`, "i").test(email)) testOrigin = "test-kit";
+      } catch {
+        testOrigin = null;
+      }
+    }
     // 创建来源：开户时由 IdP 记下创建它的服务主体 id——调用方事后不可自填。
     const createdByPrincipal = scopeGate.auth.kind === "service_principal" ? scopeGate.auth.principal.id : null;
 
@@ -4438,8 +4447,7 @@ export const createApp = (options: AppOptions) => {
       displayName.length === 0 ||
       (requestedKind !== "human" && requestedKind !== "agent") ||
       (cancellationTokenHash !== undefined &&
-        (requestedKind !== "human" || typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash))) ||
-      (payload.test_origin !== undefined && typeof payload.test_origin !== "string")
+        (requestedKind !== "human" || typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash)))
     ) {
       return context.json({ error: "invalid_request" }, 400);
     }
