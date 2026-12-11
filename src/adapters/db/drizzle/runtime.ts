@@ -1129,6 +1129,7 @@ const toUser = (row: typeof users.$inferSelect): User => ({
   status: row.status as User["status"],
   expiresAt: row.expiresAt,
   testOrigin: row.testOrigin,
+  createdByPrincipal: row.createdByPrincipal,
   kind: row.kind as User["kind"],
   createdAt: row.createdAt,
   updatedAt: row.updatedAt
@@ -1350,6 +1351,8 @@ export class D1UserRepository implements UserRepository {
       username: user.username,
       displayName: user.displayName,
       status: user.status,
+      testOrigin: user.testOrigin ?? null,
+      createdByPrincipal: user.createdByPrincipal ?? null,
       kind: "agent",
       createdAt: user.createdAt,
       updatedAt: user.updatedAt
@@ -1369,6 +1372,8 @@ export class D1UserRepository implements UserRepository {
       username: user.username,
       displayName: user.displayName,
       status: user.status,
+      testOrigin: user.testOrigin ?? null,
+      createdByPrincipal: user.createdByPrincipal ?? null,
       kind: user.kind ?? "human",
       createdAt: user.createdAt,
       updatedAt: user.updatedAt

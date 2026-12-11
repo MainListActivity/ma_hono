@@ -149,24 +149,85 @@ const patchUser = (
     body: JSON.stringify(body)
   });
 
+const provisionViaApi = async (
+  app: ReturnType<typeof createFixture>["app"],
+  token: string,
+  tenantId: string,
+  body: Record<string, unknown>
+) => {
+  const response = await app.request(`https://idp.example.test/admin/tenants/${tenantId}/users`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { user: { id: string } }).user;
+};
+
 describe("user.provision 受限停用（最小能力）", () => {
-  it("允许停用 ck 租户内邮箱命中测试规则的账号并写审计", async () => {
+  it("允许停用本主体创建+测试标记+邮箱命中规则的账号并写审计", async () => {
     const { app, auditRepository, userRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["tenant.read", "user.read", "user.provision"]);
 
-    const res = await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "disabled" });
+    // 开户时 IdP 记录创建来源 + 测试标记（真实路径：provision API 携带 test_origin）
+    const created = await provisionViaApi(app, provisioner.token, "tenant_ck", {
+      email: "qa-positive-path@qa.maplayer.top",
+      display_name: "cce 合成监控",
+      test_origin: "test-kit:self"
+    });
+    const res = await patchUser(app, provisioner.token, "tenant_ck", created.id, { status: "disabled" });
     expect(res.status).toBe(200);
-    await expect(userRepository.findUserById("tenant_ck", "u_testkit")).resolves.toMatchObject({ status: "disabled" });
-
-    const gmail = await patchUser(app, provisioner.token, "tenant_ck", "u_gmail_alias", { status: "disabled" });
-    expect(gmail.status).toBe(200);
+    await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "disabled" });
 
     const events = auditRepository.listEvents();
-    expect(events.find((event) => event.eventType === "user.status_changed" && event.targetId === "u_testkit")).toMatchObject({
+    expect(events.find((event) => event.eventType === "user.status_changed" && event.targetId === created.id)).toMatchObject({
       actorType: "service_principal",
-      payload: { from: "active", to: "disabled", via: "provision_constrained" }
+      payload: { from: "provisioned", to: "disabled", via: "provision_constrained" }
     });
+  });
+
+  it("负例：同形邮箱但由另一主体创建 → 403（dot 复核：只凭邮箱样式不足）", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const owner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+    const attacker = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const created = await provisionViaApi(app, owner.token, "tenant_ck", {
+      email: "qa-other-owner@qa.maplayer.top",
+      display_name: "别人的测试号",
+      test_origin: "test-kit:other"
+    });
+    const res = await patchUser(app, attacker.token, "tenant_ck", created.id, { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "provisioned" });
+  });
+
+  it("负例：同形邮箱但缺测试标记 → 403", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const created = await provisionViaApi(app, provisioner.token, "tenant_ck", {
+      email: "qa-no-marker@qa.maplayer.top",
+      display_name: "无标记同形号"
+    });
+    const res = await patchUser(app, provisioner.token, "tenant_ck", created.id, { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "provisioned" });
+  });
+
+  it("负例：同形邮箱存量账号（无来源记录/人类 admin 所建）→ 一律 403", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    // u_testkit / u_gmail_alias 是 fixture 里无来源无标记的存量行——同形也必拒
+    const res = await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "disabled" });
+    expect(res.status).toBe(403);
+    await expect(userRepository.findUserById("tenant_ck", "u_testkit")).resolves.toMatchObject({ status: "active" });
+    const gmail = await patchUser(app, provisioner.token, "tenant_ck", "u_gmail_alias", { status: "disabled" });
+    expect(gmail.status).toBe(403);
   });
 
   it("负例：普通客户邮箱不命中规则 → 403 且状态不变", async () => {

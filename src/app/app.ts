@@ -4419,19 +4419,27 @@ export const createApp = (options: AppOptions) => {
       kind?: unknown;
       username?: string | null;
       cancellation_token_hash?: unknown;
+      test_origin?: unknown;
     }>();
     const email = payload.email?.trim() ?? "";
     const displayName = payload.display_name?.trim() ?? "";
     const username = payload.username?.trim();
     const requestedKind = payload.kind ?? "human";
     const cancellationTokenHash = payload.cancellation_token_hash;
+    // 测试标记：只在开户时写入、之后不可改——受限停用据此核验（dot 复核项）。
+    const testOrigin = typeof payload.test_origin === "string" && payload.test_origin.trim().length > 0
+      ? payload.test_origin.trim()
+      : null;
+    // 创建来源：开户时由 IdP 记下创建它的服务主体 id——调用方事后不可自填。
+    const createdByPrincipal = scopeGate.auth.kind === "service_principal" ? scopeGate.auth.principal.id : null;
 
     if (
       email.length === 0 ||
       displayName.length === 0 ||
       (requestedKind !== "human" && requestedKind !== "agent") ||
       (cancellationTokenHash !== undefined &&
-        (requestedKind !== "human" || typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash)))
+        (requestedKind !== "human" || typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash))) ||
+      (payload.test_origin !== undefined && typeof payload.test_origin !== "string")
     ) {
       return context.json({ error: "invalid_request" }, 400);
     }
@@ -4450,7 +4458,9 @@ export const createApp = (options: AppOptions) => {
           tenantId,
           email,
           username,
-          displayName
+          displayName,
+          createdByPrincipal,
+          testOrigin
         });
         provisioned = { user, invitationToken: null };
       } else {
@@ -4460,7 +4470,9 @@ export const createApp = (options: AppOptions) => {
           tenantId,
           email,
           username,
-          displayName
+          displayName,
+          createdByPrincipal,
+          testOrigin
         });
         provisioned = { user: result.user, invitationToken: result.invitationToken };
       }
@@ -4613,7 +4625,8 @@ export const createApp = (options: AppOptions) => {
     // 最小能力（老板裁决 2026-12-10）：production provision 主体不授予 user.write——
     // 该 scope 无租户与用户范围，等于能停用/恢复任意租户任意用户。
     // 持 user.provision 的服务主体只允许：body 精确为 {"status":"disabled"}、
-    // ck 租户、目标邮箱整串命中服务端配置的测试邮箱规则；规则未配置即全拒。
+    // ck 租户、目标由本主体创建（开户时 IdP 记录来源）+ 开户测试标记 +
+    // 邮箱整串命中服务端配置的测试邮箱规则；规则未配置或来源缺失即全拒。
     // 恢复 active、其它邮箱、其它租户一律 403。人类 admin 与 user.write 主体不受影响。
     const writeGate = await requireAdminScope(context.req.header("authorization"), "user.write");
     let constrainedByProvisionScope = false;
@@ -4660,12 +4673,26 @@ export const createApp = (options: AppOptions) => {
       const configuredRule = typeof options.testUserDisableEmailPattern === "function"
         ? await options.testUserDisableEmailPattern().catch(() => null)
         : options.testUserDisableEmailPattern ?? null;
+      // dot 复核项：ck 内只凭邮箱样式不够——同形邮箱的普通客户或管理员会被误停。
+      // 必须三重同时成立：目标由本主体创建（IdP 开户时记录，调用方不可自填）
+      // + 开户写入的测试标记 + 邮箱整串命中规则。存量无来源记录的一律拒绝。
+      let provenanceDeniedReason: "not_created_by_this_principal" | "missing_test_marker" | null = null;
       if (bodyAllowed && tenant.slug === "ck" && typeof configuredRule === "string" && configuredRule.length > 0) {
         ruleConfigured = true;
         try {
           const rule = new RegExp(`^(?:${configuredRule})$`, "i");
           const target = await userRepository.findUserById(tenantId, userId);
+          const principalId = patchAuth.kind === "service_principal" ? patchAuth.principal.id : null;
           emailAllowed = target !== null && rule.test(target.email.trim());
+          if (target !== null && emailAllowed) {
+            if (principalId === null || target.createdByPrincipal !== principalId) {
+              emailAllowed = false;
+              provenanceDeniedReason = "not_created_by_this_principal";
+            } else if (!target.testOrigin) {
+              emailAllowed = false;
+              provenanceDeniedReason = "missing_test_marker";
+            }
+          }
         } catch {
           emailAllowed = false;
         }
@@ -4686,7 +4713,7 @@ export const createApp = (options: AppOptions) => {
                 ? "tenant_not_ck"
                 : !ruleConfigured
                   ? "disable_rule_unconfigured"
-                  : "email_not_test_material"
+                  : provenanceDeniedReason ?? "email_not_test_material"
           }
         });
         return context.json({ error: "forbidden" }, 403);
