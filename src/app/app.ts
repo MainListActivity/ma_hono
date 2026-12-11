@@ -550,10 +550,30 @@ export const createApp = (options: AppOptions) => {
   // 静默续期 iframe 的宿主白名单，同时是点击劫持防线。post-processing：
   // 若 handler 已写完整 CSP（如同意页 form-action），追加而非覆盖。
   const frameAncestorsValue = options.frameAncestors ?? "'none'";
-  // 老板裁决（2026-12-11）：只对授权端点（静默续期 iframe 加载对象）放开配置源；
-  // 交互登录页永远 'none'——登录页不需要也不允许被任何页面内嵌。
-  app.use("/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
-  app.use("/t/:tenant/authorize", async (context, next) => { await next(); mergeFrameAncestors(context, frameAncestorsValue); });
+  // dot 复核（2026-12-11）：frame 例外只对「已验证客户端 + 精确回调 + prompt=none」
+  // 的静默响应放开——handler 内逐请求判定写入 context 变量，其余一律 'none'；
+  // 交互登录页恒 'none'，不需要也不允许被任何页面内嵌。
+  // 静默 frame 例外资格（dot 复核）：三件套同时成立才放开——
+  // ① prompt=none ② 客户端存在于登记册 ③ redirect_uri 精确命中登记项
+  // （regex 登记不算——正则放宽的路径不得享受内嵌例外）。
+  const silentFrameEligible = async (context: Context): Promise<boolean> => {
+    const url = new URL(context.req.url);
+    const promptNone = (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none");
+    if (!promptNone) return false;
+    const frameClient = await clientRepository.findByClientId(url.searchParams.get("client_id") ?? "");
+    return frameClient !== null
+      && frameClient.redirectUris.includes(url.searchParams.get("redirect_uri") ?? "");
+  };
+  app.use("/authorize", async (context, next) => {
+    const eligible = await silentFrameEligible(context);
+    await next();
+    mergeFrameAncestors(context, eligible ? frameAncestorsValue : "'none'");
+  });
+  app.use("/t/:tenant/authorize", async (context, next) => {
+    const eligible = await silentFrameEligible(context);
+    await next();
+    mergeFrameAncestors(context, eligible ? frameAncestorsValue : "'none'");
+  });
   app.use("/login", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
   app.use("/login/*", async (context, next) => { await next(); mergeFrameAncestors(context, "'none'"); });
   const adminBootstrapPasswordHash = options.adminBootstrapPasswordHash;

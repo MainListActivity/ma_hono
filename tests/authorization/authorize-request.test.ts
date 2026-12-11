@@ -656,6 +656,47 @@ describe("prompt=none 与 frame-ancestors（dot 要求 2026-12-11）", () => {
     );
     expect(response2.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
   });
+
+  it("无 prompt=none 的授权响应一律 frame-ancestors 'none'（交互路径不得内嵌）", async () => {
+    const configured = buildApp("with", "https://l.maplayer.top");
+    const response = await configured.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy") ?? "").not.toContain("l.maplayer.top");
+  });
+
+  it("regex 登记的回调不享受例外：精确命中才放开（dot 复核）", async () => {
+    const regexClient: Client = {
+      ...clients[0],
+      id: "client_record_regex",
+      clientId: "client_regex_redirect",
+      redirectUris: ["regex:https://app[.]acme[.]test/.*"]
+    };
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      authorizeSessionResolver: async () => ({ tenantId: "tenant_acme", userId: "user_123" }),
+      clientRepository: new MemoryClientRepository([regexClient]),
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      loginChallengeRepository: new MemoryLoginChallengeRepository(),
+      managementApiToken: "",
+      oidcHost: "idp.example.test",
+      authDomain: "auth.example.test",
+      tenantRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0),
+      frameAncestors: "https://l.maplayer.top"
+    });
+    const response = await app.request(
+      `https://idp.example.test/t/acme/authorize?client_id=client_regex_redirect&redirect_uri=${encodeURIComponent("https://app.acme.test/callback")}&response_type=code&scope=openid&state=s&code_challenge=pkce-challenge&code_challenge_method=S256&prompt=none`
+    );
+    // regex 命中但非精确登记——例外不生效
+    expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+  });
 });
 
 describe("dynamicClientRegistrationSchema", () => {
