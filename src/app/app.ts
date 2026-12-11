@@ -4425,20 +4425,9 @@ export const createApp = (options: AppOptions) => {
     const username = payload.username?.trim();
     const requestedKind = payload.kind ?? "human";
     const cancellationTokenHash = payload.cancellation_token_hash;
-    // dot 复核项：测试标记不接受调用方输入——「不可改」不等于「可信」。
-    // 由服务端在开户时生成固定标记：仅当开户者是持 user.provision 的服务主体
-    // 且邮箱整串命中服务端配置的测试邮箱规则。不满足即无标记（与普通账号无异）。
-    const configuredRule = typeof options.testUserDisableEmailPattern === "function"
-      ? await options.testUserDisableEmailPattern().catch(() => null)
-      : options.testUserDisableEmailPattern ?? null;
-    let testOrigin: string | null = null;
-    if (scopeGate.auth.kind === "service_principal" && typeof configuredRule === "string" && configuredRule.length > 0) {
-      try {
-        if (new RegExp(`^(?:${configuredRule})$`, "i").test(email)) testOrigin = "test-kit";
-      } catch {
-        testOrigin = null;
-      }
-    }
+    // dot 复核终版：普通开户入口一律无测试标记——推断（主体+邮箱形状）不等于来源证明。
+    // 测试标记只由专用入口 /users/test-provision 显式写入。
+    const testOrigin: string | null = null;
     // 创建来源：开户时由 IdP 记下创建它的服务主体 id——调用方事后不可自填。
     const createdByPrincipal = scopeGate.auth.kind === "service_principal" ? scopeGate.auth.principal.id : null;
 
@@ -4522,6 +4511,126 @@ export const createApp = (options: AppOptions) => {
       payload: {
         email: provisioned.user.email,
         kind
+      }
+    });
+
+    return context.json(
+      {
+        user: userAdminWire(provisioned.user),
+        invitation_token: provisioned.invitationToken,
+        activation_url: activationUrl,
+        ...(cancellationTokenHash ? { cancellable: true } : {})
+      },
+      201
+    );
+  });
+
+  // 专用 test-kit 开户入口（dot 复核终版）：显式来源证明——走这个路径本身就是
+  // 「这是测试账号」的声明，服务端据此写固定标记 test_origin="test-kit"，不做任何
+  // 主体/邮箱形状推断。普通入口 /users 永不打标，同主体走普通入口即使邮箱命中规则也无标记。
+  // 约束：仅服务主体 + user.provision scope；邮箱必须命中服务端配置的测试邮箱规则
+  // （规则未配置 = 入口整体关闭，fail closed）——标记与受限停用的邮箱条件保持同源。
+  app.post("/admin/tenants/:tenantId/users/test-provision", async (context) => {
+    const scopeGate = await requireAdminScope(context.req.header("authorization"), ["user.provision"]);
+    if (!scopeGate.ok) {
+      return context.json({ error: scopeGate.error }, scopeGate.status);
+    }
+    if (scopeGate.auth.kind !== "service_principal") {
+      return context.json({ error: "forbidden" }, 403);
+    }
+    const actor = auditActorFromAuthorization(scopeGate.auth);
+    const tenantId = context.req.param("tenantId");
+
+    const configuredRule = typeof options.testUserDisableEmailPattern === "function"
+      ? await options.testUserDisableEmailPattern().catch(() => null)
+      : options.testUserDisableEmailPattern ?? null;
+    if (typeof configuredRule !== "string" || configuredRule.length === 0) {
+      return context.json({ error: "test_provision_disabled" }, 403);
+    }
+
+    const payload = await context.req.json<{
+      display_name?: string;
+      email?: string;
+      username?: string | null;
+      cancellation_token_hash?: unknown;
+    }>();
+    const email = payload.email?.trim() ?? "";
+    const displayName = payload.display_name?.trim() ?? "";
+    const username = payload.username?.trim();
+    const cancellationTokenHash = payload.cancellation_token_hash;
+
+    let emailMatches = false;
+    try {
+      emailMatches = new RegExp(`^(?:${configuredRule})$`, "i").test(email);
+    } catch {
+      emailMatches = false;
+    }
+    if (
+      email.length === 0 ||
+      displayName.length === 0 ||
+      !emailMatches ||
+      (cancellationTokenHash !== undefined &&
+        (typeof cancellationTokenHash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(cancellationTokenHash)))
+    ) {
+      return context.json({ error: "invalid_request" }, 400);
+    }
+
+    if ((await tenantRepository.findById(tenantId)) === null) {
+      return context.json({ error: "tenant_not_found" }, 404);
+    }
+
+    const createdByPrincipal = scopeGate.auth.principal.id;
+
+    let provisioned: { user: User; invitationToken: string | null };
+    try {
+      const result = await provisionUser({
+        cancellationTokenHash: typeof cancellationTokenHash === "string" ? cancellationTokenHash : undefined,
+        userRepository,
+        tenantId,
+        email,
+        username,
+        displayName,
+        createdByPrincipal,
+        testOrigin: "test-kit"
+      });
+      provisioned = { user: result.user, invitationToken: result.invitationToken };
+    } catch (error) {
+      await recordAuditEventBestEffort({
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        tenantId,
+        eventType: "user.provision.failed",
+        targetType: "user",
+        targetId: null,
+        payload: {
+          error: error instanceof Error ? error.message : "unknown_error",
+          email,
+          kind: "human",
+          test_provision: true
+        }
+      });
+      const conflict = isAdminProvisionConflictError(error);
+      return context.json({ error: conflict ? "conflict" : "internal_error" }, conflict ? 409 : 500);
+    }
+
+    let activationUrl: string | null = null;
+    if (provisioned.invitationToken !== null) {
+      const activationLink = new URL("/activate-account", context.req.url);
+      activationLink.searchParams.set("token", provisioned.invitationToken);
+      activationUrl = activationLink.toString();
+    }
+
+    await recordAuditEventBestEffort({
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      tenantId,
+      eventType: "user.provisioned",
+      targetType: "user",
+      targetId: provisioned.user.id,
+      payload: {
+        email: provisioned.user.email,
+        kind: "human",
+        test_provision: true
       }
     });
 

@@ -153,9 +153,10 @@ const provisionViaApi = async (
   app: ReturnType<typeof createFixture>["app"],
   token: string,
   tenantId: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  path: "users" | "users/test-provision" = "users/test-provision"
 ) => {
-  const response = await app.request(`https://idp.example.test/admin/tenants/${tenantId}/users`, {
+  const response = await app.request(`https://idp.example.test/admin/tenants/${tenantId}/${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify(body)
@@ -170,8 +171,8 @@ describe("user.provision 受限停用（最小能力）", () => {
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["tenant.read", "user.read", "user.provision"]);
 
-    // 服务端生成固定标记：调用方即使携带 test_origin 也被忽略；命中规则的
-    // 服务主体开户自动获固定标记 "test-kit"（dot 复核：调用方输入不可信）
+    // 专用入口显式来源证明（dot 终版）：调用方即使携带 test_origin 也被忽略——
+    // 标记只由 /users/test-provision 路径服务端固定写入
     const created = await provisionViaApi(app, provisioner.token, "tenant_ck", {
       email: "qa-positive-path@qa.maplayer.top",
       display_name: "cce 合成监控",
@@ -208,22 +209,32 @@ describe("user.provision 受限停用（最小能力）", () => {
     await expect(userRepository.findUserById("tenant_ck", created.id)).resolves.toMatchObject({ status: "provisioned" });
   });
 
-  it("服务端标记生成语义：命中规则邮箱自动标记；不命中邮箱即使服务主体所建也无标记 → 403", async () => {
+  it("专用入口语义：命中规则邮箱才开户；普通入口即使同主体同形邮箱也永不打标 → 403", async () => {
     const { app, userRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
 
-    // 不命中规则的邮箱：服务主体所建也不带标记（与普通账号无异），且 PATCH 必拒
+    // dot 负例核心：同一服务主体走普通开户入口、邮箱恰好命中规则——不得打标
     const plain = await provisionViaApi(app, provisioner.token, "tenant_ck", {
-      email: "customer-like@example.com",
-      display_name: "客户形态邮箱"
-    });
+      email: "qa-normal-path@qa.maplayer.top",
+      display_name: "普通入口同形邮箱"
+    }, "users");
     await expect(userRepository.findUserById("tenant_ck", plain.id)).resolves.toMatchObject({
-      testOrigin: null
+      testOrigin: null,
+      createdByPrincipal: expect.any(String)
     });
     const res = await patchUser(app, provisioner.token, "tenant_ck", plain.id, { status: "disabled" });
     expect(res.status).toBe(403);
     await expect(userRepository.findUserById("tenant_ck", plain.id)).resolves.toMatchObject({ status: "provisioned" });
+
+    // 专用入口对不命中规则的邮箱直接拒开（400）——标记与停用条件同源
+    const rejected = await app.request("https://idp.example.test/admin/tenants/tenant_ck/users/test-provision", {
+      method: "POST",
+      headers: { authorization: `Bearer ${provisioner.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ email: "customer-like@example.com", display_name: "客户形态邮箱" })
+    });
+    expect(rejected.status).toBe(400);
+    expect(await userRepository.findUserByEmail("tenant_ck", "customer-like@example.com")).toBeNull();
   });
 
   it("负例：同形邮箱存量账号（无来源记录/人类 admin 所建）→ 一律 403", async () => {

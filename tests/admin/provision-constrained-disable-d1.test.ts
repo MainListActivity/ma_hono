@@ -21,11 +21,15 @@ const CK_TENANT = "tenant_ck_d1";
 
 const provisionerBearer = crypto.randomUUID();
 
-const setupD1 = async () => {
+// upTo：只应用编号 <= upTo 的迁移（缺省全量）——0018 真实升级回归用它
+// 先把库停在旧版本、插入旧形态行，再应用 0019/0020 模拟生产升级路径。
+const setupD1 = async (upTo?: number) => {
   const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
   const db = platform.env.DB;
   const migrations = "drizzle/migrations";
-  for (const file of (await readdir(migrations)).filter((name) => name.endsWith(".sql")).sort()) {
+  const files = (await readdir(migrations)).filter((name) => name.endsWith(".sql")).sort()
+    .filter((name) => upTo === undefined || Number(name.slice(0, 4)) <= upTo);
+  for (const file of files) {
     const sql = await readFile(`${migrations}/${file}`, "utf8");
     await db.batch(unstable_splitSqlQuery(sql).map((statement) => db.prepare(statement)));
   }
@@ -35,6 +39,16 @@ const setupD1 = async () => {
     .bind(CK_TENANT, "ck", "ck d1", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z")
     .run();
   return { platform, db, orm: drizzle(db) };
+};
+
+const applyMigrations = async (db: D1Database, from: number) => {
+  const migrations = "drizzle/migrations";
+  const files = (await readdir(migrations)).filter((name) => name.endsWith(".sql")).sort()
+    .filter((name) => Number(name.slice(0, 4)) >= from);
+  for (const file of files) {
+    const sql = await readFile(`${migrations}/${file}`, "utf8");
+    await db.batch(unstable_splitSqlQuery(sql).map((statement) => db.prepare(statement)));
+  }
 };
 
 // MemoryAdminRepository 的 tokenHash 需要异步计算——用异步工厂替代字面量
@@ -73,18 +87,32 @@ const buildAppAsync = async (orm: ReturnType<typeof drizzle>, db: D1Database) =>
   return { app, auditRepository };
 };
 
-const provision = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) => {
-  const response = await app.request(`https://idp.example.test/admin/tenants/${CK_TENANT}/users`, {
+const provisionVia = async (
+  app: Awaited<ReturnType<typeof buildAppAsync>>["app"],
+  email: string,
+  path: "users" | "users/test-provision",
+  expectStatus = 201
+) => {
+  const response = await app.request(`https://idp.example.test/admin/tenants/${CK_TENANT}/${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${provisionerBearer}`, "content-type": "application/json" },
     body: JSON.stringify({ email, display_name: "d1 fixture" })
   });
-  if (response.status !== 201) {
+  if (response.status !== expectStatus) {
     console.error("provision status", response.status, await response.text());
   }
-  expect(response.status).toBe(201);
+  expect(response.status).toBe(expectStatus);
+  if (expectStatus !== 201) return null;
   return ((await response.json()) as { user: { id: string } }).user;
 };
+
+// 专用 test-kit 开户入口（dot 终版）：显式来源证明，服务端写固定标记。
+const provision = (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) =>
+  provisionVia(app, email, "users/test-provision");
+
+// 普通入口：即使邮箱命中规则也绝不打标——同主体走普通开户不得被标记（dot 负例）。
+const provisionNormal = (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], email: string) =>
+  provisionVia(app, email, "users");
 
 const patch = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], userId: string) =>
   app.request(`https://idp.example.test/admin/tenants/${CK_TENANT}/users/${userId}`, {
@@ -94,7 +122,7 @@ const patch = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], user
   });
 
 describe("受限停用 D1 真实迁移回归", () => {
-  it("迁移后开户：服务端固定标记+来源落库，受限 PATCH 放行", async () => {
+  it("迁移后经专用入口开户：服务端固定标记+来源落库，受限 PATCH 放行", async () => {
     const { platform, db, orm } = await setupD1();
     try {
       const { app } = await buildAppAsync(orm, db);
@@ -141,17 +169,74 @@ describe("受限停用 D1 真实迁移回归", () => {
     }
   });
 
-  it("受保护账号：规则未配置（platform_config 行删除）→ 全拒，含本主体所建", async () => {
+  it("受保护账号：规则未配置（platform_config 行删除）→ 专用入口整体关闭 fail closed", async () => {
     const { platform, db, orm } = await setupD1();
     try {
       const { app } = await buildAppAsync(orm, db);
       await db.prepare("DELETE FROM platform_config WHERE key = 'test_user_disable_email_pattern'").run();
-      const user = await provision(app, "qa-d1-unconfigured@qa.maplayer.top");
-      // 规则缺失时服务端也不打标——开户即普通账号
-      const row = await db.prepare("SELECT test_origin FROM users WHERE id = ?").bind(user.id).first<{ test_origin: string | null }>();
+      // 专用入口：规则未配置即 403 test_provision_disabled，不开户
+      const rejected = await provisionVia(app, "qa-d1-unconfigured@qa.maplayer.top", "users/test-provision", 403);
+      expect(rejected).toBeNull();
+      const row = await db.prepare("SELECT id FROM users WHERE email = ?").bind("qa-d1-unconfigured@qa.maplayer.top").first();
+      expect(row).toBeNull();
+    } finally {
+      await platform.dispose();
+    }
+  });
+
+  it("dot 负例：同一服务主体走普通开户入口、邮箱恰好命中规则 → 不打标，PATCH 403", async () => {
+    const { platform, db, orm } = await setupD1();
+    try {
+      const { app } = await buildAppAsync(orm, db);
+      const user = await provisionNormal(app, "qa-d1-normal-path@qa.maplayer.top");
+      // 普通入口永不打标——即使主体与邮箱形状与测试账号完全相同
+      const row = await db.prepare("SELECT created_by_principal, test_origin FROM users WHERE id = ?").bind(user!.id)
+        .first<{ created_by_principal: string | null; test_origin: string | null }>();
+      expect(row?.created_by_principal).toBe("principal_d1_provisioner");
       expect(row?.test_origin).toBeNull();
-      const res = await patch(app, user.id);
+      const res = await patch(app, user!.id);
       expect(res.status).toBe(403);
+      const after = await db.prepare("SELECT status FROM users WHERE id = ?").bind(user!.id).first<{ status: string }>();
+      // 拒绝即不变——新开户仍是 provisioned（未激活），关键是绝不为 disabled
+      expect(after?.status).not.toBe("disabled");
+    } finally {
+      await platform.dispose();
+    }
+  });
+
+  it("0018 真实升级：旧行在无来源列形态下插入，应用 0019/0020 后 NULL 来源一律 403", async () => {
+    // 先把库停在 0018（无 created_by_principal / test_origin 列），插入旧形态行，
+    // 再应用 0019+0020——与生产升级路径完全一致，而非在全量 schema 上手工模拟 NULL。
+    const { platform, db } = await setupD1(18);
+    try {
+      await db
+        .prepare(
+          "INSERT INTO users (id, tenant_id, email, email_verified, username, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, 'active', ?, ?)"
+        )
+        .bind("legacy_upgrade_user", CK_TENANT, "qa-d1-upgrade@qa.maplayer.top", "legacyup", "legacy upgrade", "2025-01-01T00:00:00.000Z", "2025-01-01T00:00:00.000Z")
+        .run();
+      // 0018 形态下确实没有来源列（直接 evidence：查询应报错）
+      let columnMissing = false;
+      try {
+        await db.prepare("SELECT created_by_principal FROM users LIMIT 1").first();
+      } catch {
+        columnMissing = true;
+      }
+      expect(columnMissing).toBe(true);
+
+      // 真实升级：应用 0019（来源列）与 0020（规则行）
+      await applyMigrations(db, 19);
+
+      const orm = drizzle(db);
+      const { app } = await buildAppAsync(orm, db);
+      const row = await db.prepare("SELECT created_by_principal, test_origin FROM users WHERE id = ?").bind("legacy_upgrade_user")
+        .first<{ created_by_principal: string | null; test_origin: string | null }>();
+      expect(row?.created_by_principal).toBeNull();
+      expect(row?.test_origin).toBeNull();
+      const res = await patch(app, "legacy_upgrade_user");
+      expect(res.status).toBe(403);
+      const after = await db.prepare("SELECT status FROM users WHERE id = ?").bind("legacy_upgrade_user").first<{ status: string }>();
+      expect(after?.status).toBe("active");
     } finally {
       await platform.dispose();
     }
