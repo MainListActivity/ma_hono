@@ -271,16 +271,19 @@ const callScopeEndpoint = async ({
 
 const createScopeTestApp = async ({
   clients = [createClient()],
-  users = [baseUser]
+  users = [baseUser],
+  accessTokenClaimsRepository = new MemoryAccessTokenClaimsRepository()
 }: {
   clients?: Client[];
   users?: User[];
+  accessTokenClaimsRepository?: MemoryAccessTokenClaimsRepository;
 } = {}) => {
   const { material, signer } = await createSigner();
   const auditRepository = new MemoryAuditRepository();
   const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
   const app = createApp({
-    accessTokenClaimsRepository: new MemoryAccessTokenClaimsRepository(),
+    accessTokenClaimsRepository,
+    contentReaderPolicy: { allowedClientIds: [], allowedTenantIds: [], allowedContentDatabases: ["synthetic_content"], maxTtlSeconds: 60 },
     adminBootstrapPasswordHash: "",
     adminWhitelist: [],
     auditRepository,
@@ -301,6 +304,47 @@ const createScopeTestApp = async ({
 };
 
 describe("Scope endpoint", () => {
+  it.each([
+    ["db", "ws_default", "_system", 400],
+    ["db", "ws_default", "PLATFORM_CONTENT", 400],
+    ["db", "ws_default", "Synthetic_Content", 400],
+    ["db", "_system", null, 400],
+    ["db", "_system", "ws_alpha", 200],
+    ["DB", "_system", "ws_alpha", 400],
+    // The resolver canonicalizes the short prefixed db; the long form is guarded here.
+    ["https://surrealdb.com/db", "_system", "ws_alpha", 200],
+    ["https://surrealdb.com/database", "_system", "ws_alpha", 400]
+  ] as const)("validates effective workspace DB: %s=%s, overlay=%s", async (key, fixed, target, status) => {
+    const client = createClient();
+    const repo = new MemoryAccessTokenClaimsRepository();
+    await repo.createMany([{
+      id: "test-claim", clientId: client.id, tenantId: client.tenantId, claimName: key,
+      sourceType: "fixed", fixedValue: fixed, userField: null, hookField: null,
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
+    }]);
+    const { app, authorizationCodeRepository, material } = await createScopeTestApp({
+      clients: [client], accessTokenClaimsRepository: repo
+    });
+    const code = "synthetic-workspace-scope";
+    await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer: "https://idp.example.test/t/acme" });
+    const token = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: "https://idp.example.test/t/acme/token" });
+    const response = await callScopeEndpoint({ app, subjectToken: token.access_token,
+      claims: { ac: "admin", ...(target === null ? {} : { db: target }) }
+    });
+    expect(response.status).toBe(status);
+    if (status === 400) {
+      expect(await response.json()).toEqual({ error: "invalid_scope" });
+    } else {
+      const body = await response.json() as { access_token: string };
+      const verifyKey = await importJWK(material.key.publicJwk as JWK, "RS256");
+      const { payload } = await jwtVerify(body.access_token, verifyKey);
+      expect(payload.db).toBe(target);
+      expect(payload).not.toHaveProperty("DB");
+      expect(Object.keys(payload)).not.toContain("https://surrealdb.com/db");
+      expect(Object.keys(payload)).not.toContain("https://surrealdb.com/database");
+    }
+  });
+
   it("returns a fresh access token with updated SurrealDB claims", async () => {
     const client = createClient();
     const { app, auditRepository, authorizationCodeRepository, material } =
