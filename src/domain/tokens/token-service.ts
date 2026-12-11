@@ -455,9 +455,9 @@ const isAllowedWorkspaceDatabaseGrant = (
   const db = claims.db;
   if (typeof db !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(db)) return false;
   const target = db.toLowerCase();
-  return !["_system", "platform_content", ...contentDatabases].some(
-    (name) => name.toLowerCase() === target
-  );
+  if (target === "_system" || target === "platform_content") return false;
+  // main is an ordinary workspace DB, never a dynamic reservation.
+  return target === "main" || !contentDatabases.some((name) => name.toLowerCase() === target);
 };
 
 const contentReaderScopeClaimNames = new Set([
@@ -1192,7 +1192,14 @@ export const issueScopeToken = async ({
     }
 
     const extraClaims = { ...configuredClaims, ...workspaceClaims };
-    if (!isAllowedWorkspaceDatabaseGrant(extraClaims, contentReaderPolicy?.allowedContentDatabases ?? [])) {
+    // The Worker shares its content policy across tenants. A content DB name in
+    // another tenant is not a reserved workspace name here.
+    const contentPolicyApplies = contentReaderPolicy && (
+      contentReaderPolicy.allowedTenantIds.length === 0 ||
+      contentReaderPolicy.allowedTenantIds.includes(issuerContext.tenant.id)
+    );
+    const contentDbs = contentPolicyApplies ? contentReaderPolicy.allowedContentDatabases : [];
+    if (!isAllowedWorkspaceDatabaseGrant(extraClaims, contentDbs)) {
       return {
         kind: "error", clientId, error: "invalid_scope", mode: scopeMode,
         status: 400, tenantId: issuerContext.tenant.id, userId

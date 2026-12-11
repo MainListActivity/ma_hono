@@ -272,10 +272,14 @@ const callScopeEndpoint = async ({
 const createScopeTestApp = async ({
   clients = [createClient()],
   users = [baseUser],
+  allowedTenantIds = [],
+  allowedContentDatabases = ["synthetic_content"],
   accessTokenClaimsRepository = new MemoryAccessTokenClaimsRepository()
 }: {
   clients?: Client[];
   users?: User[];
+  allowedTenantIds?: string[];
+  allowedContentDatabases?: string[];
   accessTokenClaimsRepository?: MemoryAccessTokenClaimsRepository;
 } = {}) => {
   const { material, signer } = await createSigner();
@@ -283,7 +287,7 @@ const createScopeTestApp = async ({
   const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
   const app = createApp({
     accessTokenClaimsRepository,
-    contentReaderPolicy: { allowedClientIds: [], allowedTenantIds: [], allowedContentDatabases: ["synthetic_content"], maxTtlSeconds: 60 },
+    contentReaderPolicy: { allowedClientIds: [], allowedTenantIds, allowedContentDatabases, maxTtlSeconds: 60 },
     adminBootstrapPasswordHash: "",
     adminWhitelist: [],
     auditRepository,
@@ -342,6 +346,35 @@ describe("Scope endpoint", () => {
       expect(payload).not.toHaveProperty("DB");
       expect(Object.keys(payload)).not.toContain("https://surrealdb.com/db");
       expect(Object.keys(payload)).not.toContain("https://surrealdb.com/database");
+    }
+  });
+
+  it.each([
+    ["main", "tenant_other", 200],
+    ["main", "tenant_acme", 200],
+    ["main", null, 200],
+    ["synthetic_content", "tenant_other", 200],
+    ["synthetic_content", "tenant_acme", 400],
+    ["_system", "tenant_other", 400],
+    ["platform_content", "tenant_other", 400]
+  ] as const)("scopes dynamic reservations by tenant: %s (%s)", async (target, policyTenant, status) => {
+    const client = createClient();
+    const { app, authorizationCodeRepository, material } = await createScopeTestApp({
+      clients: [client], allowedTenantIds: policyTenant === null ? [] : [policyTenant],
+      allowedContentDatabases: ["main", "synthetic_content"]
+    });
+    const code = "synthetic-tenant-scope";
+    await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer: "https://idp.example.test/t/acme" });
+    const token = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: "https://idp.example.test/t/acme/token" });
+    const res = await callScopeEndpoint({ app, subjectToken: token.access_token, claims: { db: target, ac: "participant" } });
+    expect(res.status).toBe(status);
+    if (status === 400) {
+      expect(await res.json()).toEqual({ error: "invalid_scope" });
+    } else {
+      const { access_token } = await res.json() as { access_token: string };
+      const { payload } = await jwtVerify(access_token, await importJWK(material.key.publicJwk as JWK, "RS256"));
+      expect(payload.db).toBe(target);
+      expect(payload.ac).toBe("participant");
     }
   });
 
