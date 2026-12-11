@@ -16,7 +16,7 @@ import type { User } from "../../src/domain/users/types";
 
 const bootstrapHash = "1:AQEBAQEBAQEBAQEBAQEBAQ:-niO1HggQYX5120bMdQ1NLtflreXdKdYKUoUQe1oPdI";
 const timestamp = "2026-01-01T00:00:00.000Z";
-const TEST_PATTERN = "(?:yyx6953119[+][a-z0-9-]{1,40}@gmail[.]com|qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top)";
+const TEST_PATTERN = "qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top";
 
 const keyRotationRepository: KeyRepository = {
   async listActiveKeysForTenant() {
@@ -82,7 +82,7 @@ const createFixture = (options: { withPattern?: boolean } = {}) => {
   const userRepository = new MemoryUserRepository({
     users: [
       makeUser("tenant_ck", "u_testkit", "qa-cce-synth@qa.maplayer.top"),
-      makeUser("tenant_ck", "u_gmail_alias", "yyx6953119+qa-synthmon3@gmail.com"),
+      makeUser("tenant_ck", "u_legacy_nearmatch", "qa-legacy-nearmatch@qa.maplayer.top"),
       makeUser("tenant_ck", "u_customer", "lawyer@example.com"),
       makeUser("tenant_ck", "u_admin_member", "admin@example.test"),
       makeUser("tenant_company", "u_company_testish", "qa-cce-synth@qa.maplayer.top"),
@@ -242,12 +242,12 @@ describe("user.provision 受限停用（最小能力）", () => {
     const sessionToken = await loginAsAdmin(app);
     const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
 
-    // u_testkit / u_gmail_alias 是 fixture 里无来源无标记的存量行——同形也必拒
+    // u_testkit / u_legacy_nearmatch 是 fixture 里无来源无标记的存量行——同形也必拒
     const res = await patchUser(app, provisioner.token, "tenant_ck", "u_testkit", { status: "disabled" });
     expect(res.status).toBe(403);
     await expect(userRepository.findUserById("tenant_ck", "u_testkit")).resolves.toMatchObject({ status: "active" });
-    const gmail = await patchUser(app, provisioner.token, "tenant_ck", "u_gmail_alias", { status: "disabled" });
-    expect(gmail.status).toBe(403);
+    const legacy = await patchUser(app, provisioner.token, "tenant_ck", "u_legacy_nearmatch", { status: "disabled" });
+    expect(legacy.status).toBe(403);
   });
 
   it("负例：普通客户邮箱不命中规则 → 403 且状态不变", async () => {

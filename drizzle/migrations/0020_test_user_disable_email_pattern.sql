@@ -5,6 +5,6 @@
 INSERT OR REPLACE INTO platform_config (key, value, updated_at)
 VALUES (
   'test_user_disable_email_pattern',
-  '(?:yyx6953119[+][a-z0-9-]{1,40}@gmail[.]com|qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top)',
+  'qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top',
   '2026-12-11T00:00:00.000Z'
 );
