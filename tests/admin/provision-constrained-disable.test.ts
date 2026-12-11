@@ -280,6 +280,24 @@ describe("user.provision 受限停用（最小能力）", () => {
     await expect(userRepository.findUserById("tenant_company", "u_company_testish")).resolves.toMatchObject({ status: "active" });
   });
 
+  it("负例：专用入口在非 ck 租户零落盘（dot 复核）——403 且无用户行无审计开户事件", async () => {
+    const { app, userRepository, auditRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const provisioner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+
+    const before = auditRepository.listEvents().length;
+    const res = await app.request("https://idp.example.test/admin/tenants/tenant_company/users/test-provision", {
+      method: "POST",
+      headers: { authorization: `Bearer ${provisioner.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ email: "qa-nonck-tenant@qa.maplayer.top", display_name: "非 ck 租户" })
+    });
+    expect(res.status).toBe(403);
+    // 零落盘：无用户行、无 user.provisioned 审计事件
+    expect(await userRepository.findUserByEmail("tenant_company", "qa-nonck-tenant@qa.maplayer.top")).toBeNull();
+    const events = auditRepository.listEvents().slice(before);
+    expect(events.filter((event) => event.eventType === "user.provisioned")).toHaveLength(0);
+  });
+
   it("负例：恢复 active、附加字段、规则未配置 → 一律 403", async () => {
     const { app, userRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);

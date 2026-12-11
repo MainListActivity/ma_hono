@@ -4575,8 +4575,14 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    if ((await tenantRepository.findById(tenantId)) === null) {
+    // 限定 ck 租户（dot 复核）：测试物料只存在于 ck 产品线——非 ck 租户一律 403 零落盘，
+    // 避免该入口成为其他租户批量开户的旁路。
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant === null) {
       return context.json({ error: "tenant_not_found" }, 404);
+    }
+    if (tenant.slug !== "ck") {
+      return context.json({ error: "forbidden" }, 403);
     }
 
     const createdByPrincipal = scopeGate.auth.principal.id;
