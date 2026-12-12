@@ -77,6 +77,7 @@ export interface AuthorizationCode {
 }
 
 export type AuthorizeFailureError =
+  | "access_denied"
   | "invalid_client"
   | "invalid_redirect_uri"
   | "invalid_scope"

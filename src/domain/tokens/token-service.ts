@@ -1,3 +1,4 @@
+import { canonicalOwnerGrant, isCompanyOwnerGrant, listedOwner, OwnerGrantDenied, protectsClient, type OwnerPolicy } from "./owner-policy";
 import { importJWK, jwtVerify, SignJWT } from "jose";
 
 import type { AuthorizationCodeRepository } from "../authorization/repository";
@@ -731,6 +732,8 @@ export const issueClientAccessToken = async ({
     userId: subject
   });
 
+  // All direct mint paths are machine, delegated, template or re-scope paths, never owner web login.
+  if (isCompanyOwnerGrant(accessTokenClaims)) throw new OwnerGrantDenied();
   return await createSignedJwt({
     claims: accessTokenClaims,
     signer,
@@ -847,10 +850,12 @@ const issueTokenSet = async ({
   ttlSecondsOverride,
   userRepository,
   claimHookFetcher,
+  ownerPolicy,
   noRefreshTokenClientIds
 }: {
   remoteGrant?: { id: string; expiresAt: string };
   ttlSecondsOverride?: number;
+  ownerPolicy?: OwnerPolicy;
   noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
@@ -913,6 +918,13 @@ const issueTokenSet = async ({
   // refresh_token，生产 6 个客户端未登记却在用）：只有名单内的客户端不签发不落库。
   // 网页客户端在名单内——它经代理剥离本来就用不了 refresh 链，停发消除泄露面；
   // 其余客户端（控制台、运营代理、连接器等）行为一字不变。
+  if (protectsClient(ownerPolicy, tenantId, client.clientId) || isCompanyOwnerGrant(accessTokenClaims)) {
+    if (remoteGrant || !canonicalOwnerGrant(accessTokenClaims) || !listedOwner(ownerPolicy, tenantId, client.clientId, userId)
+      || resolvedAudience !== (client.accessTokenAudience ?? client.clientId)) throw new OwnerGrantDenied();
+    const principal = await userRepository.findUserById(tenantId, userId).catch(() => null);
+    if (!principal || principal.id !== userId || principal.tenantId !== tenantId || principal.kind !== "human"
+      || principal.status !== "active" || isUserExpired(principal, now)) throw new OwnerGrantDenied();
+  }
   const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
@@ -954,6 +966,7 @@ const issueTokenSet = async ({
 };
 
 export const issueScopeToken = async ({
+  ownerPolicy,
   accessTokenClaimsRepository,
   clientRepository,
   contentReaderPolicy,
@@ -966,6 +979,7 @@ export const issueScopeToken = async ({
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   clientRepository: ClientRepository;
   contentReaderPolicy?: ContentReaderIssuancePolicy | null;
+  ownerPolicy?: OwnerPolicy;
   issuerContext: ResolvedIssuerContext;
   request: ScopeTokenRequest;
   signer: SigningKeySigner | undefined;
@@ -1007,6 +1021,10 @@ export const issueScopeToken = async ({
       tenantId: issuerContext.tenant.id,
       userId: null
     };
+  }
+
+  if (protectsClient(ownerPolicy, issuerContext.tenant.id, authenticatedClient.client.clientId)) {
+    return {kind:"error", clientId:authenticatedClient.client.clientId, error:"invalid_scope", mode:scopeMode, status:400, tenantId:issuerContext.tenant.id, userId:null};
   }
 
   if (signer === undefined) {
@@ -1460,8 +1478,10 @@ export const exchangeAuthorizationCode = async ({
   signer,
   userRepository,
   claimHookFetcher,
+  ownerPolicy,
   noRefreshTokenClientIds
 }: {
+  ownerPolicy?: OwnerPolicy;
   noRefreshTokenClientIds?: readonly string[];
   authorizationCodeRepository: AuthorizationCodeRepository;
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
@@ -1493,6 +1513,11 @@ export const exchangeAuthorizationCode = async ({
       error: authenticatedClient.error,
       status: authenticatedClient.status
     };
+  }
+
+  const target = protectsClient(ownerPolicy, issuerContext.tenant.id, authenticatedClient.client.clientId);
+  if (target && request.grantType !== "authorization_code" && request.grantType !== "refresh_token") {
+    return {kind:"error",clientId:authenticatedClient.client.clientId,error:"unauthorized_client",status:400};
   }
 
   if (request.grantType === CLIENT_CREDENTIALS_GRANT_TYPE) {
@@ -1581,6 +1606,9 @@ export const exchangeAuthorizationCode = async ({
       };
     }
 
+    if (target && (refreshTokenRecord.remoteGrantId || !listedOwner(ownerPolicy, refreshTokenRecord.tenantId, refreshTokenRecord.clientId, refreshTokenRecord.userId))) {
+      return {kind:"error",clientId:authenticatedClient.client.clientId,error:"invalid_grant",status:400};
+    }
     const refreshResource = refreshTokenRecord?.resource ?? null;
 
     // 所有 refresh：用户必须存在、active 且未到期。
@@ -1652,6 +1680,7 @@ export const exchangeAuthorizationCode = async ({
 
     try {
       const tokenSet = await issueTokenSet({
+        ownerPolicy,
         noRefreshTokenClientIds,
         accessTokenClaimsRepository,
         client: authenticatedClient.client,
@@ -1723,11 +1752,11 @@ export const exchangeAuthorizationCode = async ({
         userId: refreshTokenRecord.userId,
         response: tokenSet
       };
-    } catch {
+    } catch (error) {
       return {
         kind: "error",
         clientId: authenticatedClient.client.clientId,
-        error: "server_error",
+        error: error instanceof OwnerGrantDenied ? "invalid_grant" : "server_error",
         status: 400
       };
     }
@@ -1830,6 +1859,9 @@ export const exchangeAuthorizationCode = async ({
     };
   }
 
+  if (target && !listedOwner(ownerPolicy, codeRecord.tenantId, codeRecord.clientId, codeRecord.userId)) {
+    return {kind:"error",clientId:authenticatedClient.client.clientId,error:"invalid_grant",status:400};
+  }
   const consumed = await authorizationCodeRepository.consumeById(codeRecord.id, now.toISOString());
 
   if (!consumed) {
@@ -1875,6 +1907,7 @@ export const exchangeAuthorizationCode = async ({
   try {
     const client = authenticatedClient.client;
     const response = await issueTokenSet({
+      ownerPolicy,
       noRefreshTokenClientIds,
       accessTokenClaimsRepository,
       client,
@@ -1909,11 +1942,11 @@ export const exchangeAuthorizationCode = async ({
       userId: codeRecord.userId,
       response
     };
-  } catch {
+  } catch (error) {
     return {
       kind: "error",
       clientId: authenticatedClient.client.clientId,
-      error: "server_error",
+      error: error instanceof OwnerGrantDenied ? "invalid_grant" : "server_error",
       status: 400
     };
   }

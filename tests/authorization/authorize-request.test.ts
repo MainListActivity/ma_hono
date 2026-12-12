@@ -1211,3 +1211,18 @@ describe("worker entrypoint wiring", () => {
     }
   });
 });
+
+describe("owner subject admission before code issuance",()=>{
+  it.each(["","&prompt=none"])("denies a signed-in unlisted subject without issuing a code (%s)",async(mode)=>{
+    const app=createApp({
+      authorizationCodeRepository:new MemoryAuthorizationCodeRepository(),ownerPolicy:{tenant:"tenant_acme",client:"client_acme_first_party",subjects:new Set(["another-person"])},
+      authorizeSessionResolver:async()=>({tenantId:"tenant_acme",userId:"user_123"}),clientRepository:new MemoryClientRepository(clients),
+      adminBootstrapPasswordHash:"",adminWhitelist:[],loginChallengeRepository:new MemoryLoginChallengeRepository(),managementApiToken:"",
+      oidcHost:"idp.example.test",authDomain:"auth.example.test",tenantRepository,totpRepository:new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository:new MemoryMfaPasskeyChallengeRepository(),totpEncryptionKey:new Uint8Array(32)
+    });
+    const r=await app.request("https://idp.example.test/t/acme/authorize?"+authorizeQuery+mode);
+    const dest=new URL(r.headers.get("location")!);
+    expect(dest.searchParams.get("error")).toBe("access_denied");expect(dest.searchParams.has("code")).toBe(false);
+  });
+});
