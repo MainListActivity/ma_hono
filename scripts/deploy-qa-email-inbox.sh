@@ -20,7 +20,7 @@ jq -e '
 ' "$dir/wrangler.json" > /dev/null
 
 lookup() {
-  pnpm exec wrangler d1 list --json > "$tmp/list" 2> "$tmp/error"
+  pnpm exec wrangler d1 list --json > "$tmp/list" 2> "$tmp/error" || return 1
   jq -er '
     if type != "array" then error("unexpected response") else . end
     | map(select(.name == "d63-qa-inbox"))
