@@ -1,6 +1,11 @@
+import { resolveMailOptions } from "../../src/app/mail-policy";
+import { mailFixture } from "../messaging/mail-policy-fixture";
 import { describe, expect, it, vi } from "vitest";
 import type { TransactionalEmailOptions } from "../../src/app/transactional-email";
 
+import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
+import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
+import { MemoryUserSessionRepository } from "../../src/adapters/db/memory/memory-user-session-repository";
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
@@ -145,10 +150,14 @@ const clientRepository = new MemoryClientRepository([
 const makeApp = (
   challengeRepo: TestLoginChallengeRepository,
   policyRepo: MemoryClientAuthMethodPolicyRepository,
-  transactionalEmail?: TransactionalEmailOptions
+  transactionalEmail?: TransactionalEmailOptions,
+  adminRepository?: MemoryAdminRepository
 ) =>
   createApp({
     transactionalEmail,
+    adminRepository,
+    authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+    browserSessionRepository: new MemoryUserSessionRepository(),
     adminBootstrapPasswordHash: "",
     adminWhitelist: [],
     managementApiToken: "",
@@ -356,7 +365,7 @@ it("D63 gates the new API and never makes a registration session before email co
   expect((await off.request(origin + "/t/acme/email/action/verify")).status).toBe(404);
   const send = vi.fn(async () => "sent" as const);
   const run = vi.fn(async () => false); // the same public response even for a throttled/unknown request
-  const on = makeApp(repo, policies, {db: {} as D1Database, transport: { allowRequest: run, send }});
+  const on = makeApp(repo, policies, {mode: "live", db: {} as D1Database, transport: { allowRequest: run, send }});
   expect(await (await on.request(challengeInfo)).json()).toHaveProperty("transactional_email_available", true);
   const response = await on.request(origin + "/t/acme/register", {
     method: "POST", headers: {"Content-Type":"application/json"},
@@ -366,4 +375,45 @@ it("D63 gates the new API and never makes a registration session before email co
   expect(response.headers.get("set-cookie")).toBe(null);
   expect(await response.json()).toEqual({accepted:true});
   expect(send).not.toHaveBeenCalled();
+});
+
+it.each(["legacy", "off", "qa"] as const)("D63 %s keeps normal password registration, login UI and manual invitation behavior", async mode => {
+  const raw = "fixture-password-signup";
+  const repo = new TestLoginChallengeRepository([await buildChallenge(raw)]);
+  const policies = new MemoryClientAuthMethodPolicyRepository();
+  await policies.create(makePolicy({ password: { enabled: true, allowRegistration: true } }));
+  const origin = "https://auth.example.test";
+  const provider = vi.fn<typeof fetch>(async () => new Response());
+  const prepare = vi.fn();
+  const mail = mode === "legacy" ? undefined : resolveMailOptions({ ...mailFixture, EMAIL_MODE: mode },
+    { prepare } as unknown as D1Database, "example.test", undefined, provider);
+  expect(mail?.mode).toBe(mode === "qa" ? mode : undefined);
+  const adminToken = crypto.randomUUID();
+  const admin = new MemoryAdminRepository({ sessions: [{
+    id: "session", adminUserId: "administrator", sessionTokenHash: await sha256Base64Url(adminToken),
+    expiresAt: new Date(Date.now() + 60_000).toISOString()
+  }] });
+  const app = makeApp(repo, policies, mail, admin);
+  const info = await app.request(origin + "/login/acme/challenge-info?login_challenge=" + raw);
+  expect(info.status).toBe(200);
+  expect(await info.json()).not.toHaveProperty("transactional_email_available");
+  const post = (path: string, data: object) => app.request(origin + path, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json",
+      ...(path.startsWith("/admin/") ? { Authorization: "Bearer " + adminToken } : {}) },
+    body: JSON.stringify(data)
+  });
+  const registration = { login_challenge: raw, email: "ordinary@example.test" };
+  expect((await post("/t/acme/register", registration)).status).toBe(400);
+  const result = await post("/t/acme/register", { ...registration, password: "fixture-password" });
+  expect(result.status).toBe(200);
+  expect(result.headers.get("set-cookie")).toContain("user_session=");
+  expect((await post("/t/acme/email/password/request", registration)).status).toBe(404);
+  const invite = { email: "invitee@example.test", display_name: "Invitee" };
+  const users = "/admin/tenants/tenant_acme/users";
+  const denied = await post(users, { ...invite, send_invitation: true });
+  expect(denied.status).toBe(409);
+  expect(await denied.json()).toEqual({ error: "email_delivery_disabled" });
+  expect((await post(users, invite)).status).toBe(201);
+  expect(provider).not.toHaveBeenCalled();
+  expect(prepare).not.toHaveBeenCalled();
 });

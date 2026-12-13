@@ -24,7 +24,7 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
     const sent: Array<{ url: string; kind: string }> = [];
     const send = vi.fn(async (input: { url: string; kind: string }) => { sent.push(input); return "sent" as const; });
     const allowRequest = vi.fn(async () => true);
-    mountTransactionalEmailRoutes(app, { db, transport: { send, allowRequest } }, host, users,
+    mountTransactionalEmailRoutes(app, { mode: "live", db, transport: { send, allowRequest } }, host, users,
       async slug => slug === tenant.slug ? tenant : null);
     await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"});
     const post = (route: string, body: unknown, caller = origin) => app.request(base + route, {

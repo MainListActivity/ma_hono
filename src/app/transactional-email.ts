@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { consumeAccountEmailAction, issueAccountEmailAction } from "../domain/messaging/account-email";
+import { consumeAccountEmailAction, issueAccountEmailAction, type PilotRecipient } from "../domain/messaging/account-email";
 import type { createTransactionalMailTransport } from "../domain/transactional-email/transport";
 import { activateUser } from "../domain/users/activate-user";
 import type { UserRepository } from "../domain/users/repository";
@@ -9,10 +9,12 @@ import { sha256Base64Url } from "../lib/hash";
 type Kind = "verify" | "reset" | "invite";
 type MailTransport = NonNullable<ReturnType<typeof createTransactionalMailTransport>>;
 type TenantTarget = { id: string; slug: string };
-export interface TransactionalEmailOptions {
-  db: D1Database;
-  transport: MailTransport;
-}
+type Delivery =
+  | { mode: "live"; db: D1Database; transport: MailTransport }
+  | { mode: "qa"; db: D1Database; transport: MailTransport; recipient: PilotRecipient };
+export type TransactionalEmailOptions = Delivery | { mode: "off"; db: D1Database };
+type ResolveSession = (c: Context) => { tenantId: string; userId: string } | null
+  | Promise<{ tenantId: string; userId: string } | null>;
 
 const isEmail = (email: string) => email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email);
 export const normalizeEmailInput = (value: unknown) => typeof value === "string" && isEmail(value.trim().toLowerCase())
@@ -27,8 +29,11 @@ export function emailActionUrl(authDomain: string, slug: string, kind: Kind, tok
   return url.toString();
 }
 
-export async function deliverAccountEmail(options: TransactionalEmailOptions, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset"): Promise<void> {
-  const action = await issueAccountEmailAction(options.db, { tenantId: tenant.id, email, purpose });
+export async function deliverAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset"): Promise<void> {
+  if (options.mode === "qa" && tenant.slug !== "ck") return;
+  const action = await issueAccountEmailAction(options.db, {
+    tenantId: tenant.id, email, purpose, pilot: options.mode === "qa" ? options.recipient : undefined
+  });
   if (action === null) return;
   await options.transport.send({
     to: action.email, kind: purpose, url: emailActionUrl(authDomain, tenant.slug, purpose, action.token),
@@ -98,7 +103,8 @@ function actionPage(c: Context, kind: Kind) {
 
 export function mountTransactionalEmailRoutes(
   app: Hono, options: TransactionalEmailOptions, authDomain: string, users: UserRepository,
-  findTenant: (slug: string) => Promise<TenantTarget | null>
+  findTenant: (slug: string) => Promise<TenantTarget | null>,
+  resolveSession: ResolveSession = () => null
 ) {
   const authOrigin = new URL(`https://${authDomain}`).origin;
   const isTrusted = (c: Context) => new URL(c.req.url).origin === authOrigin;
@@ -110,7 +116,9 @@ export function mountTransactionalEmailRoutes(
     ["verification/resend", "verify"],
     ["password/request", "reset"]
   ] as const) {
+    if (options.mode === "off" || (options.mode === "qa" && purpose !== "verify")) continue;
     app.post(`/t/:tenant/email/${route}`, limit, async (c) => {
+      if (options.mode === "qa" && c.req.param("tenant") !== "ck") return c.notFound();
       if (!isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
       c.header("Cache-Control", "no-store");
       const slug = c.req.param("tenant");
@@ -118,7 +126,17 @@ export function mountTransactionalEmailRoutes(
       const email = normalizeEmailInput(body?.email);
       const ip = connectingIp(c);
       await backgroundEmailWork(c, async () => {
-        if (!email || !await options.transport.allowRequest(email, ip)) return;
+        if (!email) return;
+        if (options.mode === "qa") {
+          if (body?.email !== options.recipient.email) return;
+          const session = await resolveSession(c);
+          if (!session || session.userId !== options.recipient.userId) return;
+          const tenant = await findTenant(slug);
+          if (!tenant || session.tenantId !== tenant.id || !await options.transport.allowRequest(email, ip)) return;
+          await deliverAccountEmail(options, authDomain, tenant, email, purpose);
+          return;
+        }
+        if (!await options.transport.allowRequest(email, ip)) return;
         const tenant = await findTenant(slug);
         if (tenant) await deliverAccountEmail(options, authDomain, tenant, email, purpose);
       });
@@ -126,12 +144,14 @@ export function mountTransactionalEmailRoutes(
     });
   }
   const path = "/t/:tenant/email/action/:kind";
+  const canLand = (slug: string, kind: string) => options.mode !== "qa" || (slug === "ck" && kind === "verify");
   app.get(path, async (c) => {
-    if (!isTrusted(c)) return c.notFound();
+    if (!isTrusted(c) || !canLand(c.req.param("tenant"), c.req.param("kind"))) return c.notFound();
     const kind = c.req.param("kind");
     return allowedKind(kind) ? actionPage(c, kind) : c.notFound();
   });
   app.post(path, limit, async (c) => {
+    if (!canLand(c.req.param("tenant"), c.req.param("kind"))) return c.notFound();
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
     if (!isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
@@ -155,7 +175,8 @@ export function mountTransactionalEmailRoutes(
         return result.ok ? c.json({ completed: true }) : c.json({ error: "invalid_or_expired" }, 400);
       }
       const completed = await consumeAccountEmailAction(options.db, {
-        tenantId: tenant.id, purpose: kind, token: body.token, password: body.password
+        tenantId: tenant.id, purpose: kind, token: body.token, password: body.password,
+        pilot: options.mode === "qa" ? options.recipient : undefined
       });
       return completed ? c.json({ completed: true }) : c.json({ error: "invalid_or_expired" }, 400);
     } catch {
