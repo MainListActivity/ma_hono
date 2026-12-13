@@ -32,7 +32,7 @@ export async function drainMailAlerts(
   async function rpc(method: string, params: unknown[], token?: string): Promise<RpcResponse | null> {
     try {
       const response = await send(config!.url, {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(4000),
+        method: "POST", redirect: "manual", signal: AbortSignal.timeout(4000),
         headers: { "Content-Type": "application/json", Accept: "application/json",
           "surreal-ns": config!.ns, "surreal-db": config!.db, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify({ id: 1, method, params })
