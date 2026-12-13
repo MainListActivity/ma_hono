@@ -24,7 +24,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm --dir admin build
-      - run: bash -n scripts/deploy-qa-email-inbox.sh
+      - run: bash -n scripts/deploy-qa-email-inbox.sh && bash -n scripts/readback-mail-release.sh
 
   deploy-qa-inbox:
     name: Release private QA inbox
@@ -42,7 +42,11 @@ jobs:
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
-      - run: bash scripts/deploy-qa-email-inbox.sh
+      - name: Release latest main only
+        run: |
+          current=$(git ls-remote origin refs/heads/main | cut -f1)
+          test "$current" = "$GITHUB_SHA"
+          bash scripts/deploy-qa-email-inbox.sh
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

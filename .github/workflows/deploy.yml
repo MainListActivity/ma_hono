@@ -30,3 +30,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SCK_REPO_TOKEN: ${{ secrets.SCK_REPO_TOKEN }}
         run: bash scripts/bootstrap-sck-provisioner.sh
+
+      - name: Read back active auth version and mail mode
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash scripts/readback-mail-release.sh
