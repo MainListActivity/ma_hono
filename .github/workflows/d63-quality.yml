@@ -25,7 +25,7 @@ jobs:
       - run: pnpm test
       - run: pnpm --dir admin build
       - run: pnpm exec wrangler deploy --dry-run --config workers/d63-qa-inbox/wrangler.json --outdir "$RUNNER_TEMP/qa-inbox"
-      - run: bash -n scripts/deploy-qa-email-inbox.sh && bash -n scripts/readback-mail-release.sh
+      - run: bash scripts/test-qa-email-release.sh
 
   deploy-qa-inbox:
     name: Release private QA inbox
