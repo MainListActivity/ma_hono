@@ -6,7 +6,7 @@ mkdir -p "$d/repo/scripts" "$d/repo/workers/d63-qa-inbox" "$d/bin"
 cp "$src"/scripts/{deploy-qa-email-inbox,readback-mail-release}.sh "$d/repo/scripts"
 cfg="$d/repo/workers/d63-qa-inbox/wrangler.json"
 cat > "$cfg" <<'JSON'
-{"name":"d63-qa-inbox","main":"src/index.ts","workers_dev":false,"preview_urls":false,"observability":{"enabled":false}}
+{"name":"d63-qa-inbox","main":"src/index.ts","workers_dev":false,"preview_urls":false,"observability":{"enabled":false},"vars":{"INBOX_MODE":"off"}}
 JSON
 export FIXTURE="$d" PATH="$d/bin:$PATH" CLOUDFLARE_ACCOUNT_ID=fixture CLOUDFLARE_API_TOKEN=fixture-secret
 cat > "$d/bin/pnpm" <<'SH'

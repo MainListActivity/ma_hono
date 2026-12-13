@@ -16,7 +16,8 @@ trap 'printf "qa_email_inbox stage=%s status=failed\n" "$phase" >&2' ERR
 # Refuse changes to externally visible surfaces; default deployment adds only D1.
 jq -e '
   .name == "d63-qa-inbox" and .workers_dev == false and .preview_urls == false
-  and .observability.enabled == false and (has("route") or has("routes") or has("env") or has("account_id") or has("d1_databases") or ((.vars // {}) | length != 0) | not)
+  and .observability.enabled == false and .vars == {INBOX_MODE:"off"}
+  and (has("route") or has("routes") or has("env") or has("account_id") or has("d1_databases") | not)
 ' "$dir/wrangler.json" > /dev/null
 
 lookup() {
