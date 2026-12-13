@@ -53,4 +53,10 @@ pnpm exec wrangler deployments list --config "$cfg" --json > "$tmp/versions" 2> 
 jq -e --arg v "$version" '
   max_by(.created_on).versions | length == 1 and .[0].version_id == $v and .[0].percentage == 100
 ' "$tmp/versions" > /dev/null
-printf 'qa_email_inbox stage=readback status=success version=%s traffic=100\n' "$version"
+pnpm exec wrangler versions view "$version" --config "$cfg" --json > "$tmp/active" 2> "$tmp/error"
+jq -e --arg v "$version" '
+  .id == $v and (.resources.bindings | type) == "array"
+  and (.resources.bindings | any(.name == "INBOX_DB" and .type == "d1"))
+  and (.resources.bindings | any(.name == "INBOX_MODE" and .type == "plain_text" and .text == "off"))
+' "$tmp/active" > /dev/null
+printf 'qa_email_inbox stage=readback status=success version=%s traffic=100 mode=off d1_bound=true\n' "$version"

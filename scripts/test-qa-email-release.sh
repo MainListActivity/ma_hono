@@ -19,7 +19,12 @@ case "$1 ${2:-}" in
   'd1 migrations') jq -e '.d1_databases[0].binding == "INBOX_DB"' "${@: -1}" > /dev/null ;;
   'deploy --config') [[ -f "$3" ]]; echo 'Current Version ID: 87654321-1234-1234-1234-123456789000' ;;
   'deployments list') echo '[{"created_on":"2026-01-01","versions":[{"version_id":"87654321-1234-1234-1234-123456789000","percentage":100}]}]' ;;
-  'versions view') echo '{"id":"87654321-1234-1234-1234-123456789000","resources":{"bindings":[{"type":"secret_text","name":"COMPANY_OWNER_POLICY","text":"fixture-secret"}]}}' ;;
+  'versions view')
+    if [[ "$*" == *"--config"* ]]; then
+      echo '{"id":"87654321-1234-1234-1234-123456789000","resources":{"bindings":[{"type":"d1","name":"INBOX_DB"},{"type":"plain_text","name":"INBOX_MODE","text":"off"}]}}'
+    else
+      echo '{"id":"87654321-1234-1234-1234-123456789000","resources":{"bindings":[{"type":"secret_text","name":"COMPANY_OWNER_POLICY","text":"fixture-secret"}]}}'
+    fi ;;
   *) exit 1;;
 esac
 SH
