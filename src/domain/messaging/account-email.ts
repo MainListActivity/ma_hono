@@ -3,8 +3,9 @@ import { sha256Base64Url } from "../../lib/hash";
 import { hashPassword } from "../users/passwords";
 
 type Purpose = "verify" | "reset";
-type ActionInput = { tenantId: string; purpose: Purpose; email: string };
-type ConsumeInput = { tenantId: string; token: string; purpose: Purpose; password: string };
+export type PilotRecipient = { userId: string; email: string };
+type ActionInput = { tenantId: string; purpose: Purpose; email: string; pilot?: PilotRecipient };
+type ConsumeInput = { tenantId: string; token: string; purpose: Purpose; password: string; pilot?: PilotRecipient };
 const lifetimeMs = { verify: 30 * 60_000, reset: 15 * 60_000 };
 const currentMs = "(unixepoch('subsec') * 1000)";
 const eligible = `u.kind='human' AND (u.expires_at IS NULL OR unixepoch(u.expires_at,'subsec')*1000>${currentMs}) AND
@@ -47,6 +48,7 @@ export async function issueAccountEmailAction(db: D1Database, input: ActionInput
   const { tenantId, purpose } = input;
   const email = input.email.trim().toLowerCase();
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+$/u.test(email)) return null;
+  if (input.pilot && (purpose !== "verify" || email !== input.pilot.email)) return null;
   const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
   const [digest, addressDigest] = await Promise.all([sha256Base64Url(token), sha256Base64Url(email)]);
   const results = await db.batch([
@@ -56,8 +58,8 @@ export async function issueAccountEmailAction(db: D1Database, input: ActionInput
       (token_hash, tenant_id,user_id,address_digest,purpose,expires_at_ms,credential_updated_at)
       SELECT ?,u.tenant_id,u.id,?,?,${currentMs}+?,${credentialVersion}
       FROM users u WHERE u.tenant_id=? AND u.email=? AND ${eligible}
-      AND ${purposeGuard(purpose)}`)
-      .bind(digest, addressDigest, purpose, lifetimeMs[purpose], tenantId, email)
+      AND ${purposeGuard(purpose)} ${input.pilot ? "AND u.id=? AND " + legacy : ""}`)
+      .bind(digest, addressDigest, purpose, lifetimeMs[purpose], tenantId, email, ...(input.pilot ? [input.pilot.userId] : []))
   ]);
   return results[1].meta.changes === 1 ? { email, token } : null;
 }
@@ -73,7 +75,8 @@ export async function consumeAccountEmailAction(db: D1Database, input: ConsumeIn
     WHERE a.token_hash=? AND a.tenant_id=? AND a.purpose=? AND a.claim_id IS NULL
     AND a.expires_at_ms>${currentMs} AND ${eligible} AND ${purposeGuard(purpose)}`)
     .bind(digest, tenantId, purpose).first<{ id: string; email: string }>();
-  if (row === null) return false;
+  if (row === null || (input.pilot && (purpose !== "verify"
+    || row.id !== input.pilot.userId || row.email !== input.pilot.email))) return false;
   const addressDigest = await sha256Base64Url(row.email);
   const passwordHash = await hashPassword(input.password);
   const claim = crypto.randomUUID();
@@ -86,7 +89,7 @@ export async function consumeAccountEmailAction(db: D1Database, input: ConsumeIn
       AND tenant_id=? AND user_id=? AND purpose=? AND address_digest=? AND expires_at_ms>${currentMs}
       AND EXISTS (SELECT 1 FROM users u WHERE u.tenant_id=account_email_actions.tenant_id AND
       u.id=account_email_actions.user_id AND u.email=? AND ${eligible} AND
-      ${purposeGuard(purpose)} AND ${credentialVersion} IS account_email_actions.credential_updated_at)`)
+      ${purposeGuard(purpose)} ${input.pilot ? "AND " + legacy : ""} AND ${credentialVersion} IS account_email_actions.credential_updated_at)`)
       .bind(claim, digest, tenantId, row.id, purpose, addressDigest, row.email)
   ];
   batch.push(db.prepare(`INSERT INTO user_password_credentials(id,tenant_id,user_id,password_hash,created_at,updated_at)

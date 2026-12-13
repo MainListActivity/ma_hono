@@ -6,6 +6,7 @@ export interface MailTransportEnv {
   RESEND_API_KEY?: string;
   EMAIL_FROM_DOMAIN?: string;
   EMAIL_FROM?: string;
+  pilot?: { email: string; proofKey: string; verifyPrefix: string };
 }
 type MailInput = {to: string; kind: TransactionalEmailKind; url: string; requestId: string};
 const address = /^[^@\s<>(),;:\\"\[\]\x00-\x1f\x7f]+@([a-z\d-]+(?:\.[a-z\d-]+)+)$/i;
@@ -52,6 +53,18 @@ export function createTransactionalMailTransport(
         const target = new URL(url);
         if (target.protocol!=="https:" || target.username || target.password || /[\s\x00-\x1f\x7f]/u.test(url)) return "failed";
         const t = Math.floor(now()/1000), day=new Date(t*1000).toISOString().slice(0,10), month=day.slice(0,7);
+        let headers: { "X-QA-Proof": string } | undefined;
+        if (env.pilot) {
+          const {email, proofKey, verifyPrefix} = env.pilot;
+          if (kind !== "verify" || to !== email || !url.startsWith(verifyPrefix)
+            || !/^[A-Za-z0-9_-]{43}$/u.test(url.slice(verifyPrefix.length))) return "failed";
+          // Dedicated inbox proof, not the provider credential or a caller-supplied header.
+          const signingKey = await crypto.subtle.importKey("raw", enc.encode(proofKey),
+            { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+          const data = enc.encode(JSON.stringify(["verify-v1", t, to, url]));
+          const mac = await crypto.subtle.sign("HMAC", signingKey, data);
+          headers = { "X-QA-Proof": t + "." + Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2,"0")).join("") };
+        }
         const res = await env.DB.prepare(`UPDATE transactional_email_budget SET
           daily=CASE WHEN day=? THEN daily+1 ELSE 1 END,
           monthly=CASE WHEN month=? THEN monthly+1 ELSE 1 END,day=?,month=?
@@ -62,7 +75,7 @@ export function createTransactionalMailTransport(
         const response = await fetcher("https://api.resend.com/emails",{
           method:"POST", redirect:"error", signal:AbortSignal.timeout(8000),
           headers: {Authorization:"Bearer "+key,"Content-Type":"application/json","Idempotency-Key":requestId},
-          body:JSON.stringify({from,to:[to],subject,text:intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。"}),
+          body:JSON.stringify({from,to:[to],subject,headers,text:intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。"}),
         });
         // Neither successful nor failed vendor bodies are inspected, persisted or logged.
         if(response.status===429) {

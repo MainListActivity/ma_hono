@@ -1,0 +1,50 @@
+import { drainMailAlerts, readMailAlertConfig } from "../domain/transactional-email/company-alert";
+import { createTransactionalMailTransport } from "../domain/transactional-email/transport";
+import type { TransactionalEmailOptions } from "./transactional-email";
+
+// Resolve on every request. Neither an API key nor the QA rollout may turn on
+// global passwordless registration. A missing/invalid policy has no mail routes.
+export function resolveMailOptions(
+  env: Record<string, unknown>, db: D1Database, rootDomain: string, ctx?: ExecutionContext,
+  fetcher: typeof fetch = fetch, now: () => number = Date.now
+): TransactionalEmailOptions | undefined {
+  const mode = env.EMAIL_MODE;
+  if (mode === "off" && typeof env.EMAIL_LIVE_STOPPED_AT === "string") {
+    // Explicit, bounded shutdown only. No rate-limit, enrollment or send capability.
+    const stop = Date.parse(env.EMAIL_LIVE_STOPPED_AT);
+    const elapsed = now() - stop;
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(env.EMAIL_LIVE_STOPPED_AT)
+      && elapsed >= 0 && elapsed < 30 * 60_000) return { mode, db };
+  }
+  if (mode !== "qa" && mode !== "live") return;
+  const alerts = readMailAlertConfig(env);
+  if (!alerts) return;
+
+  let pilot: { email: string; userId: string; proofKey: string; verifyPrefix: string } | undefined;
+  if (mode === "qa") {
+    const { EMAIL_QA_RECIPIENT: email, EMAIL_QA_USER_ID: userId, EMAIL_QA_PROOF_KEY: proofKey } = env;
+    if (email !== `d63-verify@qa.${rootDomain}`
+      || typeof userId !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(userId)
+      || typeof proofKey !== "string" || !/^[0-9a-f]{64}$/u.test(proofKey)) return;
+    pilot = { email, userId, proofKey, verifyPrefix: `https://auth.${rootDomain}/api/t/ck/email/action/verify#token=` };
+  }
+  const str = (key: string) => typeof env[key] === "string" ? env[key] as string : undefined;
+  const sender = createTransactionalMailTransport({
+    DB: db, RESEND_API_KEY: str("RESEND_API_KEY"),
+    EMAIL_FROM_DOMAIN: str("EMAIL_FROM_DOMAIN"), EMAIL_FROM: str("EMAIL_FROM"), pilot
+  }, fetcher, now);
+  if (!sender) return;
+
+  const transport: typeof sender = {
+    ...sender,
+    async send(mail) {
+      const result = await sender.send(mail);
+      // The existing cron also drains pending alerts after traffic stops.
+      ctx?.waitUntil?.(drainMailAlerts(db, alerts, fetcher));
+      return result;
+    }
+  };
+  return pilot
+    ? { mode: "qa", db, transport, recipient: { email: pilot.email, userId: pilot.userId } }
+    : { mode: "live", db, transport };
+}

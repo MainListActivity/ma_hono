@@ -633,7 +633,9 @@ export const createApp = (options: AppOptions) => {
     options.loginChallengeRepository ?? new EmptyLoginChallengeRepository();
   const magicLinkRepository = options.magicLinkRepository ?? new EmptyMagicLinkRepository();
   const emailSender = options.emailSender;
-  const transactionalEmail = options.transactionalEmail;
+  // This capability gates *both* the public login UI and all signup/invite writers.
+  // Only the isolated action/resend routes below can see a QA capability.
+  const transactionalEmail = options.transactionalEmail?.mode === "live" ? options.transactionalEmail : undefined;
   const managementApiToken = options.managementApiToken;
   const mcpResourcePolicy: ManagedResourcePolicy | null =
     options.mcpResource === undefined
@@ -686,11 +688,11 @@ export const createApp = (options: AppOptions) => {
   const accessTokenRevocationRepository =
     options.accessTokenRevocationRepository ?? new EmptyAccessTokenRevocationRepository();
   const oidcHost = options.oidcHost;
-  if (transactionalEmail) {
-    mountTransactionalEmailRoutes(app, transactionalEmail, options.authDomain, userRepository, async (slug) => {
+  if (options.transactionalEmail) {
+    mountTransactionalEmailRoutes(app, options.transactionalEmail, options.authDomain, userRepository, async (slug) => {
       const resolved = await resolveIssuerContextBySlug({ slug, oidcHost, tenantRepository });
       return resolved?.tenant ?? null;
-    });
+    }, authorizeSessionResolver);
   }
   const mcpRegistrationBuckets = new Map<string, { windowStartedAt: number; count: number }>();
 

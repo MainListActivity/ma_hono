@@ -48,7 +48,7 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     expect(f.sql.prepare("SELECT daily FROM transactional_email_budget").get()?.daily).toBe(4);
     for(const [url,init] of f.fetcher.mock.calls){
       expect(url).toBe("https://api.resend.com/emails");
-      const body=JSON.parse(String(init?.body));expect(body).not.toHaveProperty("html");expect(body.text).toContain("请勿转发");
+      const body=JSON.parse(String(init?.body));expect(body).not.toHaveProperty("html");expect(body).not.toHaveProperty("headers");expect(body.text).toContain("请勿转发");
       expect(init?.redirect).toBe("error");
     }
   });
