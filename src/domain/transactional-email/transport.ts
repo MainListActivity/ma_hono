@@ -73,7 +73,7 @@ export function createTransactionalMailTransport(
         if (res.meta.changes!==1) return "suppressed";
         const [subject,intro] = copy[kind];
         const response = await fetcher("https://api.resend.com/emails",{
-          method:"POST", redirect:"error", signal:AbortSignal.timeout(8000),
+          method:"POST", redirect:"manual", signal:AbortSignal.timeout(8000),
           headers: {Authorization:"Bearer "+key,"Content-Type":"application/json","Idempotency-Key":requestId},
           body:JSON.stringify({from,to:[to],subject,headers,text:intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。"}),
         });

@@ -49,8 +49,15 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     for(const [url,init] of f.fetcher.mock.calls){
       expect(url).toBe("https://api.resend.com/emails");
       const body=JSON.parse(String(init?.body));expect(body).not.toHaveProperty("html");expect(body).not.toHaveProperty("headers");expect(body.text).toContain("请勿转发");
-      expect(init?.redirect).toBe("error");
+      // Workers 兼容日期 2026-03-21 不支持 redirect:"error"（会同步抛错被吞），manual 同样不跟随跳转
+      expect(init?.redirect).toBe("manual");
     }
+  });
+  it("treats a provider redirect as failed without following it",async()=>{
+    const f=fixture();
+    f.fetcher.mockResolvedValueOnce(new Response(null,{status:302,headers:{Location:"https://example.invalid/"}}));
+    expect(await f.service.send(f.mail)).toBe("failed");
+    expect(f.fetcher).toHaveBeenCalledTimes(1);
   });
   it("suppresses 429 retries across instances, honoring Retry-After",async()=>{
     const f=fixture();
