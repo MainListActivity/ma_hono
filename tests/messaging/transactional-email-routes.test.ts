@@ -1,3 +1,5 @@
+import { resolveMailOptions } from "../../src/app/mail-policy";
+import { mailFixture } from "./mail-policy-fixture";
 import { Hono } from "hono";
 import { readFile, readdir } from "node:fs/promises";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
@@ -15,17 +17,27 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
     for (const name of (await readdir("drizzle/migrations")).filter(n=>n.endsWith(".sql")).sort()) {
       await db.batch(unstable_splitSqlQuery(await readFile("drizzle/migrations/"+name,"utf8")).map(s=>db.prepare(s)));
     }
-    const tenant = { id: "t", slug: "fixture" };
+    const tenant = { id: "t", slug: "ck" };
     await db.prepare("INSERT INTO tenants VALUES (?,?,?,'active','0','0')").bind(tenant.id, tenant.slug, "Fixture").run();
     const app = new Hono();
     const users = new MemoryUserRepository();
     const host = "auth.example.test", origin = "https://"+host;
-    const base = origin + "/t/fixture/email/";
+    const base = origin + "/t/ck/email/";
     const sent: Array<{ url: string; kind: string }> = [];
     const send = vi.fn(async (input: { url: string; kind: string }) => { sent.push(input); return "sent" as const; });
     const allowRequest = vi.fn(async () => true);
-    mountTransactionalEmailRoutes(app, { mode: "live", db, transport: { send, allowRequest } }, host, users,
-      async slug => slug === tenant.slug ? tenant : null);
+    const live = resolveMailOptions({ ...mailFixture, EMAIL_MODE: "live" }, db, "example.test");
+    if (live?.mode !== "live") throw new Error("expected live");
+    mountTransactionalEmailRoutes(app, { ...live, transport: { send, allowRequest } }, host, users,
+      async slug => ({ ...tenant, slug }));
+    for (const path of ["verification/resend", "password/request", "action/verify", "action/reset", "action/invite"]) {
+      const url = origin + "/t/company/email/" + path;
+      expect((await app.request(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "known@example.test" }) })).status).toBe(404);
+      if (path.startsWith("action/")) expect((await app.request(url)).status).toBe(404);
+    }
+    expect(allowRequest).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
     await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"});
     const post = (route: string, body: unknown, caller = origin) => app.request(base + route, {
       method: "POST", headers: { Origin: caller, "Content-Type": "application/json" }, body: JSON.stringify(body)

@@ -19,6 +19,12 @@ it("requires explicit mode, all alert settings and a single exact QA mailbox and
     { ...env, ...patch }, {} as D1Database, root, undefined, fetch, now
   );
   expect(options({})?.mode).toBe("qa");
+  expect(options({ EMAIL_LIVE_TENANTS: "" })?.mode).toBe("qa");
+  for (const value of ["", " ", "*", "ck,", null]) {
+    expect(options({ EMAIL_MODE: "live", EMAIL_LIVE_TENANTS: value })).toBeUndefined();
+  }
+  const custom = options({ EMAIL_MODE: "live", EMAIL_LIVE_TENANTS: "alpha, beta" });
+  expect(custom?.mode === "live" && [...custom.tenants]).toEqual(["alpha", "beta"]);
   for (const key of Object.keys(env)) {
     expect(options({ [key]: undefined })).toBeUndefined();
     expect(options({ [key]: "" })).toBeUndefined();

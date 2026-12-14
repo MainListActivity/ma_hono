@@ -10,7 +10,7 @@ type Kind = "verify" | "reset" | "invite";
 type MailTransport = NonNullable<ReturnType<typeof createTransactionalMailTransport>>;
 type TenantTarget = { id: string; slug: string };
 type Delivery =
-  | { mode: "live"; db: D1Database; transport: MailTransport }
+  | { mode: "live"; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport }
   | { mode: "qa"; db: D1Database; transport: MailTransport; recipient: PilotRecipient };
 export type TransactionalEmailOptions = Delivery | { mode: "off"; db: D1Database };
 type ResolveSession = (c: Context) => { tenantId: string; userId: string } | null
@@ -31,6 +31,7 @@ export function emailActionUrl(authDomain: string, slug: string, kind: Kind, tok
 
 export async function deliverAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset"): Promise<void> {
   if (options.mode === "qa" && tenant.slug !== "ck") return;
+  if (options.mode === "live" && !options.tenants.has(tenant.slug)) return;
   const action = await issueAccountEmailAction(options.db, {
     tenantId: tenant.id, email, purpose, pilot: options.mode === "qa" ? options.recipient : undefined
   });
@@ -111,6 +112,10 @@ export function mountTransactionalEmailRoutes(
   const isSameOriginPost = (c: Context) => isTrusted(c)
     && c.req.header("origin") === authOrigin
     && c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json";
+  if (options.mode === "live") {
+    app.use("/t/:tenant/email/*", async (c, next) =>
+      options.tenants.has(c.req.param("tenant")) ? next() : c.notFound());
+  }
   const limit = bodyLimit({ maxSize: 4096 });
   for (const [route, purpose] of [
     ["verification/resend", "verify"],
