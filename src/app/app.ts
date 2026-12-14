@@ -6,6 +6,7 @@ import {
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
 import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
+import { routePath } from "hono/route";
 import { cors } from "hono/cors";
 import { z, ZodError } from "zod";
 import { createSelfHostDeliveryRoutes } from "./self-host-delivery";
@@ -14,6 +15,7 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON
 } from "@simplewebauthn/server";
+import type { RequestMetricsRecorder } from "../lib/request-metrics";
 
 import {
   ACTIVATION_PAGE_HEADERS,
@@ -542,6 +544,8 @@ export interface AppOptions {
   signer?: SigningKeySigner;
   tenantRepository?: TenantRepository;
   userRepository?: UserRepository;
+  /** 生产入站分钟级路由聚合；测试缺省不记录。 */
+  requestMetrics?: RequestMetricsRecorder;
 }
 
 
@@ -558,6 +562,28 @@ function mergeFrameAncestors(context: Context, value: string): void {
 
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
+
+  if (options.requestMetrics) {
+    const requestMetrics = options.requestMetrics;
+    app.use("*", async (context, next) => {
+      try {
+        await next();
+      } finally {
+        let executionContext: { waitUntil(promise: Promise<unknown>): void } | undefined;
+        try {
+          executionContext = context.executionCtx;
+        } catch {
+          executionContext = undefined;
+        }
+        const template = routePath(context, -1);
+        requestMetrics.record({
+          route: template === "*" || template === "/*" || template.length === 0 ? "(unmatched)" : template,
+          method: context.req.method,
+          status: context.res.status
+        }, executionContext);
+      }
+    });
+  }
 
   // Workers Cache 在 worker 执行前命中，且默认键不含 Cookie/hostname；因此本应用默认
   // no-store，只允许个别公开元数据路由显式写入可共享的 Cache-Control。否则一个
