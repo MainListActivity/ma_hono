@@ -107,6 +107,7 @@ describe("OIDC JWKS", () => {
     const response = await app.request("https://idp.example.test/t/acme/jwks.json");
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
     const body = (await response.json()) as JwksResponse;
 
     expect(body.keys).toHaveLength(1);
@@ -135,6 +136,7 @@ describe("OIDC JWKS", () => {
     const response = await app.request("https://login.acme.test/jwks.json");
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).not.toBe("public, max-age=300");
     await expect(response.json()).resolves.toMatchObject({
       keys: [expect.objectContaining({ kid: "kid-active" })]
     });

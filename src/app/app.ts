@@ -3486,7 +3486,9 @@ export const createApp = (options: AppOptions) => {
   app.get("/t/:tenant/.well-known/openid-configuration", async (context) => {
     const metadata = await handleDiscovery(context.req.url);
 
-    return metadata === null ? context.notFound() : context.json(metadata);
+    if (metadata === null) return context.notFound();
+    cacheTenantMetadata(context);
+    return context.json(metadata);
   });
 
   // RFC 8414 discovery aliases. MCP clients look up the authorization server
@@ -3494,6 +3496,13 @@ export const createApp = (options: AppOptions) => {
   // (/.well-known/oauth-authorization-server/t/<tenant>) or by appending it
   // (/t/<tenant>/.well-known/oauth-authorization-server). Both serve the same
   // metadata as the issuer's openid-configuration.
+  //
+  // Workers Cache 的默认键不含 hostname；因此只给路径中显式带 tenant 的公开元数据
+  // 开 edge 缓存，custom-domain 根路径不缓存，避免不同租户同路径响应互相串用。
+  const publicTenantMetadataCacheControl = "public, max-age=300";
+  const cacheTenantMetadata = (context: Context) => {
+    context.header("Cache-Control", publicTenantMetadataCacheControl);
+  };
   const issuerDiscoveryUrl = (requestUrl: string, tenant: string) => {
     const url = new URL(requestUrl);
     url.pathname = `/t/${encodeURIComponent(tenant)}/.well-known/openid-configuration`;
@@ -3512,7 +3521,9 @@ export const createApp = (options: AppOptions) => {
       issuerDiscoveryUrl(context.req.url, context.req.param("tenant"))
     );
 
-    return metadata === null ? context.notFound() : context.json(metadata);
+    if (metadata === null) return context.notFound();
+    cacheTenantMetadata(context);
+    return context.json(metadata);
   });
 
   for (const wellKnown of ["oauth-authorization-server", "openid-configuration"]) {
@@ -3521,7 +3532,9 @@ export const createApp = (options: AppOptions) => {
         issuerDiscoveryUrl(context.req.url, context.req.param("tenant"))
       );
 
-      return metadata === null ? context.notFound() : context.json(metadata);
+      if (metadata === null) return context.notFound();
+      cacheTenantMetadata(context);
+      return context.json(metadata);
     });
   }
 
@@ -3550,6 +3563,7 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
+    cacheTenantMetadata(context);
     return context.json(await buildJwks(keyRepository, issuerContext.tenant.id));
   });
 
