@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 
 import type { AuditRepository } from "../../../domain/audit/repository";
@@ -1399,7 +1399,7 @@ export class D1UserRepository implements UserRepository {
         eq(users.tenantId, tenantId),
         eq(users.id, proof),
         eq(users.kind, "human"),
-        eq(users.status, "provisioned"),
+        inArray(users.status, ["provisioned", "disabled"]),
         eq(users.emailVerified, false)
       )).returning({ id: users.id }),
       proof.limit(1)

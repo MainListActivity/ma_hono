@@ -218,6 +218,18 @@ describe("admin service principals", () => {
     expect(userRepository.listUsers().map((user) => user.email)).toEqual(["keep@example.test"]);
     expect(auditRepository.listEvents().filter((event) => event.eventType === "user.provision_cancelled")).toHaveLength(1);
     expect(JSON.stringify(auditRepository.listEvents())).not.toContain(proof);
+
+    const disabledProof = crypto.randomUUID();
+    const disabledCreated = await post("", {
+      email: "disabled@example.test", display_name: "Disabled",
+      cancellation_token_hash: await sha256Base64Url(disabledProof)
+    });
+    expect(disabledCreated.status).toBe(201);
+    const disabledStored = userRepository.listUsers().find((user) => user.email === "disabled@example.test");
+    expect(disabledStored).toMatchObject({ status: "provisioned", emailVerified: false });
+    await userRepository.updateUser({ ...disabledStored!, status: "disabled" });
+    expect((await post("/cancel-provision", { cancellation_token: disabledProof })).status).toBe(204);
+    expect(userRepository.listUsers().some((user) => user.email === "disabled@example.test")).toBe(false);
   });
 
   it("rejects a provision after its proof was cancelled and never cancels an active user", async () => {
