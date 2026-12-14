@@ -25,5 +25,6 @@ describe("app smoke", () => {
     const response = await app.request("http://localhost/unknown");
 
     expect(response.status).toBe(404);
+    expect(response.headers.get("cache-control")).toBe("no-store");
   });
 });

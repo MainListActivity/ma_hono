@@ -559,6 +559,14 @@ function mergeFrameAncestors(context: Context, value: string): void {
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
 
+  // Workers Cache 在 worker 执行前命中，且默认键不含 Cookie/hostname；因此本应用默认
+  // no-store，只允许个别公开元数据路由显式写入可共享的 Cache-Control。否则一个
+  // 未显式声明缓存头的会话/管理 GET 响应可能被 edge cache 跨用户复用。
+  app.use("*", async (context, next) => {
+    await next();
+    if (!context.res.headers.has("cache-control")) context.res.headers.set("cache-control", "no-store");
+  });
+
   // frame-ancestors（dot 要求 2026-12-11）：授权与登录页只允许配置的源内嵌——
   // 静默续期 iframe 的宿主白名单，同时是点击劫持防线。post-processing：
   // 若 handler 已写完整 CSP（如同意页 form-action），追加而非覆盖。
