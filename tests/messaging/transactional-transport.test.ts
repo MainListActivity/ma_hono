@@ -67,7 +67,10 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     expect(verifyPayload.html).toContain(">验证邮箱</a>");
     expect((verifyPayload.html.match(/https?:\/\//g) ?? [])).toHaveLength(1);
     expect(verifyPayload.html).not.toContain("<img");
-    for (const body of bodies.slice(2)) expect(body).not.toHaveProperty("html");
+    for (const body of bodies.slice(2)) {
+      expect(body).not.toHaveProperty("html");
+      expect(body.text).toContain("\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。");
+    }
   });
   it("treats a provider redirect as failed without following it",async()=>{
     const f=fixture();
