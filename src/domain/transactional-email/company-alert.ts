@@ -3,7 +3,8 @@ import type { MailAlertCategory } from "./transport";
 const titles: Record<MailAlertCategory, string> = {
   day_limit: "事务邮件达到日上限",
   month_limit: "事务邮件达到月上限",
-  provider_throttle: "事务邮件供应商限流"
+  provider_throttle: "事务邮件供应商限流",
+  provider_auth: "事务邮件供应商拒绝授权"
 };
 
 type Alert = { category: MailAlertCategory; bucket: string };
