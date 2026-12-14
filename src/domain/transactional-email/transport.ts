@@ -82,7 +82,9 @@ export function createTransactionalMailTransport(
           .bind(day,month,day,month,t,day,month).run();
         if (res.meta.changes!==1) return "suppressed";
         const [subject,intro] = copy[kind];
-        const text = verificationText(intro, url);
+        const text = kind === "verify"
+          ? verificationText(intro, url)
+          : intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。";
         const payload: Record<string, unknown> = {
           from: `吉吉账户 <${from}>`, to: [to], subject, headers, text,
         };
