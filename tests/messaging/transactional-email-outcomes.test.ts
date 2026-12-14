@@ -164,3 +164,49 @@ describe("D63 mail outcome accounting (real migrations, simulated provider)", ()
     expect(f.sql.prepare("SELECT daily FROM transactional_email_budget").get()?.daily).toBe(3);
   });
 });
+
+import { runMailSmoke } from "../../src/domain/transactional-email/smoke";
+import { mailFixture } from "./mail-policy-fixture";
+
+it.each([true,false])("D63 drill isolates production and never repeats a lost ACK (ack=%s)", async ack => {
+  const prod = fixture(), trial = fixture();
+  const start = "2026-01-31T10:00:00Z";
+  const env = { ...mailFixture, DB: prod.db, EMAIL_SMOKE_DB: trial.db,
+    EMAIL_MODE:"off", EMAIL_SMOKE_START:start, EMAIL_SMOKE_PHASE:"first" };
+  Object.defineProperty(env,"RESEND_API_KEY",{get(){ throw Error("unexpected secret access"); }});
+  const rpc = vi.fn<typeof fetch>(async (_,init) => {
+    const method = JSON.parse(String(init?.body)).method;
+    if (method === "signin") return Response.json({result:"fixture"});
+    if (!ack) throw Error("lost");
+    return Response.json({result:[{status:"OK"}]});
+  });
+  const run = (patch = {}) => runMailSmoke(Object.assign(Object.create(env),patch),
+    () => new Date(start),rpc);
+  await expect(run()).rejects.toThrow("mail_drill_failed"); // no marker
+  trial.sql.exec(`CREATE TABLE mail_drill(id INTEGER PRIMARY KEY,start TEXT,step INTEGER);
+    INSERT INTO mail_drill VALUES(1,'${start}',0)`);
+  for (const patch of [{EMAIL_SMOKE_PHASE:undefined},{EMAIL_MODE:"live"},{EMAIL_MODE:"qa"},
+    {EMAIL_SMOKE_START:"2026-01-30T10:00:00Z"},{EMAIL_SMOKE_START:"2026-01-31T09:00:00Z"},
+    {EMAIL_SMOKE_DB:undefined},{DB:{...trial.db}},{EMAIL_SMOKE_PHASE:"repeat"}]) await run(patch);
+  expect(trial.outcomes()).toEqual([]);
+  expect(rpc).not.toHaveBeenCalled();
+  await Promise.all([run(),run()]);
+  await run({EMAIL_SMOKE_PHASE:"repeat"});
+  await run({EMAIL_SMOKE_PHASE:"repeat"});
+  expect(trial.outcomes().map(x=>[x.outcome,x.count])).toEqual(ack?
+    [["http_401",2],["http_403",1]]:[["http_401",1]]);
+  expect(trial.alerts()).toMatchObject([{category:"provider_auth",delivered:Number(ack)}]);
+  expect(rpc.mock.calls.map(([url])=>String(url))).toEqual(Array(2).fill(mailFixture.EMAIL_ALERT_URL));
+  expect(JSON.parse(String(rpc.mock.calls[1]![1]?.body)).params[1]).toMatchObject({
+    key:"transactional-email:smoke:provider_auth:2026-01-31",title:expect.stringMatching(/^【演练】/)
+  });
+  expect(prod.outcomes()).toEqual([]);
+  expect(prod.alerts()).toEqual([]);
+  for (const f of [trial,prod]) expect(f.sql.prepare("SELECT daily,monthly FROM transactional_email_budget").get())
+    .toEqual({daily:0,monthly:0});
+});
+
+it("does not fall through to maintenance when the drill is disarmed", async () => {
+  const { default: worker } = await import("../../src/index");
+  await worker.scheduled({cron:"*/5 * * * *"}, {}, {});
+});
