@@ -6,6 +6,8 @@ import { createTransactionalMailTransport } from "../../src/domain/transactional
 function fixture() {
   const sql=new DatabaseSync(":memory:");
   sql.exec(readFileSync(new URL("../../drizzle/migrations/0022_transactional_email_limits.sql",import.meta.url),"utf8"));
+  for (const name of ["0024_transactional_email_outcomes", "0025_delivery"])
+    sql.exec(readFileSync(new URL("../../drizzle/migrations/"+name+".sql",import.meta.url),"utf8"));
   function stmt(q:string, values: (string|number)[] = []) {
     return { bind: (...args:(string|number)[])=>stmt(q,args),
       run:()=>({meta:{changes:Number(sql.prepare(q).run(...values).changes)}}) };

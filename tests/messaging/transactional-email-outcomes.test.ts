@@ -23,10 +23,12 @@ function fixture(beforeMigration?: (sql: DatabaseSync) => void) {
   migrate("0023_request_metrics_minute.sql");
   migrate("0024_transactional_email_outcomes.sql");
 
+  migrate("0025_delivery.sql");
   function prepare(q: string, values: (string | number)[] = []) {
     return {
       bind: (...args: (string | number)[]) => prepare(q, args),
       run: () => ({ meta: { changes: Number(sql.prepare(q).run(...values).changes) } }),
+      first: (key: string) => sql.prepare(q).get(...values)?.[key],
       all: () => ({ results: sql.prepare(q).all(...values) })
     };
   }
@@ -209,4 +211,81 @@ it.each([true,false])("D63 drill isolates production and never repeats a lost AC
 it("does not fall through to maintenance when the drill is disarmed", async () => {
   const { default: worker } = await import("../../src/index");
   await worker.scheduled({cron:"*/5 * * * *"}, {}, {});
+});
+
+import { createHmac } from "node:crypto";
+import { receiveDelivery } from "../../src/domain/transactional-email/delivery";
+
+async function deliveryFixture() {
+  const f = fixture();
+  const raw = Buffer.alloc(32,1);
+  const config = {...mailFixture, EMAIL_WEBHOOK_ENABLED:"true", EMAIL_SUPPRESSION_KEY:"aa".repeat(32),
+    RESEND_WEBHOOK_SECRET:"whsec_"+raw.toString("base64")};
+  const sender = (override = {}) => createTransactionalMailTransport({...config, DB:f.db,...override},
+    f.provider,()=>f.now().getTime());
+  f.http(200);
+  expect(await sender()!.send(mail)).toBe("sent");
+  const payload = JSON.parse(f.provider.mock.calls[0]![1]!.body as string);
+  const tags = Object.fromEntries(payload.tags.map((t:{name:string;value:string})=>[t.name,t.value]));
+  const ctx = { waitUntil: (p:Promise<void>)=>void p } as ExecutionContext;
+  vi.stubGlobal("fetch",vi.fn(async()=>new Response(null,{status:503})));
+  async function post(type:string, data={}, id=crypto.randomUUID() as string, override={}, drift=0, suffix="") {
+    const body = JSON.stringify({type,data:{tags,to:payload.to,from:payload.from,subject:"fixture-body",...data}});
+    const now = f.now().getTime()/1000;
+    const sig = createHmac("sha256",raw).update(id+"."+(now+drift)+"."+body).digest("base64");
+    const req = new Request("https://example.test/api/webhooks/resend",{method:"POST",body:body+suffix,
+      headers:{"svix-id":id,"svix-timestamp":String(now+drift),"svix-signature":"v1,bad v1,"+sig}});
+    return (await receiveDelivery(req,{...config,...override},f.db,ctx,now)).status;
+  }
+  return {...f,post,sender};
+}
+describe("authenticated delivery events",()=>{
+  afterEach(()=>vi.unstubAllGlobals());
+  it("rejects missing config, stale, tampered and incorrectly attributed events",async()=>{
+    const f=await deliveryFixture(), t="email.complained";
+    expect(await f.post(t,{},undefined,{EMAIL_WEBHOOK_ENABLED:undefined})).toBe(404);
+    expect(await f.post(t,{},undefined,{RESEND_WEBHOOK_SECRET:undefined})).toBe(503);
+    expect(f.sender({RESEND_WEBHOOK_SECRET:undefined})).toBeNull();
+    expect(await f.post(t,{},undefined,{},-301)).toBe(401);
+    expect(await f.post(t,{},undefined,{},0," ")).toBe(401);
+    expect(await f.post(t,{to:["other@example.test"]})).toBe(400);
+    expect(await f.post(t,{from:"other@example.test"})).toBe(400);
+    expect(await f.post(t,{tags:{}})).toBe(200);
+    expect(f.sql.prepare("SELECT * FROM mail_delivery").all()).toEqual([]);
+  });
+  it("deduplicates retries and out-of-order events; suppression survives intake shutdown and key loss", async()=>{
+    const f=await deliveryFixture();
+    f.advance(3600);
+    for(const type of ["delivery_delayed","complained","delivered"]) {
+      for(const id of ["a"+type,"a"+type,"b"+type])
+        expect(await f.post("email."+type,{},id)).toBe(200);
+    }
+    const off={EMAIL_WEBHOOK_ENABLED:"false"};
+    for(const opts of [off,{...off,EMAIL_SUPPRESSION_KEY:undefined},{...off,EMAIL_SUPPRESSION_KEY:"bb".repeat(32)}])
+      expect(await f.sender(opts)!.send({...mail,to:mail.to.toUpperCase()})).toBe("suppressed");
+    expect(f.provider).toHaveBeenCalledTimes(1);
+    expect(f.sql.prepare("SELECT daily FROM transactional_email_budget").get()?.daily).toBe(1);
+    expect(f.outcomes().map(x=>[x.day,x.outcome,x.count])).toEqual(
+      ["accepted_2xx","complained","delayed","delivered","suppressed"].map(k=>[k==="suppressed"?"2026-02-01":"2026-01-31",k,1]));
+    expect(f.alerts().map(x=>x.category)).toEqual(["complaint_rate"]);
+    expect(JSON.stringify(f.sql.prepare("SELECT * FROM mail_delivery").all())).not.toMatch(sensitive);
+  });
+  it("later permanent bounce upgrades ambiguous feedback on the same send",async()=>{
+    const f=await deliveryFixture();
+    for (const type of ["Undetermined","Permanent","Permanent"])
+      expect(await f.post("email.bounced",{bounce:{type}})).toBe(200);
+    expect(f.alerts().map(x=>x.category)).toEqual(["bounce_rate"]);
+    expect(await f.sender()!.send(mail)).toBe("suppressed");
+    expect(f.provider).toHaveBeenCalledTimes(1);
+  });
+  it.each([["Permanent","General",1,1],["Permanent","Suppressed",1,0],["Transient","General",0,1]])
+    ("bounce %s/%s",async(type,subType,blocked,alerts)=>{
+      const f=await deliveryFixture();
+      const data={bounce:{type,subType,message:"fixture-body"}};
+      expect(await f.post("email.bounced",data)).toBe(200);
+      expect(await f.post("email.bounced",data)).toBe(200);
+      expect(f.alerts()).toHaveLength(Number(alerts));
+      f.http(200);
+      expect(await f.sender()!.send(mail)).toBe(blocked?"suppressed":"sent");
+    });
 });

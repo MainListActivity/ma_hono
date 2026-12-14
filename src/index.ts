@@ -17,6 +17,7 @@ import {
 import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
 import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
+import { receiveDelivery } from "./domain/transactional-email/delivery";
 import { resolveMailOptions } from "./app/mail-policy";
 import { runMailSmoke } from "./domain/transactional-email/smoke";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
@@ -88,6 +89,10 @@ export default {
 
     const oidcHost = `o.${platformConfig.rootDomain}`;
     const authDomain = `auth.${platformConfig.rootDomain}`;
+    const urlForDelivery = new URL(request.url);
+    if (urlForDelivery.hostname === authDomain && urlForDelivery.pathname === "/api/webhooks/resend") {
+      return receiveDelivery(request, env, runtimeConfig.db, executionContext);
+    }
     const browserRedirect = browserAuthorizationRedirect(request, oidcHost, authDomain);
     if (browserRedirect) return browserRedirect;
 

@@ -4,6 +4,8 @@ const titles: Record<MailAlertCategory, string> = {
   day_limit: "事务邮件达到日上限",
   month_limit: "事务邮件达到月上限",
   provider_throttle: "事务邮件供应商限流",
+  complaint_rate: "事务邮件投诉率预警",
+  bounce_rate: "事务邮件退信率预警",
   provider_auth: "事务邮件供应商拒绝授权"
 };
 

@@ -137,3 +137,37 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     expect(await db.prepare("SELECT email_verified FROM users WHERE id<>?").bind(userId).first("email_verified")).toBe(0);
   } finally { await platform.dispose(); }
 }, 60_000);
+
+it("local D1: rate is per distinct settled send; duplicate events and real budget guard",async()=>{
+  const platform = await getPlatformProxy<{ DB: D1Database }>({persist:false});
+  try {
+    const db = platform.env.DB;
+    for (const name of (await readdir("drizzle/migrations")).filter(n=>/^002[245].*sql$/.test(n)).sort()) {
+      const sql = await readFile("drizzle/migrations/"+name,"utf8");
+      await db.batch(unstable_splitSqlQuery(sql).map(s=>db.prepare(s)));
+    }
+    const send = vi.fn(async()=>new Response(null,{status:200}));
+    const opts=resolveMailOptions({...env,EMAIL_MODE:"live",EMAIL_WEBHOOK_ENABLED:"true",
+      RESEND_WEBHOOK_SECRET:"whsec_"+Buffer.alloc(32,3).toString("base64"),
+      EMAIL_SUPPRESSION_KEY:"ab".repeat(32)},db,root,undefined,send,now);
+    if(opts?.mode!=="live") throw Error("live fixture");
+    const message = {kind:"invite" as const,to:email,url:"https://example.test/action",requestId:"fixture-request"};
+    expect(await opts.transport.send(message)).toBe("sent");
+    const address = createHmac("sha256","ab".repeat(32)).update("recipient:"+email).digest("hex");
+    function event(id:string, ref:string, outcome:string) {
+      return db.prepare(`INSERT INTO mail_delivery(event,message,kind,day,outcome,recipient)
+        VALUES(?,?,?,'2026-01-01',?,?) ON CONFLICT DO NOTHING`).bind(id,ref,"event",outcome,address);
+    }
+    await db.batch(Array.from({length:50},(_,i)=>event(String(i),String(i),"delivered")));
+    await event("b","b","other_bounce").run();
+    const count = ()=>db.prepare("SELECT COUNT(*) AS n FROM transactional_email_alert WHERE category='bounce_rate'").first("n");
+    expect(await count()).toBe(0);
+    await event("c","b","hard_bounce").run();
+    expect(await count()).toBe(0);
+    await db.batch([event("d","c","hard_bounce"),event("d","c","hard_bounce")]);
+    expect(await count()).toBe(1);
+    expect(await opts.transport.send(message)).toBe("suppressed");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await db.prepare("SELECT daily FROM transactional_email_budget").first("daily")).toBe(1);
+  } finally { await platform.dispose(); }
+}, 60_000);
