@@ -17,10 +17,10 @@ case "$1 ${2:-}" in
   'd1 list') if [[ -e "$FIXTURE/created" ]]; then echo '[{"name":"d63-qa-inbox","uuid":"12345678-1234-1234-1234-123456789000"}]'; else echo '[]'; fi ;;
   'd1 create') touch "$FIXTURE/created" ;;
   'd1 migrations') jq -e '.d1_databases[0].binding == "INBOX_DB"' "${@: -1}" > /dev/null ;;
-  'deploy --config') [[ -f "$3" ]]; echo 'Current Version ID: 87654321-1234-1234-1234-123456789000' ;;
+  'deploy -c') [[ "$3" = /* && -f "$3" ]]; echo 'Current Version ID: 87654321-1234-1234-1234-123456789000' ;;
   'deployments list') echo '[{"created_on":"2026-01-01","versions":[{"version_id":"87654321-1234-1234-1234-123456789000","percentage":100}]}]' ;;
   'versions view')
-    if [[ "$*" == *"--config"* ]]; then
+    if [[ "$*" == *" -c "* ]]; then
       echo '{"id":"87654321-1234-1234-1234-123456789000","resources":{"bindings":[{"type":"d1","name":"INBOX_DB"},{"type":"plain_text","name":"INBOX_MODE","text":"off"}]}}'
     else
       echo '{"id":"87654321-1234-1234-1234-123456789000","resources":{"bindings":[{"type":"secret_text","name":"COMPANY_OWNER_POLICY","text":"fixture-secret"}]}}'

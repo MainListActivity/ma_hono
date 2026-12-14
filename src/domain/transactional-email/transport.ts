@@ -1,6 +1,6 @@
 // Authentication mail only. Do not install this transport as the global magic-link sender.
 export type TransactionalEmailKind = "verify" | "reset" | "invite";
-export type MailAlertCategory = "day_limit" | "month_limit" | "provider_throttle";
+export type MailAlertCategory = "day_limit" | "month_limit" | "provider_throttle" | "provider_auth";
 export interface MailTransportEnv {
   DB: D1Database;
   RESEND_API_KEY?: string;
@@ -38,6 +38,12 @@ export function createTransactionalMailTransport(
   async function digest(str: string) {
     const bytes = await crypto.subtle.sign("HMAC",await hmac,enc.encode(str));
     return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
+  }
+  async function countOutcome(day: string, outcome: string) {
+    try {
+      await env.DB.prepare(`INSERT INTO transactional_email_outcome(day,outcome,count) VALUES(?,?,1)
+        ON CONFLICT(day,outcome) DO UPDATE SET count=count+1`).bind(day,outcome).run();
+    } catch { /* Accounting is best-effort; do not alter delivery, retry, or log. */ }
   }
   return {
     async allowRequest(email: string, ip: string): Promise<boolean> {
@@ -89,24 +95,38 @@ export function createTransactionalMailTransport(
           from: `吉吉账户 <${from}>`, to: [to], subject, headers, text,
         };
         if (kind === "verify") payload.html = verificationHtml(intro, url);
-        const response = await fetcher("https://api.resend.com/emails",{
-          method:"POST", redirect:"manual", signal:AbortSignal.timeout(8000),
-          headers: {Authorization:"Bearer "+key,"Content-Type":"application/json","Idempotency-Key":requestId},
-          body:JSON.stringify(payload),
-        });
-        // Neither successful nor failed vendor bodies are inspected, persisted or logged.
-        if(response.status===429) {
-          const header=response.headers.get("Retry-After") ?? "";
-          const seconds=/^\d+$/.test(header) ? Number(header) : (Date.parse(header)/1000-t);
-          const wait=Number.isFinite(seconds)?Math.max(300,Math.ceil(seconds)):300;
-          await env.DB.batch([
-            env.DB.prepare("UPDATE transactional_email_budget SET blocked_until=max(blocked_until,?) WHERE id=1")
-              .bind(Math.min(253402300799,t+wait)),
-            env.DB.prepare("INSERT OR IGNORE INTO transactional_email_alert(category,bucket) VALUES('provider_throttle',?)").bind(day),
-          ]);
-          return "suppressed";
+        const signal = AbortSignal.timeout(8000);
+        let response: Response;
+        try {
+          response = await fetcher("https://api.resend.com/emails", {
+            method:"POST", redirect:"manual", signal,
+            headers: {Authorization:"Bearer "+key,"Content-Type":"application/json","Idempotency-Key":requestId},
+            body:JSON.stringify(payload),
+          });
+        } catch (err) {
+          await countOutcome(day,signal.aborted || (err instanceof Error && err.name==="TimeoutError") ? "timeout" : "network_error");
+          return "failed";
         }
-        return response.ok?"sent":"failed";
+        // Neither successful nor failed vendor bodies are inspected, persisted or logged.
+        const status=response.status;
+        const outcome=response.ok ? "accepted_2xx" :
+          Number.isInteger(status) && status>=300 && status<=599 ? `http_${status}` : "unexpected_http";
+        try {
+          if(status===429) {
+            const header=response.headers.get("Retry-After") ?? "";
+            const seconds=/^\d+$/.test(header) ? Number(header) : (Date.parse(header)/1000-t);
+            const wait=Number.isFinite(seconds)?Math.max(300,Math.ceil(seconds)):300;
+            await env.DB.batch([
+              env.DB.prepare("UPDATE transactional_email_budget SET blocked_until=max(blocked_until,?) WHERE id=1")
+                .bind(Math.min(253402300799,t+wait)),
+              env.DB.prepare("INSERT OR IGNORE INTO transactional_email_alert(category,bucket) VALUES('provider_throttle',?)").bind(day),
+            ]);
+            return "suppressed";
+          }
+          return response.ok?"sent":"failed";
+        } finally {
+          await countOutcome(day,outcome);
+        }
       } catch { return "failed"; }
     },
   };

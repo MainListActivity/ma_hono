@@ -14,6 +14,26 @@
 QA 与 live 共用现有 D1 额度、限频与告警：每天 90、每月 2700，达到上限时登记告警；供应商 429 暂停后续发送，
 不自动重试。关闭发件域的打开和点击追踪，不允许重写验证 URL。
 
+## 供应商结果计数
+
+部署新 Worker 前，先按现有发布流程在 IdP D1 应用 `0024_transactional_email_outcomes.sql`。
+升级保留原额度、冷却及已有告警；回退 Worker 时保留这个兼容迁移，不回滚 D1。
+
+只读诊断（按发信请求开始时的 UTC 日期归桶；无地址、链接、正文、请求 ID 或异常文本）：
+
+```sql
+SELECT day, outcome, count
+FROM transactional_email_outcome
+WHERE day >= date('now','-6 days')
+ORDER BY day DESC, outcome;
+```
+
+- `accepted_2xx` = 供应商受理，**不代表已投递**；`http_401` 等 = 供应商返回的非成功 HTTP 状态；
+  `timeout` / `network_error` = 请求未拿到可判定的响应，不代表供应商未发送。
+- 每个 UTC 日首次 401 或 403 只排一条公司告警；继续沿用已有 429 冷却及告警。
+- 计数仅覆盖进入供应商请求的尝试。写计数失败不改变接口响应、不补发，缺记录也不能证明没有发信。
+  公开的重发响应仍为不泄露账号状态的 202。
+
 ## QA 约束
 
 - 额外绑定 `EMAIL_QA_RECIPIENT`（唯一固定试点地址）、`EMAIL_QA_USER_ID`（专用账号 UUID）
