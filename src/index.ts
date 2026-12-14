@@ -21,10 +21,12 @@ import { resolveMailOptions } from "./app/mail-policy";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
+import { createRequestMetricsRecorder, type RequestMetricsRecorder } from "./lib/request-metrics";
 
 type RuntimeEnv = Record<string, unknown>;
 
 const userSessionPrefix = "user_session:";
+let requestMetricsRecorder: RequestMetricsRecorder | undefined;
 
 const createKvBrowserSessionRepository = (kv: KVNamespace, db: D1Database): BrowserSessionRepository => ({
   async create(session: BrowserSession): Promise<void> {
@@ -74,6 +76,7 @@ export default {
   async fetch(request: Request, env: RuntimeEnv, executionContext: ExecutionContext) {
     const timing = new RequestTiming();
     const runtimeConfig = readRuntimeConfig(env);
+    requestMetricsRecorder ??= createRequestMetricsRecorder(runtimeConfig.db);
     const platformConfig = await timing.measure("cfg.platform", () =>
       cachedMetadataRead("platform-config", "singleton", () => loadPlatformConfig(runtimeConfig.db), runtimeConfig.db)
     );
@@ -242,7 +245,8 @@ export default {
       mfaPasskeyChallengeRepository: repositories.mfaPasskeyChallengeRepository,
       passkeyRepository: repositories.passkeyRepository,
       totpEncryptionKey: loadTotpEncryptionKey,
-      userRepository: repositories.userRepository
+      userRepository: repositories.userRepository,
+      requestMetrics: requestMetricsRecorder
     });
 
     // o.{domain} receives OIDC protocol traffic without any prefix.
@@ -276,6 +280,9 @@ export default {
 ,
   async scheduled(_event: unknown, env: RuntimeEnv, _ctx: unknown) {
     const runtimeConfig = readRuntimeConfig(env);
+    await runtimeConfig.db.prepare("DELETE FROM request_metrics_minute WHERE minute_ts < ?")
+      .bind(Date.now() - 7 * 24 * 3600 * 1000)
+      .run();
     await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
     const repositories = await createRuntimeRepositories(runtimeConfig);
     const { purgeExpiredTestUsers } = await import("./domain/users/expired-user-purge");
