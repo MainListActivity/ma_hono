@@ -18,6 +18,7 @@ import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
 import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
 import { resolveMailOptions } from "./app/mail-policy";
+import { runMailSmoke } from "./domain/transactional-email/smoke";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
@@ -279,6 +280,10 @@ export default {
   }
 ,
   async scheduled(_event: unknown, env: RuntimeEnv, _ctx: unknown) {
+    if ((_event as {cron?: string} | null)?.cron === "*/5 * * * *") {
+      await runMailSmoke(env);
+      return;
+    }
     const runtimeConfig = readRuntimeConfig(env);
     await runtimeConfig.db.prepare("DELETE FROM request_metrics_minute WHERE minute_ts < ?")
       .bind(Date.now() - 7 * 24 * 3600 * 1000)

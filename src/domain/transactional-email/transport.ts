@@ -40,10 +40,8 @@ export function createTransactionalMailTransport(
     return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
   }
   async function countOutcome(day: string, outcome: string) {
-    try {
-      await env.DB.prepare(`INSERT INTO transactional_email_outcome(day,outcome,count) VALUES(?,?,1)
-        ON CONFLICT(day,outcome) DO UPDATE SET count=count+1`).bind(day,outcome).run();
-    } catch { /* Accounting is best-effort; do not alter delivery, retry, or log. */ }
+    try { await mailOutcome(env.DB, day, outcome).run(); }
+    catch { /* Accounting is best-effort; do not alter delivery, retry, or log. */ }
   }
   return {
     async allowRequest(email: string, ip: string): Promise<boolean> {
@@ -109,8 +107,7 @@ export function createTransactionalMailTransport(
         }
         // Neither successful nor failed vendor bodies are inspected, persisted or logged.
         const status=response.status;
-        const outcome=response.ok ? "accepted_2xx" :
-          Number.isInteger(status) && status>=300 && status<=599 ? `http_${status}` : "unexpected_http";
+        const outcome = classifyMailResponse(response);
         try {
           if(status===429) {
             const header=response.headers.get("Retry-After") ?? "";
@@ -130,4 +127,14 @@ export function createTransactionalMailTransport(
       } catch { return "failed"; }
     },
   };
+}
+
+export function classifyMailResponse({ok,status}: Response) {
+  return ok ? "accepted_2xx" :
+    Number.isInteger(status) && status>=300 && status<=599 ? `http_${status}` : "unexpected_http";
+}
+
+export function mailOutcome(db: D1Database, day: string, outcome: string) {
+  return db.prepare(`INSERT INTO transactional_email_outcome(day,outcome,count) VALUES(?,?,1)
+    ON CONFLICT(day,outcome) DO UPDATE SET count=count+1`).bind(day,outcome);
 }

@@ -27,7 +27,8 @@ export function readMailAlertConfig(env: Record<string, unknown>): Config | null
 }
 
 export async function drainMailAlerts(
-  db: D1Database, config: Config | null, send: typeof fetch = fetch, now: () => Date = () => new Date()
+  db: D1Database, config: Config | null, send: typeof fetch = fetch, now: () => Date = () => new Date(),
+  smokeDay?: string
 ): Promise<void> {
   if (!config) return;
   async function rpc(method: string, params: unknown[], token?: string): Promise<RpcResponse | null> {
@@ -51,6 +52,8 @@ export async function drainMailAlerts(
         WHERE delivered=0 AND next_attempt_at<=? ORDER BY bucket,category LIMIT 4
       ) RETURNING category,bucket`).bind(due+300,due).all<Alert>();
     if (pending.results.length === 0) return;
+    if (smokeDay !== undefined && (pending.results.length !== 1 ||
+      pending.results[0]?.category !== "provider_auth" || pending.results[0]?.bucket !== smokeDay)) return;
     // Use a write-only incident-intake identity, never a database administrator's token.
     const auth = await rpc("signin", [{ NS: config.ns, DB: config.db, AC: config.access, key: config.key }]);
     const value = auth?.result;
@@ -62,8 +65,8 @@ export async function drainMailAlerts(
         !(category === "month_limit" ? /^\d{4}-\d{2}$/u : /^\d{4}-\d{2}-\d{2}$/u).test(bucket)) continue;
       const reply = await rpc("query", [
         "fn::ops_alert_report($source, $key, $severity, $title, $detail, <datetime>$occurred_at);",
-        { source: config.source, key: `transactional-email:${category}:${bucket}`, severity: "warning",
-          title: titles[category], detail: {}, occurred_at: now().toISOString() }
+        { source: config.source, key: `transactional-email:${smokeDay ? "smoke:" : ""}${category}:${bucket}`, severity: "warning",
+          title: (smokeDay ? "【演练】" : "") + titles[category], detail: {}, occurred_at: now().toISOString() }
       ], token);
       const result = reply?.result;
       if (!Array.isArray(result) || result.length !== 1 || result[0]?.status !== "OK") break;
