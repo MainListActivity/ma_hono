@@ -138,10 +138,9 @@ async function cloudflareGraphql(token, query, variables) {
 }
 
 export async function queryMaAuthEdgeRequests({ account, token, since, until, hosts = DEFAULT_MA_HOSTS }) {
-  const query = `query ($tag: String!, $since: Time!, $until: Time!, $hosts: [String!]!) {
+  const query = `query ($since: Time!, $until: Time!, $hosts: [String!]!) {
     viewer {
-      accounts(filter: { accountTag: $tag }) {
-        zones(limit: 20) {
+      zones(limit: 20) {
           httpRequestsAdaptiveGroups(
             limit: 10000
             filter: {
@@ -165,11 +164,11 @@ export async function queryMaAuthEdgeRequests({ account, token, since, until, ho
             }
           }
         }
-      }
     }
   }`;
-  const data = await cloudflareGraphql(token, query, { tag: account, since, until, hosts });
-  const zones = data?.viewer?.accounts?.[0]?.zones;
+  void account;
+  const data = await cloudflareGraphql(token, query, { since, until, hosts });
+  const zones = data?.viewer?.zones;
   if (!Array.isArray(zones)) throw new Error("zone httpRequestsAdaptiveGroups 响应为空或 token 无 zone analytics 权限");
   return zones.flatMap((zone) => Array.isArray(zone?.httpRequestsAdaptiveGroups) ? zone.httpRequestsAdaptiveGroups : []);
 }
