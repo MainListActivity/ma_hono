@@ -1641,7 +1641,7 @@ export const createApp = (options: AppOptions) => {
 
     return context.json({
       tenant_display_name: issuerContext.tenant.displayName,
-      ...(transactionalEmail ? { transactional_email_available: true } : {}),
+      ...(transactionalEmail?.tenants.has(issuerContext.tenant.slug) ? { transactional_email_available: true } : {}),
       methods
     });
   };
@@ -4116,7 +4116,7 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "registration_not_allowed" }, 403);
     }
 
-    if (transactionalEmail) {
+    if (transactionalEmail?.tenants.has(issuerContext.tenant.slug)) {
       // Email-enabled signup creates no credential or session. Only the recipient chooses
       // a password on confirmation. Known/new/limited addresses all return the same ACK.
       const email = normalizeEmailInput(payload.email);
@@ -4607,6 +4607,10 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "forbidden" }, 403);
     }
     if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
+    const inviteTenant = sendInvitation ? await tenantRepository.findById(tenantId) : undefined;
+    if (sendInvitation && !transactionalEmail?.tenants.has(inviteTenant?.slug ?? "")) {
+      return context.json({ error: "email_delivery_disabled" }, 409);
+    }
     if (sendInvitation && (requestedKind !== "human" || cancellationTokenHash !== undefined || !normalizeEmailInput(email))) {
       return context.json({ error: "invalid_request" }, 400);
     }
@@ -4627,7 +4631,7 @@ export const createApp = (options: AppOptions) => {
     }
     const kind: UserKind = requestedKind;
 
-    const tenant = await tenantRepository.findById(tenantId);
+    const tenant = inviteTenant === undefined ? await tenantRepository.findById(tenantId) : inviteTenant;
     if (tenant === null || (sendInvitation && tenant.status !== "active")) {
       return context.json({ error: "tenant_not_found" }, 404);
     }
@@ -4910,6 +4914,9 @@ export const createApp = (options: AppOptions) => {
     }
     if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
     const tenant = await tenantRepository.findById(tenantId);
+    if (sendInvitation && !transactionalEmail?.tenants.has(tenant?.slug ?? "")) {
+      return context.json({ error: "email_delivery_disabled" }, 409);
+    }
     if (tenant === null || (sendInvitation && tenant.status !== "active")) {
       return context.json({ error: "tenant_not_found" }, 404);
     }

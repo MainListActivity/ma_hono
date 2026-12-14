@@ -17,6 +17,17 @@ export function resolveMailOptions(
       && elapsed >= 0 && elapsed < 30 * 60_000) return { mode, db };
   }
   if (mode !== "qa" && mode !== "live") return;
+  // Only an absent binding defaults to ck. Empty or malformed lists fail closed.
+  const tenants = new Set<string>();
+  if (mode === "live") {
+    const raw = env.EMAIL_LIVE_TENANTS;
+    if (raw !== undefined && typeof raw !== "string") return;
+    for (const entry of (raw ?? "ck").split(",")) {
+      const slug = entry.trim();
+      if (!/^[a-z0-9][a-z0-9-]*$/u.test(slug)) return;
+      tenants.add(slug);
+    }
+  }
   const alerts = readMailAlertConfig(env);
   if (!alerts) return;
 
@@ -46,5 +57,5 @@ export function resolveMailOptions(
   };
   return pilot
     ? { mode: "qa", db, transport, recipient: { email: pilot.email, userId: pilot.userId } }
-    : { mode: "live", db, transport };
+    : { mode: "live", db, transport, tenants };
 }

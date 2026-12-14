@@ -365,7 +365,10 @@ it("D63 gates the new API and never makes a registration session before email co
   expect((await off.request(origin + "/t/acme/email/action/verify")).status).toBe(404);
   const send = vi.fn(async () => "sent" as const);
   const run = vi.fn(async () => false); // the same public response even for a throttled/unknown request
-  const on = makeApp(repo, policies, {mode: "live", db: {} as D1Database, transport: { allowRequest: run, send }});
+  const excluded = makeApp(repo, policies, {mode: "live", tenants: new Set(["ck"]),
+    db: {} as D1Database, transport: { allowRequest: run, send }});
+  expect(await (await excluded.request(challengeInfo)).json()).not.toHaveProperty("transactional_email_available");
+  const on = makeApp(repo, policies, {mode: "live", tenants: new Set(["acme"]), db: {} as D1Database, transport: { allowRequest: run, send }});
   expect(await (await on.request(challengeInfo)).json()).toHaveProperty("transactional_email_available", true);
   const response = await on.request(origin + "/t/acme/register", {
     method: "POST", headers: {"Content-Type":"application/json"},
@@ -377,7 +380,7 @@ it("D63 gates the new API and never makes a registration session before email co
   expect(send).not.toHaveBeenCalled();
 });
 
-it.each(["legacy", "off", "qa"] as const)("D63 %s keeps normal password registration, login UI and manual invitation behavior", async mode => {
+it.each(["legacy", "off", "qa", "live", "empty"] as const)("D63 %s keeps normal password registration, login UI and manual invitation behavior", async mode => {
   const raw = "fixture-password-signup";
   const repo = new TestLoginChallengeRepository([await buildChallenge(raw)]);
   const policies = new MemoryClientAuthMethodPolicyRepository();
@@ -385,9 +388,12 @@ it.each(["legacy", "off", "qa"] as const)("D63 %s keeps normal password registra
   const origin = "https://auth.example.test";
   const provider = vi.fn<typeof fetch>(async () => new Response());
   const prepare = vi.fn();
-  const mail = mode === "legacy" ? undefined : resolveMailOptions({ ...mailFixture, EMAIL_MODE: mode },
+  const mail = mode === "legacy" ? undefined : resolveMailOptions({
+    ...mailFixture, EMAIL_MODE: mode === "empty" ? "live" : mode,
+    ...(mode === "empty" ? { EMAIL_LIVE_TENANTS: "" } : {})
+  },
     { prepare } as unknown as D1Database, "example.test", undefined, provider);
-  expect(mail?.mode).toBe(mode === "qa" ? mode : undefined);
+  expect(mail?.mode).toBe(mode === "qa" || mode === "live" ? mode : undefined);
   const adminToken = crypto.randomUUID();
   const admin = new MemoryAdminRepository({ sessions: [{
     id: "session", adminUserId: "administrator", sessionTokenHash: await sha256Base64Url(adminToken),
@@ -402,6 +408,8 @@ it.each(["legacy", "off", "qa"] as const)("D63 %s keeps normal password registra
       ...(path.startsWith("/admin/") ? { Authorization: "Bearer " + adminToken } : {}) },
     body: JSON.stringify(data)
   });
+  expect((await app.request(origin + "/t/acme/email/action/verify")).status).toBe(404);
+  if (mode === "empty") expect((await app.request(origin + "/t/ck/email/action/verify")).status).toBe(404);
   const registration = { login_challenge: raw, email: "ordinary@example.test" };
   expect((await post("/t/acme/register", registration)).status).toBe(400);
   const result = await post("/t/acme/register", { ...registration, password: "fixture-password" });
