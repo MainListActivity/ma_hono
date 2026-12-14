@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Only run from trusted CI on main. This deploys no DNS, routing or public hostname.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
 : "${CLOUDFLARE_ACCOUNT_ID:?Missing Cloudflare account binding}"
 : "${CLOUDFLARE_API_TOKEN:?Missing Cloudflare deployment credential}"
 umask 077
-dir=workers/d63-qa-inbox
+dir="$root/workers/d63-qa-inbox"
 cfg=$(mktemp "$dir/.deploy.XXXXXX")
 tmp=$(mktemp -d)
 trap 'rm -f "$cfg" "$cfg.json"; rm -rf "$tmp"' EXIT
@@ -41,19 +42,19 @@ jq --arg id "$id" '.d1_databases = [{
   binding:"INBOX_DB", database_name:"d63-qa-inbox", database_id:$id, migrations_dir:"migrations"
 }]' "$dir/wrangler.json" > "$cfg"
 phase=migration
-pnpm exec wrangler d1 migrations apply INBOX_DB --remote --config "$cfg" > "$tmp/migrate" 2>&1
+pnpm exec wrangler d1 migrations apply INBOX_DB --remote -c "$cfg" > "$tmp/migrate" 2>&1
 echo 'qa_email_inbox stage=migration status=success'
 
 phase=deploy
-pnpm exec wrangler deploy --config "$cfg" > "$tmp/deploy" 2>&1
+pnpm exec wrangler deploy -c "$cfg" > "$tmp/deploy" 2>&1
 version=$(awk '/^Current Version ID: / {print $NF}' "$tmp/deploy" | tail -n 1)
 [[ "$version" =~ ^[a-f0-9-]{36}$ ]]
 phase=readback
-pnpm exec wrangler deployments list --config "$cfg" --json > "$tmp/versions" 2> "$tmp/error"
+pnpm exec wrangler deployments list -c "$cfg" --json > "$tmp/versions" 2> "$tmp/error"
 jq -e --arg v "$version" '
   max_by(.created_on).versions | length == 1 and .[0].version_id == $v and .[0].percentage == 100
 ' "$tmp/versions" > /dev/null
-pnpm exec wrangler versions view "$version" --config "$cfg" --json > "$tmp/active" 2> "$tmp/error"
+pnpm exec wrangler versions view "$version" -c "$cfg" --json > "$tmp/active" 2> "$tmp/error"
 jq -e --arg v "$version" '
   .id == $v and (.resources.bindings | type) == "array"
   and (.resources.bindings | any(.name == "INBOX_DB" and .type == "d1"))
