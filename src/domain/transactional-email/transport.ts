@@ -1,7 +1,8 @@
+import { deliveryReady, mailMac, type DeliverySettings } from "./delivery";
 // Authentication mail only. Do not install this transport as the global magic-link sender.
 export type TransactionalEmailKind = "verify" | "reset" | "invite";
-export type MailAlertCategory = "day_limit" | "month_limit" | "provider_throttle" | "provider_auth";
-export interface MailTransportEnv {
+export type MailAlertCategory = "day_limit" | "month_limit" | "provider_throttle" | "provider_auth" | "bounce_rate" | "complaint_rate";
+export interface MailTransportEnv extends DeliverySettings {
   DB: D1Database;
   RESEND_API_KEY?: string;
   EMAIL_FROM_DOMAIN?: string;
@@ -30,7 +31,7 @@ export function createTransactionalMailTransport(
   env: MailTransportEnv, fetcher: typeof fetch = fetch, now: () => number = Date.now,
 ) {
   const key = env.RESEND_API_KEY, from = env.EMAIL_FROM, domain = env.EMAIL_FROM_DOMAIN;
-  if (!key || !from || !domain || !address.test(from) ||
+  if (!deliveryReady(env) || !key || !from || !domain || !address.test(from) ||
       address.exec(from)?.[1]?.toLowerCase() !== domain.toLowerCase()) return null;
   // Purpose-separated fingerprints, not reversible addresses or raw IPs. Rate keys may reset
   // at API-key rotation; the independent D1 global budget does not.
@@ -79,11 +80,24 @@ export function createTransactionalMailTransport(
           const mac = await crypto.subtle.sign("HMAC", signingKey, data);
           headers = { "X-QA-Proof": t + "." + Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2,"0")).join("") };
         }
-        const res = await env.DB.prepare(`UPDATE transactional_email_budget SET
+        // Serialize suppression and budget admission. A missing/changed key after enrollment
+        // blocks all admissions rather than silently creating an empty address namespace.
+        const salt = env.EMAIL_SUPPRESSION_KEY;
+        const recipient = salt ? await mailMac(salt, "recipient:" + to.trim().toLowerCase()) : "";
+        const fingerprint = salt ? await mailMac(salt, "key-check") : "";
+        const [, blocked,res] = await env.DB.batch([
+          env.DB.prepare("INSERT OR IGNORE INTO mail_guard(id,fingerprint) SELECT 1,? WHERE ?<>''")
+            .bind(fingerprint,fingerprint),
+          env.DB.prepare("UPDATE mail_suppression SET skips=skips+1 WHERE recipient=?").bind(recipient),
+          env.DB.prepare(`UPDATE transactional_email_budget SET
           daily=CASE WHEN day=? THEN daily+1 ELSE 1 END,
           monthly=CASE WHEN month=? THEN monthly+1 ELSE 1 END,day=?,month=?
-          WHERE id=1 AND blocked_until<=? AND (day<>? OR daily<90) AND (month<>? OR monthly<2700)`)
-          .bind(day,month,day,month,t,day,month).run();
+          WHERE id=1 AND blocked_until<=? AND (day<>? OR daily<90) AND (month<>? OR monthly<2700)
+          AND NOT EXISTS(SELECT 1 FROM mail_guard WHERE fingerprint<>?)
+          AND NOT EXISTS(SELECT 1 FROM mail_suppression WHERE recipient=?)`)
+          .bind(day,month,day,month,t,day,month,fingerprint,recipient)
+        ]);
+        if (blocked.meta.changes===1) await countOutcome(day,"suppressed");
         if (res.meta.changes!==1) return "suppressed";
         const [subject,intro] = copy[kind];
         const text = kind === "verify"
@@ -92,6 +106,11 @@ export function createTransactionalMailTransport(
         const payload: Record<string, unknown> = {
           from: `吉吉账户 <${from}>`, to: [to], subject, headers, text,
         };
+        if (env.EMAIL_WEBHOOK_ENABLED === "true" && salt) {
+          const ref = await mailMac(salt, "ref:" + requestId);
+          payload.tags = [{ name: "auth_ref", value: ref }, { name: "auth_day", value: day },
+            { name: "auth_mac", value: await mailMac(salt, ref + ":" + recipient + ":" + day) }];
+        }
         if (kind === "verify") payload.html = verificationHtml(intro, url);
         const signal = AbortSignal.timeout(8000);
         let response: Response;

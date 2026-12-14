@@ -28,6 +28,7 @@ export function resolveMailOptions(
       tenants.add(slug);
     }
   }
+  if (env.EMAIL_WEBHOOK_ENABLED !== undefined && typeof env.EMAIL_WEBHOOK_ENABLED !== "string") return;
   const alerts = readMailAlertConfig(env);
   if (!alerts) return;
 
@@ -41,6 +42,9 @@ export function resolveMailOptions(
   }
   const str = (key: string) => typeof env[key] === "string" ? env[key] as string : undefined;
   const sender = createTransactionalMailTransport({
+    EMAIL_WEBHOOK_ENABLED: str("EMAIL_WEBHOOK_ENABLED"),
+    EMAIL_SUPPRESSION_KEY: str("EMAIL_SUPPRESSION_KEY"),
+    RESEND_WEBHOOK_SECRET: str("RESEND_WEBHOOK_SECRET"),
     DB: db, RESEND_API_KEY: str("RESEND_API_KEY"),
     EMAIL_FROM_DOMAIN: str("EMAIL_FROM_DOMAIN"), EMAIL_FROM: str("EMAIL_FROM"), pilot
   }, fetcher, now);
