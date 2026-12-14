@@ -141,6 +141,7 @@ export async function queryMaAuthEdgeRequests({ account, token, since, until, ho
   const query = `query ($since: Time!, $until: Time!, $hosts: [String!]!) {
     viewer {
       zones(limit: 20) {
+          zoneTag
           httpRequestsAdaptiveGroups(
             limit: 10000
             filter: {
@@ -170,7 +171,10 @@ export async function queryMaAuthEdgeRequests({ account, token, since, until, ho
   const data = await cloudflareGraphql(token, query, { since, until, hosts });
   const zones = data?.viewer?.zones;
   if (!Array.isArray(zones)) throw new Error("zone httpRequestsAdaptiveGroups 响应为空或 token 无 zone analytics 权限");
-  return zones.flatMap((zone) => Array.isArray(zone?.httpRequestsAdaptiveGroups) ? zone.httpRequestsAdaptiveGroups : []);
+  if (zones.length === 0) throw new Error("viewer.zones 为空：token 无 zone analytics/zone read 权限");
+  const rows = zones.flatMap((zone) => Array.isArray(zone?.httpRequestsAdaptiveGroups) ? zone.httpRequestsAdaptiveGroups : []);
+  rows.zoneTags = zones.map((zone) => zone.zoneTag).filter(Boolean);
+  return rows;
 }
 
 async function main() {
@@ -202,9 +206,14 @@ async function main() {
   process.stdout.write(formatReport(rows, since, until));
 
   const hosts = (process.env.MA_AUTH_HTTP_HOSTS ?? DEFAULT_MA_HOSTS.join(",")).split(",").map((host) => host.trim()).filter(Boolean);
-  const edgeRows = await queryMaAuthEdgeRequests({ account, token, since, until, hosts });
   process.stdout.write("\n== ma-auth edge requests by host/path/status/cache/UA (Cloudflare GraphQL) ==\n");
-  process.stdout.write(formatHttpRequestsReport(edgeRows, since, until));
+  try {
+    const edgeRows = await queryMaAuthEdgeRequests({ account, token, since, until, hosts });
+    process.stdout.write(`zones_seen=${Array.isArray(edgeRows.zoneTags) ? edgeRows.zoneTags.length : 0}\n`);
+    process.stdout.write(formatHttpRequestsReport(edgeRows, since, until));
+  } catch (error) {
+    process.stdout.write(`zone_report_status=unavailable error=${error instanceof Error ? error.message : String(error)}\n`);
+  }
 }
 
 if (process.argv[1]?.endsWith("request-metrics-report.mjs")) {
