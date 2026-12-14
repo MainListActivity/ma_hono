@@ -11,11 +11,21 @@ export interface MailTransportEnv {
 type MailInput = {to: string; kind: TransactionalEmailKind; url: string; requestId: string};
 const address = /^[^@\s<>(),;:\\"\[\]\x00-\x1f\x7f]+@([a-z\d-]+(?:\.[a-z\d-]+)+)$/i;
 const copy = {
-  verify: ["验证邮箱", "请打开以下链接以验证你的邮箱。"],
+  verify: ["验证你的吉吉账户邮箱", "你刚刚在吉吉请求验证此邮箱。请在 30 分钟内完成验证，链接仅可使用一次。如果不是你发起的请求，可以忽略这封邮件。"],
   reset: ["重设密码", "请打开以下链接以重设你的密码。"],
   invite: ["接受邀请", "请打开以下链接查看并接受邀请。"],
 } as const;
 const enc = new TextEncoder();
+const escapeHtml = (value: string) => value
+  .replaceAll("&", "&amp;")
+  .replaceAll("<", "&lt;")
+  .replaceAll(">", "&gt;")
+  .replaceAll('"', "&quot;");
+const verificationText = (intro: string, url: string) => `${intro}\n\n${url}\n`;
+const verificationHtml = (intro: string, url: string) => {
+  const href = escapeHtml(url);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证你的吉吉账户邮箱</title></head><body><p>${intro}</p><p><a href="${href}" style="display:inline-block;padding:10px 18px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px">验证邮箱</a></p></body></html>`;
+};
 export function createTransactionalMailTransport(
   env: MailTransportEnv, fetcher: typeof fetch = fetch, now: () => number = Date.now,
 ) {
@@ -72,10 +82,15 @@ export function createTransactionalMailTransport(
           .bind(day,month,day,month,t,day,month).run();
         if (res.meta.changes!==1) return "suppressed";
         const [subject,intro] = copy[kind];
+        const text = verificationText(intro, url);
+        const payload: Record<string, unknown> = {
+          from: `吉吉账户 <${from}>`, to: [to], subject, headers, text,
+        };
+        if (kind === "verify") payload.html = verificationHtml(intro, url);
         const response = await fetcher("https://api.resend.com/emails",{
           method:"POST", redirect:"manual", signal:AbortSignal.timeout(8000),
           headers: {Authorization:"Bearer "+key,"Content-Type":"application/json","Idempotency-Key":requestId},
-          body:JSON.stringify({from,to:[to],subject,headers,text:intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。"}),
+          body:JSON.stringify(payload),
         });
         // Neither successful nor failed vendor bodies are inspected, persisted or logged.
         if(response.status===429) {

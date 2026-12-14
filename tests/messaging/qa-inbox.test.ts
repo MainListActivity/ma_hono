@@ -15,6 +15,15 @@ const raw = (link=url, marker=proof(link), extras="") =>
   "From: fixture@example.test\r\nX-QA-Proof: " + marker + "\r\n" + extras +
   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" +
   "Please verify:\r\n\r\n" + link.replace("token=", "token=3D=\r\n") + "\r\n";
+const htmlPart = (link=url, suffix="") =>
+  "<!doctype html><html><body><p>你刚刚在吉吉请求验证此邮箱。</p><p><a href=\"" + link + "\">验证邮箱</a></p>" + suffix + "</body></html>";
+const multipartRaw = (link=url, htmlLink=link, marker=proof(link), extras="", htmlSuffix="") =>
+  "From: fixture@example.test\r\nX-QA-Proof: " + marker + "\r\n" + extras +
+  "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=qa-boundary\r\n\r\n" +
+  "--qa-boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" +
+  "你刚刚在吉吉请求验证此邮箱。请在 30 分钟内完成验证，链接仅可使用一次。如果不是你发起的请求，可以忽略这封邮件。\r\n\r\n" + link + "\r\n" +
+  "--qa-boundary\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" +
+  htmlPart(htmlLink, htmlSuffix) + "\r\n--qa-boundary--\r\n";
 type Env = Parameters<typeof inbox.fetch>[1];
 let env: Env;
 let privateKey: CryptoKey;
@@ -64,6 +73,11 @@ it("rejects off/unconfigured, envelope aliases, oversized, spoofed, wrapped or n
     raw(url.replace("https:","http:")),raw(url.replace("auth.","tracker.")),raw(url+"&extra=1"),
     raw(url.replace("#token","?token")),raw(url+"\r\n"+url),
     raw().replace("text/plain","text/html"),raw(url,proof(),"Content-Disposition: attachment\r\n"),
+    multipartRaw(url,url+"x"),multipartRaw(url,origin+"/api/t/ck/email/action/verify#token="+"A".repeat(43)),
+    multipartRaw(url,url,proof(url), "", "<p><a href=\""+url+"\">again</a></p>"),
+    multipartRaw(url,url,proof(url), "", "<p>"+url+"</p>"),
+    multipartRaw(url,url,proof(url), "", "<img src=\"https://tracker.example/pixel\">"),
+    multipartRaw().replace("--qa-boundary--\r\n", "--qa-boundary\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=x.txt\r\n\r\nx\r\n--qa-boundary--\r\n"),
     raw(url,proof(),"X-Large: "+"a".repeat(18000)+"\r\n")]) expect(await receive(body)).toHaveLength(1);
   expect(await stored()).toHaveLength(0);
 });
@@ -71,7 +85,7 @@ it("rejects off/unconfigured, envelope aliases, oversized, spoofed, wrapped or n
 it("stores only a sealed link; bearer service reads only; replay cannot renew; purge runs even off",async () => {
   const clock = vi.spyOn(Date,"now").mockReturnValue((second+3)*1000);
   try {
-    expect(await receive()).toEqual([]);
+    expect(await receive(multipartRaw())).toEqual([]);
     const rows=await stored();
     expect(rows).toHaveLength(1);
     for (const input of [origin,recipient,url.split("#")[1],proof(),proofKey,readToken]) {

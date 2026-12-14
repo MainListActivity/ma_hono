@@ -40,18 +40,34 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     f.advance(31*86400);
     expect(await f.service.send(f.mail)).toBe("sent");
   });
-  it("does not refund unknown outcomes; uses plain Chinese bodies and a fixed origin",async()=>{
+  it("does not refund unknown outcomes; sends direct multipart verification mail without tracking fields",async()=>{
     const f=fixture();
     f.fetcher.mockRejectedValueOnce(new Error("synthetic sensitive detail"));
     expect(await f.service.send(f.mail)).toBe("failed");
     for(const kind of ["verify","invite","reset"] as const) expect(await f.service.send({...f.mail,kind})).toBe("sent");
     expect(f.sql.prepare("SELECT daily FROM transactional_email_budget").get()?.daily).toBe(4);
-    for(const [url,init] of f.fetcher.mock.calls){
+    const bodies=f.fetcher.mock.calls.map(([,init])=>JSON.parse(String(init?.body)));
+    for(const [index,[url,init]] of f.fetcher.mock.calls.entries()){
       expect(url).toBe("https://api.resend.com/emails");
-      const body=JSON.parse(String(init?.body));expect(body).not.toHaveProperty("html");expect(body).not.toHaveProperty("headers");expect(body.text).toContain("请勿转发");
+      const body=bodies[index];
+      expect(body.from).toBe("吉吉账户 <mail@example.test>");
+      expect(body).not.toHaveProperty("headers");
+      expect(body).not.toHaveProperty("click_tracking");
+      expect(body).not.toHaveProperty("clickTracking");
+      expect(body).not.toHaveProperty("tracking");
+      expect(JSON.stringify(body)).not.toContain("List-Unsubscribe");
       // Workers 兼容日期 2026-03-21 不支持 redirect:"error"（会同步抛错被吞），manual 同样不跟随跳转
       expect(init?.redirect).toBe("manual");
     }
+    const verifyPayload=bodies[1];
+    const intro="你刚刚在吉吉请求验证此邮箱。请在 30 分钟内完成验证，链接仅可使用一次。如果不是你发起的请求，可以忽略这封邮件。";
+    expect(verifyPayload.subject).toBe("验证你的吉吉账户邮箱");
+    expect(verifyPayload.text).toBe(`${intro}\n\n${f.mail.url}\n`);
+    expect(verifyPayload.html).toContain(`<a href="${f.mail.url}"`);
+    expect(verifyPayload.html).toContain(">验证邮箱</a>");
+    expect((verifyPayload.html.match(/https?:\/\//g) ?? [])).toHaveLength(1);
+    expect(verifyPayload.html).not.toContain("<img");
+    for (const body of bodies.slice(2)) expect(body).not.toHaveProperty("html");
   });
   it("treats a provider redirect as failed without following it",async()=>{
     const f=fixture();

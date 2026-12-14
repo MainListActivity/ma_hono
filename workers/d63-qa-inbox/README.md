@@ -36,9 +36,11 @@ enable Email Routing or contact a mail provider to deploy the closed Worker.
 - Use fresh, independent random values for this trial. The **only** shared
   proof key with the IdP is `EMAIL_QA_PROOF_KEY` (32 random bytes encoded as
   64 lowercase hex characters, used as UTF-8). Keep provider click/open tracking
-  off. Only text mail with one direct verification URL and the QA transport's
-  authenticated `X-QA-Proof` is accepted. The proof covers send time, recipient
-  and URL; the From address and mail headers alone are not trusted.
+  off. Text mail, or multipart/alternative whose text and HTML parts carry the
+  same single direct verification URL, is accepted with the QA transport's
+  authenticated `X-QA-Proof`. Attachments, mismatched or multiple links are
+  rejected. The proof covers send time, recipient and URL; the From address and
+  mail headers alone are not trusted.
 - The private test client keeps an ephemeral RSA-3072 private key; provision
   **only** the base64 DER SPKI public key in `INBOX_PUBLIC_SPKI`. Use a separate
   random 64-character lowercase hex bearer token, provisioning only its lowercase

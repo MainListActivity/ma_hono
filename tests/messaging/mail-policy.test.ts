@@ -100,10 +100,16 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     expect(fetcher).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(fetcher.mock.calls[0]![1]?.body));
     expect(body.to).toEqual([email]);
+    expect(body.from).toBe("吉吉账户 <mail@example.test>");
+    expect(body.subject).toBe("验证你的吉吉账户邮箱");
+    expect(body.html).toContain(">验证邮箱</a>");
+    expect(body.html).not.toContain("<img");
+    expect(JSON.stringify(body)).not.toContain("List-Unsubscribe");
     const url = body.text.split("\n")[2];
     const token = new URLSearchParams(new URL(url).hash.slice(1)).get("token");
     expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     expect(url).toBe(origin + "/api/t/ck/email/action/verify#token=" + token);
+    expect(body.html).toContain(`href="${url}"`);
     const seconds = now() / 1000;
     const proof = createHmac("sha256", env.EMAIL_QA_PROOF_KEY)
       .update(JSON.stringify(["verify-v1", seconds, email, url])).digest("hex");

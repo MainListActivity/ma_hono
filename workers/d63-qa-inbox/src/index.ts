@@ -66,16 +66,48 @@ async function boundedMessage(m: ForwardableEmailMessage) {
     maxPartCount: 4, forceRfc822Attachments: true });
 }
 
+function htmlDecode(value: string) {
+  return value.replace(/&(?:amp|quot|#39);/g, entity =>
+    entity === "&amp;" ? "&" : entity === "&quot;" ? '"' : "'");
+}
+
+function singleTextVerificationLink(text: string, prefix: string) {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0);
+  const links = lines.filter(line => /https?:/i.test(line));
+  if (links.length !== 1 || links.some(line => line !== links[0])) return null;
+  const link = links[0];
+  return link.startsWith(prefix) && /^[\w-]{43}$/.test(link.slice(prefix.length)) ? link : null;
+}
+
+function singleHtmlVerificationLink(html: string, prefix: string) {
+  const decoded = htmlDecode(html);
+  const hrefs = [...decoded.matchAll(/<a\s[^>]*?href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)]
+    .map(match => match[1] ?? match[2] ?? "");
+  if (hrefs.length !== 1) return null;
+  const link = hrefs[0];
+  const urls = decoded.match(/https?:\/\/[^\s"'<>]+/gi) ?? [];
+  if (urls.length !== 1 || urls[0] !== link) return null;
+  return link.startsWith(prefix) && /^[\w-]{43}$/.test(link.slice(prefix.length)) ? link : null;
+}
+
+function acceptedVerificationLink(mail: { text?: string; html?: string }, prefix: string) {
+  if (!mail.text) return null;
+  const textLink = singleTextVerificationLink(mail.text, prefix);
+  if (!textLink) return null;
+  if (mail.html === undefined) return textLink;
+  const htmlLink = singleHtmlVerificationLink(mail.html, prefix);
+  return htmlLink === textLink ? textLink : null;
+}
+
 async function accept(m: ForwardableEmailMessage, env: Env) {
   if (m.to !== env.INBOX_RECIPIENT) return false;
   const cfg = await settings(env);
   if (!cfg) return false;
   const mail = await boundedMessage(m);
-  if (!mail?.text || mail.html || mail.attachments.length) return false;
-  const links = mail.text.split(/\r?\n/).filter(line => /https?:/i.test(line));
+  if (!mail?.text || mail.attachments.length) return false;
   const prefix = cfg.origin + "/api/t/ck/email/action/verify#token=";
-  if (links.length !== 1 || !links[0].startsWith(prefix) ||
-      !/^[\w-]{43}$/.test(links[0].slice(prefix.length))) return false;
+  const link = acceptedVerificationLink(mail, prefix);
+  if (!link) return false;
 
   // From, Authentication-Results, and the envelope alone are not proof of issuance.
   const proofs = mail.headers.filter(h => h.key === "x-qa-proof");
@@ -87,11 +119,11 @@ async function accept(m: ForwardableEmailMessage, env: Env) {
   const proofKey = await crypto.subtle.importKey("raw", encoder.encode(cfg.proof),
     { name:"HMAC", hash:"SHA-256" }, false, ["verify"]);
   const sig = Uint8Array.from(match[2].match(/../g)!, pair => parseInt(pair, 16));
-  const payload = JSON.stringify(["verify-v1", sent, cfg.to, links[0]]);
+  const payload = JSON.stringify(["verify-v1", sent, cfg.to, link]);
   if (!await crypto.subtle.verify("HMAC", proofKey, sig, encoder.encode(payload))) return false;
 
   // At most 180 + 80 ASCII bytes; RSA-3072 OAEP/SHA-256 fits 318.
-  const encrypted = await crypto.subtle.encrypt({name:"RSA-OAEP"}, cfg.key, encoder.encode(links[0]));
+  const encrypted = await crypto.subtle.encrypt({name:"RSA-OAEP"}, cfg.key, encoder.encode(link));
   const ciphertext = btoa(String.fromCharCode(...new Uint8Array(encrypted)));
   // A late or replayed email cannot replace a newer one or extend its TTL.
   const result = await cfg.db.prepare(`INSERT INTO qa_verification(scope,sent,received,expires,ciphertext)
