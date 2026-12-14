@@ -2,6 +2,8 @@
   "name": "ma-auth",
   "main": "src/index.ts",
   "compatibility_date": "2026-03-21",
+  // Workers Cache 只看响应 Cache-Control；应用级默认 no-store，仅租户公开元数据显式短时缓存。
+  "cache": { "enabled": true },
   // frame-ancestors 授权端点内嵌白名单（非密钥，老板裁决 2026-12-11）：
   // 只对 /authorize 响应放开——静默续期 iframe 的合法宿主；交互登录页恒 'none'。
   "vars": {
