@@ -74,6 +74,7 @@ describe("OIDC discovery", () => {
     );
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
     await expect(response.json()).resolves.toMatchObject({
       issuer: "https://idp.example.test/t/acme",
       jwks_uri: "https://idp.example.test/t/acme/jwks.json",
@@ -117,11 +118,13 @@ describe("OIDC discovery", () => {
     ]) {
       const response = await app.request(`https://idp.example.test${path}`);
       expect(response.status, path).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("public, max-age=300");
       await expect(response.json()).resolves.toEqual(canonical);
     }
 
     const custom = await app.request("https://login.acme.test/.well-known/oauth-authorization-server");
     expect(custom.status).toBe(200);
+    expect(custom.headers.get("cache-control")).not.toBe("public, max-age=300");
     await expect(custom.json()).resolves.toMatchObject({ issuer: "https://login.acme.test" });
 
     expect((await app.request("https://idp.example.test/.well-known/oauth-authorization-server/t/missing")).status).toBe(404);
