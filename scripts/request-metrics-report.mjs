@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-// ma-auth 入站请求 route×method×hour 只读报告。数据源 request_metrics_minute；
-// 该表只含 Hono 路由模板/方法/状态档，不含 query、用户、IP。
+// ma-auth 入站请求只读报告。D1 request_metrics_minute 只含 Worker 执行后的
+// Hono 路由模板/方法/状态档；Cloudflare zone httpRequestsAdaptiveGroups 补充
+// 边缘看到的 host/path/status/cache/UA 维度，用于拆分 cache hit 与未执行请求。
+// 两边都不读取 query/body/IP。
 const API_BASE = "https://api.cloudflare.com/client/v4";
+const GRAPHQL = `${API_BASE}/graphql`;
+const DEFAULT_MA_HOSTS = ["o.maplayer.top", "auth.maplayer.top"];
 
 function count(value) {
   return Math.round(typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -33,6 +37,81 @@ export function formatReport(rows, since, until) {
   return `${lines.join("\n")}\n`;
 }
 
+export function normalizeHttpPath(path) {
+  if (!path || typeof path !== "string") return "(unknown)";
+  const parts = path.split("/");
+  return parts.map((segment, index) => {
+    if (!segment) return segment;
+    if (parts[1] === "t" && index === 2) return ":tenant";
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(segment)) return ":uuid";
+    if (/^[0-9a-f]{24,}$/iu.test(segment)) return ":token";
+    if (/^[A-Za-z0-9_-]{32,}$/u.test(segment)) return ":token";
+    return segment;
+  }).join("/");
+}
+
+function normalizeUserAgent(value) {
+  const ua = (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
+  if (!ua) return "(none)";
+  if (/^SckSynth\//u.test(ua)) return "SckSynth";
+  if (/python-urllib/iu.test(ua)) return "python-urllib";
+  if (/^Bun\//u.test(ua)) return "Bun";
+  if (/^node(?:-fetch)?/iu.test(ua) || /undici/iu.test(ua)) return "node";
+  if (/^curl\//u.test(ua)) return "curl";
+  if (/Mozilla\/5\.0/u.test(ua)) return "browser";
+  return ua.slice(0, 48);
+}
+
+function httpKey(dimensions) {
+  const method = dimensions?.clientRequestHttpMethodName || "UNKNOWN";
+  const host = dimensions?.clientRequestHttpHost || "(unknown-host)";
+  const path = normalizeHttpPath(dimensions?.clientRequestPath);
+  const status = count(dimensions?.edgeResponseStatus) || 0;
+  const cache = dimensions?.cacheStatus || "(unknown-cache)";
+  const source = dimensions?.requestSource || "(unknown-source)";
+  const ua = normalizeUserAgent(dimensions?.userAgent);
+  return `${method} ${host}${path} status=${status} cache=${cache} source=${source} ua=${ua}`;
+}
+
+export function formatHttpRequestsReport(rows, since, until) {
+  const keys = new Map();
+  const hours = new Map();
+  let total = 0;
+  let crossZoneTotal = 0;
+  for (const row of rows) {
+    const dimensions = row?.dimensions ?? {};
+    const hour = dimensions.datetimeHour || "(unknown)";
+    const key = httpKey(dimensions);
+    const n = count(row?.count);
+    const crossZone = count(row?.sum?.crossZoneSubrequests);
+    total += n;
+    crossZoneTotal += crossZone;
+    const keyRow = keys.get(key) ?? { requests: 0, crossZone: 0 };
+    keyRow.requests += n;
+    keyRow.crossZone += crossZone;
+    keys.set(key, keyRow);
+    const hourRow = hours.get(hour) ?? { total: 0, keys: new Map() };
+    hourRow.total += n;
+    hourRow.keys.set(key, (hourRow.keys.get(key) ?? 0) + n);
+    hours.set(hour, hourRow);
+  }
+  const lines = [
+    `window=${since}/${until}`,
+    `total_edge_requests=${total}`,
+    `cross_zone_subrequests=${crossZoneTotal}`,
+    "edge_key_totals:",
+  ];
+  for (const [key, row] of [...keys].sort((a, b) => b[1].requests - a[1].requests).slice(0, 80)) {
+    lines.push(`  ${key}: requests=${row.requests}${row.crossZone ? ` crossZone=${row.crossZone}` : ""}`);
+  }
+  lines.push("hourly:");
+  for (const [hour, row] of [...hours].sort(([a], [b]) => a.localeCompare(b))) {
+    const parts = [...row.keys].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([key, n]) => `${key}=${n}`).join(" ");
+    lines.push(`  ${hour} total=${row.total}${parts ? ` ${parts}` : ""}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 async function cloudflareJson(url, token, options = {}) {
   const response = await fetch(url, {
     ...options,
@@ -45,6 +124,56 @@ async function cloudflareJson(url, token, options = {}) {
   return payload;
 }
 
+async function cloudflareGraphql(token, query, variables) {
+  const response = await fetch(GRAPHQL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ query, variables }),
+  });
+  const payload = await response.json();
+  if (!response.ok || payload.errors?.length) {
+    throw new Error(`Cloudflare GraphQL ${response.status}: ${JSON.stringify(payload.errors ?? payload).slice(0, 800)}`);
+  }
+  return payload.data;
+}
+
+export async function queryMaAuthEdgeRequests({ account, token, since, until, hosts = DEFAULT_MA_HOSTS }) {
+  const query = `query ($tag: String!, $since: Time!, $until: Time!, $hosts: [String!]!) {
+    viewer {
+      accounts(filter: { accountTag: $tag }) {
+        zones(limit: 20) {
+          httpRequestsAdaptiveGroups(
+            limit: 10000
+            filter: {
+              datetimeHour_geq: $since
+              datetimeHour_lt: $until
+              clientRequestHttpHost_in: $hosts
+            }
+          ) {
+            count
+            sum { crossZoneSubrequests }
+            dimensions {
+              datetimeHour
+              clientRequestHttpHost
+              clientRequestHttpMethodName
+              clientRequestPath
+              edgeResponseStatus
+              cacheStatus
+              requestSource
+              isCrossZoneSubrequest
+              userAgent
+            }
+          }
+        }
+      }
+    }
+  }`;
+  const data = await cloudflareGraphql(token, query, { tag: account, since, until, hosts });
+  const zones = data?.viewer?.accounts?.[0]?.zones;
+  if (!Array.isArray(zones)) throw new Error("zone httpRequestsAdaptiveGroups 响应为空或 token 无 zone analytics 权限");
+  return zones.flatMap((zone) => Array.isArray(zone?.httpRequestsAdaptiveGroups) ? zone.httpRequestsAdaptiveGroups : []);
+}
+
 async function main() {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   const token = process.env.CLOUDFLARE_API_TOKEN;
@@ -55,6 +184,8 @@ async function main() {
   const end = new Date();
   end.setUTCMinutes(0, 0, 0);
   const start = new Date(end.getTime() - 48 * 3600_000);
+  const since = start.toISOString().replace(".000Z", "Z");
+  const until = end.toISOString().replace(".000Z", "Z");
   const payload = await cloudflareJson(`${API_BASE}/accounts/${account}/d1/database/${database.uuid}/query`, token, {
     method: "POST",
     body: JSON.stringify({
@@ -68,7 +199,13 @@ async function main() {
   });
   const rows = payload.result?.[0]?.results;
   if (!Array.isArray(rows)) throw new Error("D1 request_metrics_minute 响应为空");
-  process.stdout.write(formatReport(rows, start.toISOString().replace(".000Z", "Z"), end.toISOString().replace(".000Z", "Z")));
+  process.stdout.write("== ma-auth Worker executed routes (D1) ==\n");
+  process.stdout.write(formatReport(rows, since, until));
+
+  const hosts = (process.env.MA_AUTH_HTTP_HOSTS ?? DEFAULT_MA_HOSTS.join(",")).split(",").map((host) => host.trim()).filter(Boolean);
+  const edgeRows = await queryMaAuthEdgeRequests({ account, token, since, until, hosts });
+  process.stdout.write("\n== ma-auth edge requests by host/path/status/cache/UA (Cloudflare GraphQL) ==\n");
+  process.stdout.write(formatHttpRequestsReport(edgeRows, since, until));
 }
 
 if (process.argv[1]?.endsWith("request-metrics-report.mjs")) {
