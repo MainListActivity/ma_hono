@@ -158,6 +158,13 @@ it("persists early cancellation, cascades pending invitations, and preserves act
     expect(await repo.cancelProvisionedUser(tenantId, pendingProof)).toBe("absent");
     await expect(provision("replayed@example.test", pendingProof)).rejects.toThrow();
 
+    const disabledProof = await makeProof();
+    const disabled = await provision("disabled@example.test", disabledProof);
+    await repo.updateUser({ ...disabled.user, status: "disabled" });
+    expect(await repo.cancelProvisionedUser(tenantId, disabledProof)).toEqual({ userId: disabled.user.id });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?").bind(disabled.user.id).first("n")).toBe(0);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM user_invitations WHERE user_id = ?").bind(disabled.user.id).first("n")).toBe(0);
+
     const activeProof = await makeProof();
     const active = await provision("active@example.test", activeProof);
     expect(await repo.activateUserByInvitationToken({

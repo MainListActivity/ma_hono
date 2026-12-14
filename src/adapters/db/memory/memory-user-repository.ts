@@ -184,7 +184,7 @@ export class MemoryUserRepository implements UserRepository {
     if (!proof) return reserved ? "reserved" : "absent";
     const index = this.users.findIndex((user) => user.tenantId === tenantId && user.id === proof.userId);
     const user = this.users[index];
-    if (!user || user.status !== "provisioned" || user.kind === "agent" || user.emailVerified) return "not_provisioned";
+    if (!user || (user.status !== "provisioned" && user.status !== "disabled") || user.kind === "agent" || user.emailVerified) return "not_provisioned";
     this.users.splice(index, 1);
     for (let i = this.invitations.length - 1; i >= 0; i--) {
       const invitation = this.invitations[i];
