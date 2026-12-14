@@ -206,10 +206,14 @@ async function main() {
   process.stdout.write(formatReport(rows, since, until));
 
   const hosts = (process.env.MA_AUTH_HTTP_HOSTS ?? DEFAULT_MA_HOSTS.join(",")).split(",").map((host) => host.trim()).filter(Boolean);
-  const edgeRows = await queryMaAuthEdgeRequests({ account, token, since, until, hosts });
   process.stdout.write("\n== ma-auth edge requests by host/path/status/cache/UA (Cloudflare GraphQL) ==\n");
-  process.stdout.write(`zones_seen=${Array.isArray(edgeRows.zoneTags) ? edgeRows.zoneTags.length : 0}\n`);
-  process.stdout.write(formatHttpRequestsReport(edgeRows, since, until));
+  try {
+    const edgeRows = await queryMaAuthEdgeRequests({ account, token, since, until, hosts });
+    process.stdout.write(`zones_seen=${Array.isArray(edgeRows.zoneTags) ? edgeRows.zoneTags.length : 0}\n`);
+    process.stdout.write(formatHttpRequestsReport(edgeRows, since, until));
+  } catch (error) {
+    process.stdout.write(`zone_report_status=unavailable error=${error instanceof Error ? error.message : String(error)}\n`);
+  }
 }
 
 if (process.argv[1]?.endsWith("request-metrics-report.mjs")) {
