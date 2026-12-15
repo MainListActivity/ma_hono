@@ -26,6 +26,7 @@ import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-ema
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
 import { createRequestMetricsRecorder, type RequestMetricsRecorder } from "./lib/request-metrics";
+import { createD1AuthRateLimiter } from "./domain/security/auth-rate-limit";
 
 type RuntimeEnv = Record<string, unknown>;
 
@@ -262,7 +263,8 @@ export default {
       passkeyRepository: repositories.passkeyRepository,
       totpEncryptionKey: loadTotpEncryptionKey,
       userRepository: repositories.userRepository,
-      requestMetrics: requestMetricsRecorder
+      requestMetrics: requestMetricsRecorder,
+      authRateLimiter: createD1AuthRateLimiter(runtimeConfig.db, platformConfig.managementApiToken)
     });
 
     // o.{domain} receives OIDC protocol traffic without any prefix.
