@@ -5,6 +5,8 @@ import { createApp } from "./app/app";
 import { createSetupApp } from "./app/setup-app";
 import { createRuntimeRepositories } from "./adapters/db/drizzle/runtime";
 import { readRuntimeConfig } from "./config/env";
+import { createIdentityMaterialExport, readExportRecipient } from "./domain/keys/identity-material-export";
+import { isCurrentRecoveryAdmin, readRecoveryInventory } from "./adapters/db/drizzle/recovery-inventory";
 import {
   loadContentReaderIssuancePolicy,
   loadPlatformConfig,
@@ -89,6 +91,7 @@ export default {
 
     const oidcHost = `o.${platformConfig.rootDomain}`;
     const authDomain = `auth.${platformConfig.rootDomain}`;
+    const identityRecipient = readExportRecipient(env);
     const urlForDelivery = new URL(request.url);
     if (urlForDelivery.hostname === authDomain && urlForDelivery.pathname === "/api/webhooks/resend") {
       return receiveDelivery(request, env, runtimeConfig.db, executionContext);
@@ -223,6 +226,12 @@ export default {
       keyMaterialBucket: runtimeConfig.keyMaterialBucket,
       keyRepository: repositories.keyRepository,
       keyRotation: repositories.keyRotation,
+      isCurrentRecoveryAdmin: (id) => isCurrentRecoveryAdmin(runtimeConfig.db, id),
+      identityMaterialExport: identityRecipient === null ? undefined : createIdentityMaterialExport({
+        inventory: () => readRecoveryInventory(runtimeConfig.db),
+        bucket: runtimeConfig.keyMaterialBucket,
+        recipient: identityRecipient
+      }),
       loginChallengeLookupRepository: repositories.authenticationLoginChallengeRepository,
       loginChallengeRepository: repositories.loginChallengeRepository,
       managementApiToken: platformConfig.managementApiToken,

@@ -1,3 +1,4 @@
+import type { IdentityMaterialExport } from "../domain/keys/identity-material-export";
 import { type OwnerPolicy, OwnerGrantDenied } from "../domain/tokens/owner-policy";
 import {
   backgroundEmailWork, connectingIp, deliverAccountEmail, emailActionUrl,
@@ -505,6 +506,8 @@ export interface AppOptions {
   keyMaterialBucket?: R2Bucket;
   keyRepository?: KeyRepository;
   keyRotation?: KeyRotation;
+  identityMaterialExport?: IdentityMaterialExport;
+  isCurrentRecoveryAdmin?: (id: string) => Promise<boolean>;
   loginChallengeLookupRepository?: AuthenticationLoginChallengeRepository;
   loginChallengeRepository?: LoginChallengeRepository;
   magicLinkRepository?: MagicLinkRepository;
@@ -557,6 +560,39 @@ function mergeFrameAncestors(context: Context, value: string): void {
     ? `${existing}; frame-ancestors ${value}`
     : `frame-ancestors ${value}`;
   context.res.headers.set("content-security-policy", merged);
+}
+
+const recoveryExportRequest = z.strictObject({
+  object: z.string().regex(/^idp-d1-[0-9]{8}T[0-9]{6}Z\.sql\.age$/),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/)
+});
+
+async function readRecoveryExportRequest(request: Request) {
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "")) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const buffer = new Uint8Array(512);
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > buffer.byteLength) {
+        await reader.cancel();
+        return null;
+      }
+      buffer.set(value, size);
+      size += value.byteLength;
+    }
+    const parsed = recoveryExportRequest.safeParse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)))
+    );
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export const createApp = (options: AppOptions) => {
@@ -5215,6 +5251,50 @@ export const createApp = (options: AppOptions) => {
 
     const updated = await tenantRepository.findById(tenantId);
     return context.json(tenantToWire(updated!));
+  });
+
+  // This read-only capability check never authenticates, queries R2, or returns key metadata.
+  app.get("/admin/identity-material/export", (context) => {
+    context.header("Cache-Control", "no-store");
+    return context.json({ enabled: options.identityMaterialExport !== undefined });
+  });
+
+  app.post("/admin/identity-material/export", async (context) => {
+    context.header("Cache-Control", "no-store");
+    context.header("X-Content-Type-Options", "nosniff");
+    const gate = await requireHumanAdmin(context.req.header("authorization"));
+    // Uniform rejection for non-human sessions, regardless of the feature state.
+    if (!gate.ok) return context.json({ error: "forbidden" }, 403);
+    const issued = Date.parse(gate.session.createdAt ?? "");
+    if (!Number.isFinite(issued) || issued > Date.now() || Date.now() - issued >= 5 * 60_000 ||
+        !await options.isCurrentRecoveryAdmin?.(gate.session.adminUserId).catch(() => false)) {
+      return context.json({ error: "forbidden" }, 403);
+    }
+    if (!options.identityMaterialExport) return context.json({ error: "identity_export_disabled" }, 404);
+
+    const body = await readRecoveryExportRequest(context.req.raw);
+    if (body === null) return context.json({ error: "invalid_snapshot_reference" }, 400);
+    const eventId = crypto.randomUUID();
+    const record = (eventType: string) => auditRepository.record({
+      id: crypto.randomUUID(), actorType: "admin_user", actorId: gate.session.adminUserId,
+      tenantId: null, eventType, targetType: "identity_material_export", targetId: eventId,
+      payload: null, occurredAt: new Date().toISOString()
+    });
+
+    try {
+      // If auditing is not available, do not read from the key store or return the archive.
+      await record("identity_material_export.started");
+      const ciphertext = await options.identityMaterialExport(body);
+      await record("identity_material_export.completed");
+      return new Response(ciphertext as Uint8Array<ArrayBuffer>, { headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="identity-material.json.age"',
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"
+      } });
+    } catch {
+      await record("identity_material_export.failed").catch(() => undefined);
+      return context.json({ error: "identity_export_unavailable" }, 503);
+    }
   });
 
   app.get("/admin/tenants/:tenantId/keys", async (context) => {
