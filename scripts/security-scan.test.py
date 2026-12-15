@@ -83,7 +83,7 @@ class SecurityScanTest(unittest.TestCase):
     def test_in_progress_run_log_is_retried_until_completed(self):
         state = {"runs": {"cursor_id": 100, "retry_ids": [], "permanent_gap_ids": []}}
         run = {"id": 101, "head_sha": "abc", "status": "in_progress", "conclusion": None}
-        with mock.patch.object(MODULE, "list_new_runs", return_value=[run]),              mock.patch.object(MODULE, "download_zip", side_effect=MODULE.DownloadGone("download-gone-404")),              mock.patch.object(MODULE, "scan_zip", side_effect=AssertionError("must not scan")):
+        with mock.patch.object(MODULE, "list_new_runs", return_value=[run]),              mock.patch.object(MODULE, "download_zip", side_effect=AssertionError("must not download incomplete logs")),              mock.patch.object(MODULE, "scan_zip", side_effect=AssertionError("must not scan")):
             with tempfile.TemporaryDirectory() as tmp:
                 findings, errors, section = MODULE.process_runs("token", "MainListActivity/ma_hono", "gitleaks", state, Path(tmp), 9999999999)
         self.assertEqual(findings, [])
@@ -112,6 +112,18 @@ class SecurityScanTest(unittest.TestCase):
                 findings, errors, section = MODULE.process_runs("token", "MainListActivity/ma_hono", "gitleaks", state, Path(tmp), 9999999999)
         self.assertEqual((findings, errors), ([], []))
         self.assertEqual(section["cursor_id"], 101)
+        self.assertEqual(section["retry_ids"], [])
+
+    def test_expired_artifact_is_recorded_as_permanent_gap_not_silently_skipped(self):
+        state = {"artifacts": {"cursor_id": 100, "retry_ids": [], "permanent_gap_ids": []}}
+        artifact = {"id": 101, "expired": True, "workflow_run": {"head_sha": "abc"}, "expires_at": "2026-12-15T00:00:00Z"}
+        with mock.patch.object(MODULE, "list_new_artifacts", return_value=[artifact]),              mock.patch.object(MODULE, "download_zip", side_effect=AssertionError("must not download expired artifact")):
+            with tempfile.TemporaryDirectory() as tmp:
+                findings, errors, section = MODULE.process_artifacts("token", "MainListActivity/ma_hono", "gitleaks", state, Path(tmp), 9999999999)
+        self.assertEqual(findings, [])
+        self.assertEqual(errors, ["artifact-expired"])
+        self.assertEqual(section["cursor_id"], 101)
+        self.assertEqual(section["permanent_gap_ids"], [101])
         self.assertEqual(section["retry_ids"], [])
 
     def test_ops_alert_rpc_end_to_end_shape(self):
