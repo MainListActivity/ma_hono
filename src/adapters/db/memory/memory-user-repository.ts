@@ -49,6 +49,7 @@ export class MemoryUserRepository implements UserRepository {
 
   async activateUserByInvitationToken({
     createPasswordHash,
+    expectedEmail,
     now,
     tokenHash
   }: ActivateUserByInvitationTokenInput): Promise<ActivateUserByInvitationTokenResult> {
@@ -90,6 +91,12 @@ export class MemoryUserRepository implements UserRepository {
     if (user === undefined) {
       return {
         kind: "not_found"
+      };
+    }
+
+    if (user.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+      return {
+        kind: "email_mismatch"
       };
     }
 

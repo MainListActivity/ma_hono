@@ -134,7 +134,7 @@ describe("changeUserStatus", () => {
 
     // 恢复后仍须走原激活流程。
     await expect(
-      activateUser({ userRepository, invitationToken, password })
+      activateUser({ email: user.email, userRepository, invitationToken, password })
     ).resolves.toMatchObject({ ok: true, user: { status: "active" } });
   });
 
@@ -150,7 +150,7 @@ describe("changeUserStatus", () => {
     await changeUserStatus({ status: "disabled", tenantId, userId: user.id, userRepository });
 
     await expect(
-      activateUser({ userRepository, invitationToken, password })
+      activateUser({ email: user.email, userRepository, invitationToken, password })
     ).resolves.toEqual({ ok: false, reason: "user_disabled" });
   });
 

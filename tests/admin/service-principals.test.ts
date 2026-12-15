@@ -258,7 +258,7 @@ describe("admin service principals", () => {
     expect(created.status).toBe(201);
     const { invitation_token } = await created.json() as { invitation_token: string };
     expect((await post("/activate-account", {
-      invitation_token, password: "FixturePasswordOnly!42"
+      invitation_token, email: "active@example.test", password: "FixturePasswordOnly!42"
     })).status).toBe(200);
     expect((await cancel(activeProof)).status).toBe(409);
     expect(userRepository.listUsers()).toMatchObject([{ email: "active@example.test", status: "active" }]);

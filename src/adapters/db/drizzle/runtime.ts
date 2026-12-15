@@ -1180,6 +1180,7 @@ export class D1UserRepository implements UserRepository {
 
   async activateUserByInvitationToken({
     createPasswordHash,
+    expectedEmail,
     now,
     tokenHash
   }: ActivateUserByInvitationTokenInput): Promise<ActivateUserByInvitationTokenResult> {
@@ -1221,6 +1222,10 @@ export class D1UserRepository implements UserRepository {
 
     if (userRow === undefined) {
       return { kind: "not_found" };
+    }
+
+    if (userRow.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+      return { kind: "email_mismatch" };
     }
 
     if (userRow.status === "disabled") {

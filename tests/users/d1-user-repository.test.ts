@@ -92,6 +92,7 @@ describe("D1UserRepository activation conflict translation", () => {
     await expect(
       repository.activateUserByInvitationToken({
         tokenHash: "token_hash",
+        expectedEmail: "user@acme.test",
         now: new Date("2026-03-21T10:02:00.000Z"),
         createPasswordHash: async () => "password_hash"
       })
@@ -169,6 +170,7 @@ it("persists early cancellation, cascades pending invitations, and preserves act
     const active = await provision("active@example.test", activeProof);
     expect(await repo.activateUserByInvitationToken({
       tokenHash: active.invitation.tokenHash,
+      expectedEmail: "active@example.test",
       now: new Date(),
       createPasswordHash: async () => "fixture_password_hash"
     })).toMatchObject({ kind: "activated" });

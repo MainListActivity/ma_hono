@@ -15,15 +15,18 @@ export type ActivateUserResult =
         | "invitation_already_used"
         | "invitation_expired"
         | "user_already_initialized"
-        | "user_disabled";
+        | "user_disabled"
+        | "email_mismatch";
     };
 
 export const activateUser = async ({
+  email,
   invitationToken,
   now = new Date(),
   password,
   userRepository
 }: {
+  email: string;
   invitationToken: string;
   now?: Date;
   password: string;
@@ -31,6 +34,7 @@ export const activateUser = async ({
 }): Promise<ActivateUserResult> => {
   const activated = await userRepository.activateUserByInvitationToken({
     createPasswordHash: () => hashPassword(password),
+    expectedEmail: email.trim().toLowerCase(),
     tokenHash: await sha256Base64Url(invitationToken),
     now
   });
@@ -60,6 +64,13 @@ export const activateUser = async ({
     return {
       ok: false,
       reason: "user_disabled"
+    };
+  }
+
+  if (activated.kind === "email_mismatch") {
+    return {
+      ok: false,
+      reason: "email_mismatch"
     };
   }
 

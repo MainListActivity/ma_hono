@@ -28,7 +28,7 @@ const shell = (title: string, body: ReturnType<typeof html>) =>
     h1 { margin: 0 0 .5rem; font-size: 1.4rem; }
     p.subtitle { color: #666; margin: 0 0 1.5rem; font-size: .9rem; line-height: 1.5; }
     label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: .25rem; }
-    input[type=text], input[type=password] { width: 100%; padding: .5rem .75rem; border: 1px solid #ccc; border-radius: 4px; font-size: .95rem; }
+    input[type=text], input[type=email], input[type=password] { width: 100%; padding: .5rem .75rem; border: 1px solid #ccc; border-radius: 4px; font-size: .95rem; }
     .field { margin-bottom: 1.25rem; }
     .hint { color: #888; font-size: .8rem; margin-top: .25rem; }
     button { width: 100%; padding: .65rem; background: #1a56db; color: #fff; border: none; border-radius: 4px; font-size: 1rem; cursor: pointer; }
@@ -51,7 +51,7 @@ export const renderActivationForm = (input: { token: string; error?: string }) =
     "激活账号",
     html`
     <h1>激活账号</h1>
-    <p class="subtitle">请设置你的登录密码。链接仅可使用一次，有效期 24 小时。</p>
+    <p class="subtitle">请输入被邀请的邮箱并设置登录密码。链接仅可使用一次，有效期 24 小时。</p>
     ${input.error ? html`<div class="banner error">${input.error}</div>` : ""}
     <form method="POST" action="/activate-account">
       ${input.token.length > 0
@@ -61,6 +61,11 @@ export const renderActivationForm = (input: { token: string; error?: string }) =
             <input type="text" id="invitation_token" name="invitation_token" required
               autocomplete="off" placeholder="请粘贴邀请方提供的一次性激活码" />
           </div>`}
+      <div class="field">
+        <label for="email">被邀请的邮箱</label>
+        <input type="email" id="email" name="email" required autocomplete="email"
+          placeholder="请输入收到邀请的邮箱" />
+      </div>
       <div class="field">
         <label for="password">登录密码</label>
         <input type="password" id="password" name="password" required minlength="8"

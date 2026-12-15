@@ -6358,12 +6358,23 @@ export const createApp = (options: AppOptions) => {
     const invitationToken =
       invitationTokenFromBody.length > 0 ? invitationTokenFromBody : invitationTokenFromQuery;
     const password = String(fields.password ?? "");
+    const invitedEmail = normalizeEmailInput(fields.email);
 
     if (invitationToken.length === 0) {
       return browserForm
         ? activationHtml(
             context,
             renderActivationForm({ token: "", error: "缺少激活码，请从邀请链接打开本页。" }),
+            400
+          )
+        : context.json({ error: "invalid_request" }, 400);
+    }
+
+    if (invitedEmail === null) {
+      return browserForm
+        ? activationHtml(
+            context,
+            renderActivationForm({ token: invitationToken, error: "请输入收到邀请的邮箱。" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6389,6 +6400,7 @@ export const createApp = (options: AppOptions) => {
     }
 
     const result = await activateUser({
+      email: invitedEmail,
       userRepository,
       invitationToken,
       password
@@ -6406,6 +6418,16 @@ export const createApp = (options: AppOptions) => {
           reason: result.reason
         }
       });
+
+      if (result.reason === "email_mismatch") {
+        return browserForm
+          ? activationHtml(
+              context,
+              renderActivationForm({ token: invitationToken, error: "邮箱与邀请不匹配，请确认输入的是收到邀请的邮箱。" }),
+              403
+            )
+          : context.json({ error: result.reason }, 403);
+      }
 
       if (result.reason === "invalid_invitation" || result.reason === "invitation_expired") {
         return browserForm

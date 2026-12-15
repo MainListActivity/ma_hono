@@ -104,7 +104,7 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
       email: "invite@example.test", displayName: "Fixture", invitationTtlMs: 30*60*1000 });
     const invitationUrl = new URL(emailActionUrl(host, tenant.slug, "invite", invite.invitationToken, invite.user.id));
     expect(invitationUrl.search).toBe("");
-    const payload = { token: invite.invitationToken, user: invite.user.id, password: "fixture-new" };
+    const payload = { token: invite.invitationToken, user: invite.user.id, email: "invite@example.test", password: "fixture-new" };
     expect((await post("action/invite", {...payload, user: crypto.randomUUID()})).status).toBe(400);
     expect((await post("action/invite", payload)).status).toBe(200);
     expect((await post("action/invite", payload)).status).toBe(400);

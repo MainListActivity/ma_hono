@@ -124,6 +124,7 @@ describe("user provisioning and activation domain", () => {
     const activateUserByInvitationTokenSpy = vi.spyOn(repository, "activateUserByInvitationToken");
 
     const activated = await activateUser({
+      email: provisioned.user.email,
       userRepository: repository,
       invitationToken: provisioned.invitationToken,
       password: "CorrectHorseBatteryStaple!42",
@@ -172,6 +173,7 @@ describe("user provisioning and activation domain", () => {
     expect(storedInvitation?.consumedAt).toBe(activationTime.toISOString());
 
     const secondAttempt = await activateUser({
+      email: provisioned.user.email,
       userRepository: repository,
       invitationToken: provisioned.invitationToken,
       password: "AnotherPassword!42",
@@ -182,6 +184,41 @@ describe("user provisioning and activation domain", () => {
       ok: false,
       reason: "invitation_already_used"
     });
+  });
+
+  it("rejects a different email without consuming the activation invitation", async () => {
+    const repository = new MemoryUserRepository({
+      policies: [tenantPolicy]
+    });
+    const provisioned = await provisionUser({
+      userRepository: repository,
+      tenantId: "tenant_acme",
+      email: "right@acme.test",
+      username: "rightuser",
+      displayName: "Right User",
+      now: new Date("2026-03-21T10:00:00.000Z")
+    });
+
+    const wrong = await activateUser({
+      email: "wrong@acme.test",
+      userRepository: repository,
+      invitationToken: provisioned.invitationToken,
+      password: "CorrectHorseBatteryStaple!42",
+      now: new Date("2026-03-21T10:05:00.000Z")
+    });
+
+    expect(wrong).toEqual({ ok: false, reason: "email_mismatch" });
+    expect(repository.listInvitations()[0]?.consumedAt).toBeNull();
+    expect((await repository.findUserById(provisioned.user.tenantId, provisioned.user.id))?.status).toBe("provisioned");
+
+    const activated = await activateUser({
+      email: "right@acme.test",
+      userRepository: repository,
+      invitationToken: provisioned.invitationToken,
+      password: "CorrectHorseBatteryStaple!42",
+      now: new Date("2026-03-21T10:06:00.000Z")
+    });
+    expect(activated.ok).toBe(true);
   });
 
   it("rejects expired activation invitations", async () => {
@@ -199,6 +236,7 @@ describe("user provisioning and activation domain", () => {
     });
 
     const result = await activateUser({
+      email: provisioned.user.email,
       userRepository: repository,
       invitationToken: provisioned.invitationToken,
       password: "CorrectHorseBatteryStaple!42",
@@ -239,6 +277,7 @@ describe("user provisioning and activation domain", () => {
 
     await expect(
       activateUser({
+        email: provisioned.user.email,
         userRepository: repository,
         invitationToken: provisioned.invitationToken,
         password: "CorrectHorseBatteryStaple!42",
@@ -280,6 +319,7 @@ describe("user provisioning and activation domain", () => {
 
       await expect(
         activateUser({
+          email: provisioned.user.email,
           userRepository: repository,
           invitationToken: provisioned.invitationToken,
           password: "CorrectHorseBatteryStaple!42",
@@ -321,6 +361,7 @@ describe("user provisioning and activation domain", () => {
 
     await expect(
       activateUser({
+        email: provisioned.user.email,
         userRepository: repository,
         invitationToken: provisioned.invitationToken,
         password: "ReplacementPassword!42",
@@ -353,6 +394,7 @@ describe("user provisioning and activation domain", () => {
 
     await expect(
       activateUser({
+        email: provisioned.user.email,
         userRepository: repository,
         invitationToken: provisioned.invitationToken,
         password: "CorrectHorseBatteryStaple!42",
@@ -408,6 +450,7 @@ describe("user provisioning and activation domain", () => {
     await expect(
       repository.activateUserByInvitationToken({
         tokenHash,
+        expectedEmail: "atomic@acme.test",
         createPasswordHash: vi.fn(async () => passwordHash),
         now: new Date("2026-03-21T11:31:00.000Z")
       })
@@ -422,6 +465,7 @@ describe("user provisioning and activation domain", () => {
     await expect(
       repository.activateUserByInvitationToken({
         tokenHash,
+        expectedEmail: "atomic@acme.test",
         createPasswordHash: vi.fn(async () => passwordHash),
         now: new Date("2026-03-21T11:32:00.000Z")
       })
@@ -505,6 +549,7 @@ describe("user provisioning and activation domain", () => {
     // 旧链接立即失效（视为过期），新链接可激活
     expect(
       await activateUser({
+        email: provisioned.user.email,
         userRepository: repository,
         invitationToken: provisioned.invitationToken,
         password: "CorrectHorseBatteryStaple!42",
@@ -513,6 +558,7 @@ describe("user provisioning and activation domain", () => {
     ).toEqual({ ok: false, reason: "invitation_expired" });
 
     const activated = await activateUser({
+      email: provisioned.user.email,
       userRepository: repository,
       invitationToken: reissued.invitationToken,
       password: "CorrectHorseBatteryStaple!42",
@@ -541,6 +587,7 @@ describe("user provisioning and activation domain", () => {
       displayName: "Activated"
     });
     await activateUser({
+      email: provisioned.user.email,
       userRepository: repository,
       invitationToken: provisioned.invitationToken,
       password: "CorrectHorseBatteryStaple!42"
@@ -691,6 +738,7 @@ describe("user provisioning and activation routes", () => {
       },
       body: JSON.stringify({
         invitation_token: provisionBody.invitation_token,
+        email: "activate-route@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -768,6 +816,7 @@ describe("user provisioning and activation routes", () => {
         "content-type": "application/json"
       },
       body: JSON.stringify({
+        email: "activate-url@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -886,6 +935,7 @@ describe("user provisioning and activation routes", () => {
       },
       body: JSON.stringify({
         invitation_token: provisionBody.invitation_token,
+        email: "audit-activation@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -967,6 +1017,7 @@ describe("user provisioning and activation routes", () => {
       },
       body: JSON.stringify({
         invitation_token: "invalid-token",
+        email: "invalid@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -1053,6 +1104,7 @@ describe("user provisioning and activation routes", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         invitation_token: provisioned.invitationToken,
+        email: "browser-form@acme.test",
         password: "CorrectHorseBatteryStaple!42",
         password_confirm: "CorrectHorseBatteryStaple!42"
       }).toString()
@@ -1094,6 +1146,7 @@ describe("user provisioning and activation routes", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         invitation_token: provisioned.invitationToken,
+        email: "mismatch@acme.test",
         password: "CorrectHorseBatteryStaple!42",
         password_confirm: "SomethingElse!42"
       }).toString()
@@ -1132,6 +1185,7 @@ describe("user provisioning and activation routes", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         invitation_token: provisioned.invitationToken,
+        email: "replay@acme.test",
         password: "CorrectHorseBatteryStaple!42",
         password_confirm: "CorrectHorseBatteryStaple!42"
       }).toString()
@@ -1143,6 +1197,7 @@ describe("user provisioning and activation routes", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         invitation_token: provisioned.invitationToken,
+        email: "replay@acme.test",
         password: "AnotherPassword!42",
         password_confirm: "AnotherPassword!42"
       }).toString()
@@ -1151,6 +1206,41 @@ describe("user provisioning and activation routes", () => {
     expect(replay.status).toBe(409);
     const body = await replay.text();
     expect(body).toContain("已被使用");
+  });
+
+  it("rejects activation with a different email on the json contract", async () => {
+    const userRepository = new MemoryUserRepository({ policies: [tenantPolicy] });
+    const app = createApp({
+      adminBootstrapPasswordHash: "",
+      adminWhitelist: [],
+      managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test",
+      userRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+
+    const provisioned = await provisionUser({
+      userRepository,
+      tenantId: "tenant_acme",
+      email: "invited@acme.test",
+      displayName: "Invited"
+    });
+
+    const response = await app.request("https://idp.example.test/activate-account", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        invitation_token: provisioned.invitationToken,
+        email: "other@acme.test",
+        password: "CorrectHorseBatteryStaple!42"
+      })
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "email_mismatch" });
+    expect(userRepository.listInvitations()[0]?.consumedAt).toBeNull();
   });
 
   it("rejects short passwords on the json activation contract", async () => {
@@ -1178,6 +1268,7 @@ describe("user provisioning and activation routes", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         invitation_token: provisioned.invitationToken,
+        email: "shortpw@acme.test",
         password: "short7!"
       })
     });
@@ -1263,6 +1354,7 @@ describe("reissue activation route", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         invitation_token: provisioned.invitationToken,
+        email: "lawyer@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -1274,6 +1366,7 @@ describe("reissue activation route", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         invitation_token: body.invitation_token,
+        email: "lawyer@acme.test",
         password: "CorrectHorseBatteryStaple!42"
       })
     });
@@ -1305,6 +1398,7 @@ describe("reissue activation route", () => {
       displayName: "Done"
     });
     await activateUser({
+      email: provisioned.user.email,
       userRepository,
       invitationToken: provisioned.invitationToken,
       password: "CorrectHorseBatteryStaple!42"
