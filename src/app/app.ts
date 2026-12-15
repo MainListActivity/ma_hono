@@ -17,6 +17,7 @@ import type {
   RegistrationResponseJSON
 } from "@simplewebauthn/server";
 import type { RequestMetricsRecorder } from "../lib/request-metrics";
+import type { AuthRateLimiter } from "../domain/security/auth-rate-limit";
 
 import {
   ACTIVATION_PAGE_HEADERS,
@@ -548,6 +549,8 @@ export interface AppOptions {
   userRepository?: UserRepository;
   /** 生产入站分钟级路由聚合；测试缺省不记录。 */
   requestMetrics?: RequestMetricsRecorder;
+  /** 登录/注册/换票滥用滚动限流；测试缺省不启用。 */
+  authRateLimiter?: AuthRateLimiter;
 }
 
 
@@ -592,6 +595,19 @@ async function readRecoveryExportRequest(request: Request) {
     return null;
   } finally {
     reader.releaseLock();
+  }
+}
+
+function basicAuthorizationClientId(header: string | undefined): string {
+  const encoded = header?.match(/^basic\s+([A-Za-z0-9+/=]+)$/iu)?.[1];
+  if (encoded === undefined) return "";
+  try {
+    const decoded = atob(encoded);
+    const separator = decoded.indexOf(":");
+    if (separator < 0) return "";
+    return decodeURIComponent(decoded.slice(0, separator));
+  } catch {
+    return "";
   }
 }
 
@@ -1759,6 +1775,11 @@ export const createApp = (options: AppOptions) => {
     }
 
     const loginChallengeToken = String(formData.get("login_challenge") ?? "");
+    const rateAccount = `${issuerContext.tenant.id}:${String(formData.get("username") ?? "")}`;
+    const rateIp = connectingIp(context);
+    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.allow("password_login", rateIp, rateAccount))) {
+      return context.json({ error: "too_many_requests" }, 429);
+    }
 
     const result = await authenticateWithPassword({
       loginChallengeRepository: loginChallengeLookupRepository,
@@ -1771,6 +1792,9 @@ export const createApp = (options: AppOptions) => {
     });
 
     if (result.kind === "rejected") {
+      if (result.reason === "invalid_credentials" && options.authRateLimiter !== undefined) {
+        await options.authRateLimiter.record("password_login", rateIp, rateAccount);
+      }
       const status =
         result.reason === "password_login_disabled"
           ? 403
@@ -2008,6 +2032,12 @@ export const createApp = (options: AppOptions) => {
       formData = await context.req.formData();
     } catch {
       return context.json({ error: "invalid_request" }, 400);
+    }
+
+    const rateAccount = `${issuerContext.tenant.id}:${String(formData.get("email") ?? "")}`;
+    const rateIp = connectingIp(context);
+    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.admit("magic_link_request", rateIp, rateAccount))) {
+      return context.json({ error: "too_many_requests" }, 429);
     }
 
     const result = await requestMagicLink({
@@ -3192,6 +3222,14 @@ export const createApp = (options: AppOptions) => {
       return context.json(error, 400);
     }
 
+    const rateClientId = formData.get("client_id")?.toString() || basicAuthorizationClientId(context.req.header("authorization"));
+    const rateAccount = `${issuerContext.tenant.id}:${rateClientId}`;
+    const rateIp = connectingIp(context);
+    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.allow("token_exchange", rateIp, rateAccount))) {
+      setTokenResponseHeaders();
+      return context.json({ error: "too_many_requests" }, 429);
+    }
+
     const grantType = String(formData.get("grant_type") ?? "");
     const subjectTokenType = formData.get("subject_token_type")?.toString() ?? null;
     const isAgentExchange = isAgentTokenExchangeRequest({ grantType, subjectTokenType });
@@ -3233,6 +3271,9 @@ export const createApp = (options: AppOptions) => {
     }
 
     if (result.kind === "error") {
+      if (options.authRateLimiter !== undefined) {
+        await options.authRateLimiter.record("token_exchange", rateIp, rateAccount);
+      }
       await recordAuditEventBestEffort({
         actorType: "oidc_client",
         actorId: result.clientId,
@@ -4127,6 +4168,12 @@ export const createApp = (options: AppOptions) => {
       payload = await context.req.json();
     } catch {
       return context.json({ error: "invalid_request" }, 400);
+    }
+
+    const rateAccount = `${issuerContext.tenant.id}:${typeof payload.email === "string" ? payload.email : ""}`;
+    const rateIp = connectingIp(context);
+    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.admit("register", rateIp, rateAccount))) {
+      return context.json({ error: "too_many_requests" }, 429);
     }
 
     const loginChallengeToken = (payload.login_challenge ?? "").trim();
