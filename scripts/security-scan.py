@@ -490,6 +490,10 @@ def main() -> int:
     if not token and args.state_file is None:
         print("security-scan: missing GITHUB_TOKEN", file=sys.stderr)
         return 2
+    if not os.environ.get("OPS_ALERT_COMPANY_URL", "").strip() or not os.environ.get("OPS_ALERT_COMPANY_KEY", "").strip():
+        # 只在有 finding 时才要求告警配置会静默失配：配置缺失本身就是 fail-closed 扫描失败。
+        print("security-scan: missing OPS_ALERT_COMPANY_URL/OPS_ALERT_COMPANY_KEY", file=sys.stderr)
+        return 2
     errors: list[str] = []
     findings: list[dict] = []
     try:
@@ -526,6 +530,7 @@ def main() -> int:
     for error in errors:
         safe = re.sub(r"[^A-Za-z0-9:_.-]+", "-", str(error))[:160]
         print(f"security-scan error {safe}")
+    alert_sent = False
     if findings or errors:
         try:
             send_ops_alert(args.repo, findings, errors)
@@ -533,12 +538,23 @@ def main() -> int:
             print(f"security-scan ops_alert failed {error}", file=sys.stderr)
             return 1
         print("security-scan ops_alert sent")
+        alert_sent = True
+    state_write_error = None
     if not args.no_save:
         try:
             save_state(token, args.repo, root, state, args.state_file)
         except ScanError as error:
+            state_write_error = error
             print(f"security-scan state write failed {error}", file=sys.stderr)
-            return 1
+    if state_write_error is not None:
+        if not alert_sent:
+            try:
+                send_ops_alert(args.repo, findings, [*errors, f"state-write:{state_write_error}"])
+            except ScanError as error:
+                print(f"security-scan ops_alert failed {error}", file=sys.stderr)
+            else:
+                print("security-scan ops_alert sent")
+        return 1
     return 1 if findings or errors else 0
 
 
