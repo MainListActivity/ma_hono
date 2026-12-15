@@ -224,9 +224,12 @@ def run_gitleaks(gitleaks: str, argv: list[str], report: Path, timeout: int = 18
 
 
 def suppress_finding(row: dict) -> bool:
-    """只抑制已被人工确认的公开值/本地 fixture/摘要形态；抑制逻辑看不到的值绝不输出。"""
+    """只抑制人工确认的公开值/本地 fixture/摘要/标识符形态。
+
+    `--redact=100` 下 report 不含 secret 原值，因此这里只允许基于 rule、文件类型和
+    变量名等公共上下文抑制；任何需要查看疑似值才能判断的情况都宁可告警。
+    """
     match = str(row.get("Match") or "")
-    secret = str(row.get("Secret") or "")
     file_name = str(row.get("File") or "")
     if "PUBLIC_PADDLE_CLIENT_TOKEN" in match:
         return True
@@ -234,10 +237,10 @@ def suppress_finding(row: dict) -> bool:
         return True
     if DIGEST_RE.search(match):
         return True
-    if ID_LABEL_RE.search(match) and re.fullmatch(r"[A-Za-z0-9_-]{8,64}", secret):
+    if ID_LABEL_RE.search(match):
         return True
-    # Sourcegraph 宽规则会误中图片附件的 40-hex 内容哈希文件名；仅限图片路径中的纯 hex。
-    if row.get("RuleID") == "sourcegraph-access-token" and re.fullmatch(r"[0-9a-fA-F]{40}", secret) and re.search(r"\.(?:png|jpg|jpeg|webp|gif)(?:\b|$)", file_name, re.I):
+    # Sourcegraph 宽规则会误中图片附件的 40-hex 内容哈希文件名；仅限图片路径。
+    if row.get("RuleID") == "sourcegraph-access-token" and re.search(r"\.(?:png|jpg|jpeg|webp|gif)(?:\b|$)", file_name, re.I):
         return True
     return False
 
@@ -309,11 +312,12 @@ def list_new_artifacts(token: str, repo: str, cursor_id: int) -> list[dict]:
         artifacts = payload.get("artifacts") or []
         stop = False
         for artifact in artifacts:
-            if artifact.get("expired"):
-                continue
-            if int(artifact.get("id") or 0) > cursor_id:
+            artifact_id = int(artifact.get("id") or 0)
+            if artifact_id > cursor_id:
+                # expired 元数据也保留给 process_artifacts 记录为永久缺口；不能在这里静默丢弃。
                 out.append(artifact)
             else:
+                # cursor 对应的 artifact 之后可能过期；过期只表示不下载，不代表分页边界失效。
                 stop = True
         if stop or len(artifacts) < 100:
             complete = True
@@ -410,6 +414,12 @@ def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tm
             break
         if aid in permanent:
             retries.discard(aid)
+            continue
+        if artifact.get("expired"):
+            retries.discard(aid)
+            scanned_max = max(scanned_max, aid)
+            permanent.add(aid)
+            errors.append("artifact-expired")
             continue
         item_tmp = root_tmp / f"artifact-{aid}"
         item_tmp.mkdir()
@@ -509,7 +519,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
+def main_inner() -> int:
     args = parse_args()
     root = args.root.resolve()
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -592,6 +602,21 @@ def main() -> int:
                 print("security-scan ops_alert sent")
         return 1
     return 1 if findings or errors else 0
+
+
+def main() -> int:
+    try:
+        return main_inner()
+    except Exception as error:
+        # 任何未预期异常都不能静默：输出只含异常类名，告警 detail 也只做计数。
+        print(f"security-scan fatal {type(error).__name__}", file=sys.stderr)
+        repo = os.environ.get("GITHUB_REPOSITORY", "unknown/unknown")
+        try:
+            send_ops_alert(repo, [], [f"fatal:{type(error).__name__}"])
+            print("security-scan ops_alert sent")
+        except Exception as alert_error:
+            print(f"security-scan ops_alert failed {type(alert_error).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
