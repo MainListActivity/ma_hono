@@ -21,17 +21,28 @@ export function formatReport(rows, since, until) {
     const hour = hourTs > 0 ? new Date(hourTs).toISOString().replace(".000Z", "Z") : "(unknown)";
     const n = count(row.requests);
     total += n;
-    routes.set(route, (routes.get(route) ?? 0) + n);
+    const err4xx = count(row.err4xx);
+    const err5xx = count(row.err5xx);
+    const routeRow = routes.get(route) ?? { requests: 0, err4xx: 0, err5xx: 0 };
+    routeRow.requests += n;
+    routeRow.err4xx += err4xx;
+    routeRow.err5xx += err5xx;
+    routes.set(route, routeRow);
     const hourRow = hours.get(hour) ?? { total: 0, routes: new Map() };
     hourRow.total += n;
-    hourRow.routes.set(route, (hourRow.routes.get(route) ?? 0) + n);
+    const hourlyRoute = hourRow.routes.get(route) ?? { requests: 0, err4xx: 0, err5xx: 0 };
+    hourlyRoute.requests += n;
+    hourlyRoute.err4xx += err4xx;
+    hourlyRoute.err5xx += err5xx;
+    hourRow.routes.set(route, hourlyRoute);
     hours.set(hour, hourRow);
   }
+  const statusSuffix = (row) => `${row.err4xx ? ` err4xx=${row.err4xx}` : ""}${row.err5xx ? ` err5xx=${row.err5xx}` : ""}`;
   const lines = [`window=${since}/${until}`, `total_worker_requests=${total}`, "route_totals:"];
-  for (const [route, n] of [...routes].sort((a, b) => b[1] - a[1])) lines.push(`  ${route}: requests=${n}`);
+  for (const [route, row] of [...routes].sort((a, b) => b[1].requests - a[1].requests)) lines.push(`  ${route}: requests=${row.requests}${statusSuffix(row)}`);
   lines.push("hourly:");
   for (const [hour, row] of [...hours].sort(([a], [b]) => a.localeCompare(b))) {
-    const parts = [...row.routes].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([route, n]) => `${route}=${n}`).join(" ");
+    const parts = [...row.routes].sort((a, b) => b[1].requests - a[1].requests).slice(0, 15).map(([route, routeRow]) => `${route}=${routeRow.requests}${statusSuffix(routeRow).replaceAll(" ", "/")}`).join(" ");
     lines.push(`  ${hour} total=${row.total}${parts ? ` ${parts}` : ""}`);
   }
   return `${lines.join("\n")}\n`;
@@ -71,6 +82,50 @@ function httpKey(dimensions) {
   const source = dimensions?.requestSource || "(unknown-source)";
   const ua = normalizeUserAgent(dimensions?.userAgent);
   return `${method} ${host}${path} status=${status} cache=${cache} source=${source} ua=${ua}`;
+}
+
+function hourFromIsoPrefix(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}$/u.test(value) ? `${value}:00:00Z` : "(unknown)";
+}
+
+function clientEventKey(row) {
+  const client = row.client_id || "(unknown-client)";
+  const resource = row.resource || "(default-resource)";
+  const kind = row.grant_kind || row.event_kind || "event";
+  return `${kind} client=${client} resource=${resource}`;
+}
+
+export function formatClientEventsReport(rows, since, until, { title, totalLabel, countLabel }) {
+  const keys = new Map();
+  const hours = new Map();
+  let total = 0;
+  for (const row of rows) {
+    const hour = hourFromIsoPrefix(row.hour_key);
+    const key = clientEventKey(row);
+    const n = count(row.events);
+    total += n;
+    keys.set(key, (keys.get(key) ?? 0) + n);
+    const hourRow = hours.get(hour) ?? { total: 0, keys: new Map() };
+    hourRow.total += n;
+    hourRow.keys.set(key, (hourRow.keys.get(key) ?? 0) + n);
+    hours.set(hour, hourRow);
+  }
+  const lines = [`window=${since}/${until}`, `${totalLabel}=${total}`, `${title}:`];
+  for (const [key, n] of [...keys].sort((a, b) => b[1] - a[1]).slice(0, 80)) lines.push(`  ${key}: ${countLabel}=${n}`);
+  lines.push("hourly:");
+  for (const [hour, row] of [...hours].sort(([a], [b]) => a.localeCompare(b))) {
+    const parts = [...row.keys].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([key, n]) => `${key}=${n}`).join(" ");
+    lines.push(`  ${hour} total=${row.total}${parts ? ` ${parts}` : ""}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatClientRegistryReport(rows) {
+  const lines = [`total_clients=${rows.length}`, "clients:"];
+  for (const row of rows) {
+    lines.push(`  client=${row.client_id} name=${row.client_name || "(unnamed)"} type=${row.application_type || "(unknown)"} auth=${row.token_endpoint_auth_method || "(unknown)"} grants=${row.grant_types || "[]"}`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 export function formatHttpRequestsReport(rows, since, until) {
@@ -177,6 +232,16 @@ export async function queryMaAuthEdgeRequests({ account, token, since, until, ho
   return rows;
 }
 
+async function d1Query(account, token, databaseId, sql, params = []) {
+  const payload = await cloudflareJson(`${API_BASE}/accounts/${account}/d1/database/${databaseId}/query`, token, {
+    method: "POST",
+    body: JSON.stringify({ sql, params }),
+  });
+  const rows = payload.result?.[0]?.results;
+  if (!Array.isArray(rows)) throw new Error(`D1 查询响应为空：${sql.slice(0, 80)}`);
+  return rows;
+}
+
 async function main() {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   const token = process.env.CLOUDFLARE_API_TOKEN;
@@ -189,21 +254,67 @@ async function main() {
   const start = new Date(end.getTime() - 48 * 3600_000);
   const since = start.toISOString().replace(".000Z", "Z");
   const until = end.toISOString().replace(".000Z", "Z");
-  const payload = await cloudflareJson(`${API_BASE}/accounts/${account}/d1/database/${database.uuid}/query`, token, {
-    method: "POST",
-    body: JSON.stringify({
-      sql: `SELECT minute_ts - (minute_ts % 3600000) AS hour_ts, route, method,
+  const rows = await d1Query(account, token, database.uuid, `SELECT minute_ts - (minute_ts % 3600000) AS hour_ts, route, method,
               SUM(count) AS requests, SUM(err4xx) AS err4xx, SUM(err5xx) AS err5xx
             FROM request_metrics_minute
-            WHERE minute_ts >= ${start.getTime()} AND minute_ts < ${end.getTime()}
+            WHERE minute_ts >= ? AND minute_ts < ?
             GROUP BY hour_ts, route, method
-            ORDER BY hour_ts ASC, requests DESC`
-    }),
-  });
-  const rows = payload.result?.[0]?.results;
-  if (!Array.isArray(rows)) throw new Error("D1 request_metrics_minute 响应为空");
+            ORDER BY hour_ts ASC, requests DESC`, [start.getTime(), end.getTime()]);
   process.stdout.write("== ma-auth Worker executed routes (D1) ==\n");
   process.stdout.write(formatReport(rows, since, until));
+
+  const isoSince = start.toISOString();
+  const isoUntil = end.toISOString();
+  const refreshRows = await d1Query(account, token, database.uuid, `SELECT strftime('%Y-%m-%dT%H', created_at) AS hour_key, client_id,
+              COALESCE(resource, '') AS resource,
+              CASE WHEN remote_grant_id IS NULL THEN 'refresh-token-issued' ELSE 'remote-refresh-token-issued' END AS grant_kind,
+              COUNT(*) AS events
+            FROM refresh_tokens
+            WHERE created_at >= ? AND created_at < ?
+            GROUP BY hour_key, client_id, resource, grant_kind
+            ORDER BY hour_key ASC, events DESC`, [isoSince, isoUntil]);
+  process.stdout.write("\n== refresh token issuance by client/resource (D1; includes rotations and first issuance) ==\n");
+  process.stdout.write(formatClientEventsReport(refreshRows, since, until, {
+    title: "refresh_token_issue_totals",
+    totalLabel: "total_refresh_tokens_issued",
+    countLabel: "issued",
+  }));
+
+  const codeRows = await d1Query(account, token, database.uuid, `SELECT strftime('%Y-%m-%dT%H', consumed_at) AS hour_key, client_id,
+              COALESCE(resource, '') AS resource,
+              'authorization-code-consumed' AS event_kind,
+              COUNT(*) AS events
+            FROM authorization_codes
+            WHERE consumed_at IS NOT NULL AND consumed_at >= ? AND consumed_at < ?
+            GROUP BY hour_key, client_id, resource
+            ORDER BY hour_key ASC, events DESC`, [isoSince, isoUntil]);
+  process.stdout.write("\n== authorization code consumption by client/resource (D1; browser login and silent renewal) ==\n");
+  process.stdout.write(formatClientEventsReport(codeRows, since, until, {
+    title: "authorization_code_consumption_totals",
+    totalLabel: "total_authorization_codes_consumed",
+    countLabel: "consumed",
+  }));
+
+  const remoteGrantRows = await d1Query(account, token, database.uuid, `SELECT strftime('%Y-%m-%dT%H', code_consumed_at) AS hour_key, client_id,
+              '' AS resource,
+              'remote-grant-code-consumed' AS event_kind,
+              COUNT(*) AS events
+            FROM remote_grants
+            WHERE code_consumed_at IS NOT NULL AND code_consumed_at >= ? AND code_consumed_at < ?
+            GROUP BY hour_key, client_id
+            ORDER BY hour_key ASC, events DESC`, [isoSince, isoUntil]);
+  process.stdout.write("\n== remote grant first redemption by client (D1) ==\n");
+  process.stdout.write(formatClientEventsReport(remoteGrantRows, since, until, {
+    title: "remote_grant_redemption_totals",
+    totalLabel: "total_remote_grants_redeemed",
+    countLabel: "redeemed",
+  }));
+
+  const clientRows = await d1Query(account, token, database.uuid, `SELECT client_id, client_name, application_type, token_endpoint_auth_method, grant_types
+            FROM oidc_clients
+            ORDER BY client_id ASC`);
+  process.stdout.write("\n== registered OAuth clients (metadata only; no secrets) ==\n");
+  process.stdout.write(formatClientRegistryReport(clientRows));
 
   const hosts = (process.env.MA_AUTH_HTTP_HOSTS ?? DEFAULT_MA_HOSTS.join(",")).split(",").map((host) => host.trim()).filter(Boolean);
   process.stdout.write("\n== ma-auth edge requests by host/path/status/cache/UA (Cloudflare GraphQL) ==\n");
