@@ -14,5 +14,9 @@ fi
 cd "$(dirname "$0")/.."
 out="$(mktemp)"
 trap 'rm -f "${out}"' EXIT
-"${BIN}" scan --lockfile=pnpm-lock.yaml --config=osv-scanner.toml --format=json > "${out}" 2>/dev/null || true
+if [ -f osv-scanner.toml ]; then
+  "${BIN}" scan --lockfile=pnpm-lock.yaml --config=osv-scanner.toml --format=json > "${out}" 2>/dev/null || true
+else
+  "${BIN}" scan --lockfile=pnpm-lock.yaml --format=json > "${out}" 2>/dev/null || true
+fi
 python3 scripts/check-dependency-vulns.py "${out}"
