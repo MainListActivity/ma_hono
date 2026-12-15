@@ -351,7 +351,14 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
         return [], [f"run-list:{error}"], section
     by_id = {int(run.get("id") or 0): run for run in runs}
     for rid in sorted(retries):
-        by_id.setdefault(rid, {"id": rid, "head_sha": "unknown", "status": "completed", "conclusion": "unknown"})
+        if rid in by_id:
+            continue
+        # retry id 可能已经被更高 id 的 cursor 越过；按 run id 重新取实时元数据。
+        # 不能用合成 completed 元数据，否则进行中的 run 会被部分日志误判为已扫。
+        try:
+            by_id[rid] = api_json(token, f"{API}/repos/{repo}/actions/runs/{rid}")
+        except ScanError as error:
+            errors.append(f"run-metadata:{error}")
     # 先把这个窗口全部放入 retry，成功后才移除：受控超时/中断不会越过 cursor 丢扫。
     retries.update(by_id)
     scanned_max = cursor
@@ -457,6 +464,11 @@ def run_dependency_gate(command: str, cwd: Path) -> str | None:
         return "dependency-gate-timeout"
     if proc.returncode == 0:
         return None
+    # 依赖门禁脚本只输出漏洞 id/包名/CVSS；保留该 stdout 让告警可执行。
+    # stderr 不转发，避免把下载/运行时噪声或环境细节带进公开 Actions 日志。
+    stdout = proc.stdout.decode("utf-8", "replace").strip()
+    if stdout:
+        print(stdout[-4000:])
     return f"dependency-gate-exit-{proc.returncode}"
 
 
