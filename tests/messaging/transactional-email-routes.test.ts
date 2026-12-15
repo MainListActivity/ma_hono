@@ -10,6 +10,40 @@ import { createAccountEmailSignup } from "../../src/domain/messaging/account-ema
 import { provisionUser } from "../../src/domain/users/provision-user";
 import { readMailAlertConfig, drainMailAlerts } from "../../src/domain/transactional-email/company-alert";
 
+it("resend requires a same-tenant session and rate-limits its own account and IP", async () => {
+  const tenant = { id: "tenant", slug: "ck" };
+  const account = { tenantId: tenant.id, userId: "user" };
+  const email = "owner@example.test";
+  const users = new MemoryUserRepository({ users: [{
+    id: account.userId, tenantId: account.tenantId, email, emailVerified: false, username: null,
+    displayName: "Owner", status: "active", createdAt: "0", updatedAt: "0"
+  }] });
+  const allowRequest = vi.fn(async () => false);
+  const send = vi.fn(async () => "sent" as const);
+  const host = "auth.example.test", origin = "https://" + host;
+  const ip = "192.0.2.1";
+  const app = new Hono();
+  let session: typeof account | null = null;
+  mountTransactionalEmailRoutes(app, {
+    mode: "live", tenants: new Set([tenant.slug]), db: {} as D1Database, transport: { send, allowRequest }
+  }, host, users, async () => tenant, () => session);
+  const post = (body: object) => app.request(origin + "/t/ck/email/verification/resend", {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    body: JSON.stringify(body)
+  });
+  expect((await post({})).status).toBe(401);
+  session = { ...account, tenantId: "other" };
+  expect((await post({})).status).toBe(401);
+  session = account;
+  expect((await post({ email: "different@example.test" })).status).toBe(400);
+  expect(allowRequest).not.toHaveBeenCalled();
+  const limited = await post({});
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toEqual({ error: "rate_limited" });
+  expect(allowRequest).toHaveBeenCalledExactlyOnceWith(email, ip, account);
+  expect(send).not.toHaveBeenCalled();
+});
+
 it("D63 routes stay neutral, bind POST to origin, and GET does not consume", async () => {
   const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
   try {
