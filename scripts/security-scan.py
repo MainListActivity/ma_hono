@@ -277,6 +277,7 @@ def scan_zip(gitleaks: str, zip_path: Path, fallback_commit: str, work: Path) ->
 
 def list_new_runs(token: str, repo: str, cursor_id: int) -> list[dict]:
     out = []
+    complete = False
     for page in range(1, 11):
         query = urllib.parse.urlencode({"per_page": 100, "page": page})
         payload = api_json(token, f"{API}/repos/{repo}/actions/runs?{query}")
@@ -288,12 +289,16 @@ def list_new_runs(token: str, repo: str, cursor_id: int) -> list[dict]:
             else:
                 stop = True
         if stop or len(runs) < 100:
+            complete = True
             break
+    if not complete:
+        raise ScanError("run-cursor-not-reached")
     return sorted(out, key=lambda item: int(item.get("id") or 0))
 
 
 def list_new_artifacts(token: str, repo: str, cursor_id: int) -> list[dict]:
     out = []
+    complete = False
     for page in range(1, 21):
         query = urllib.parse.urlencode({"per_page": 100, "page": page})
         payload = api_json(token, f"{API}/repos/{repo}/actions/artifacts?{query}")
@@ -307,7 +312,10 @@ def list_new_artifacts(token: str, repo: str, cursor_id: int) -> list[dict]:
             else:
                 stop = True
         if stop or len(artifacts) < 100:
+            complete = True
             break
+    if not complete:
+        raise ScanError("artifact-cursor-not-reached")
     # 先扫最快过期的，避免短 retention artifact 在扫描前消失。
     return sorted(out, key=lambda item: (str(item.get("expires_at") or "9999"), int(item.get("id") or 0)))
 
