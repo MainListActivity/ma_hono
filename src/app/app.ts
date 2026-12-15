@@ -773,12 +773,10 @@ export const createApp = (options: AppOptions) => {
   const accessTokenRevocationRepository =
     options.accessTokenRevocationRepository ?? new EmptyAccessTokenRevocationRepository();
   const oidcHost = options.oidcHost;
-  if (options.transactionalEmail) {
-    mountTransactionalEmailRoutes(app, options.transactionalEmail, options.authDomain, userRepository, async (slug) => {
-      const resolved = await resolveIssuerContextBySlug({ slug, oidcHost, tenantRepository });
-      return resolved?.tenant ?? null;
-    }, authorizeSessionResolver);
-  }
+  mountTransactionalEmailRoutes(app, options.transactionalEmail, options.authDomain, userRepository, async (slug) => {
+    const resolved = await resolveIssuerContextBySlug({ slug, oidcHost, tenantRepository });
+    return resolved?.tenant ?? null;
+  }, authorizeSessionResolver);
   const mcpRegistrationBuckets = new Map<string, { windowStartedAt: number; count: number }>();
 
 
@@ -4208,8 +4206,8 @@ export const createApp = (options: AppOptions) => {
       const ip = connectingIp(context);
       await backgroundEmailWork(context, async () => {
         if (!email || !(await transactionalEmail.transport.allowRequest(email, ip))) return;
-        await createAccountEmailSignup(transactionalEmail.db, { tenantId: issuerContext.tenant.id, email, username });
-        await deliverAccountEmail(transactionalEmail, authDomain, issuerContext.tenant, email, "verify");
+        if (!await createAccountEmailSignup(transactionalEmail.db, { tenantId: issuerContext.tenant.id, email, username })) return;
+        await deliverAccountEmail(transactionalEmail, authDomain, issuerContext.tenant, email, "verify", true);
       });
       context.header("Cache-Control", "no-store");
       return context.json({ accepted: true }, 202);

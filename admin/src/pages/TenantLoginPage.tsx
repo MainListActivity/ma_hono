@@ -3,8 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import {
   type ChallengeInfo,
-  type EmailRequestKind,
-  requestAccountEmail,
+  requestPasswordReset,
   consumeMagicLink,
   finishPasskeyEnrollment,
   finishPasskeyLogin,
@@ -38,6 +37,7 @@ import {
 import { localeFromUiLocales, type UiLocale } from "../../../src/lib/ui-locale";
 import { tenantBrandCopy, tenantLoginCopy } from "./tenant-login-copy";
 import { isEmbedded, useEmbedReporter } from "../embed";
+import { AccountEmailForm } from "../components/auth/AccountEmailForm";
 
 const LoginCopyContext = createContext(tenantLoginCopy.zh);
 
@@ -143,55 +143,15 @@ function MethodTabs({
 
 // ─── Sub-forms ─────────────────────────────────────────────────────────────────
 
-function AccountEmailForm({ tenantSlug, kind, onBack }: {
-  tenantSlug: string; kind: EmailRequestKind; onBack: () => void;
-}) {
-  const copy = useContext(LoginCopyContext);
-  const [email, setEmail] = useState("");
-  const [status, setStatus] = useState<"idle" | "busy" | "done" | "error">("idle");
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (status === "busy" || status === "done") return;
-    setStatus("busy");
-    try {
-      await requestAccountEmail(tenantSlug, kind, email.trim());
-      setEmail("");
-      setStatus("done");
-    } catch {
-      setStatus("error");
-    }
-  };
-  return (
-    <form onSubmit={submit}>
-      <h2>{kind === "password/request" ? copy.resetPassword : copy.resendVerification}</h2>
-      {status === "done" ? <p role="status">{copy.emailAccepted}</p> : <>
-        {status === "error" && <ErrorBanner message={copy.networkError} />}
-        <FieldLabel htmlFor="account-email">{copy.emailAddress}</FieldLabel>
-        <div style={{ ...fieldWrapStyle, marginBottom: "16px" }}>
-          <span style={iconSpanStyle}><MailIcon /></span>
-          <input id="account-email" type="email" required autoComplete="email" style={inputStyle}
-            value={email} onChange={event => setEmail(event.target.value)} />
-        </div>
-        <button type="submit" style={primaryButtonStyle(status === "busy")} disabled={status === "busy"}>
-          {status === "busy" ? copy.sending : copy.sendEmail}
-        </button>
-      </>}
-      <button type="button" onClick={onBack} style={linkStyle}>{copy.backToSignIn}</button>
-    </form>
-  );
-}
-
 function RegisterForm({
   tenantSlug,
   loginChallenge,
   onBackToSignIn,
-  onResend,
   transactionalEmailAvailable
 }: {
   tenantSlug: string;
   loginChallenge: string;
   onBackToSignIn: () => void;
-  onResend?: () => void;
   transactionalEmailAvailable: boolean;
 }) {
   const copy = useContext(LoginCopyContext);
@@ -244,7 +204,6 @@ function RegisterForm({
   if (accepted) return (
     <section>
       <p role="status">{copy.emailAccepted}</p>
-      {onResend && <p><button type="button" onClick={onResend} style={linkStyle}>{copy.resendVerification}</button></p>}
       <button type="button" onClick={onBackToSignIn} style={linkStyle}>{copy.backToSignIn}</button>
     </section>
   );
@@ -306,7 +265,7 @@ function PasswordForm({
   onPasskeyOffer: (redirectUri: string) => void;
 }) {
   const copy = useContext(LoginCopyContext);
-  const [emailKind, setEmailKind] = useState<EmailRequestKind | null>(null);
+  const [showReset, setShowReset] = useState(false);
   const [showRegister, setShowRegister] = useState(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -353,8 +312,10 @@ function PasswordForm({
     }
   };
 
-  if (transactionalEmailAvailable && emailKind) {
-    return <AccountEmailForm tenantSlug={tenantSlug} kind={emailKind} onBack={() => setEmailKind(null)} />;
+  if (transactionalEmailAvailable && showReset) {
+    return <AccountEmailForm title={copy.resetPassword} copy={copy}
+      requestEmail={async email => { await requestPasswordReset(tenantSlug, email); return null; }}
+      footer={<button type="button" onClick={() => setShowReset(false)} style={linkStyle}>{copy.backToSignIn}</button>} />;
   }
   if (showRegister) {
     return (
@@ -362,7 +323,6 @@ function PasswordForm({
         transactionalEmailAvailable={transactionalEmailAvailable}
         tenantSlug={tenantSlug}
         loginChallenge={loginChallenge}
-        onResend={transactionalEmailAvailable ? () => { setShowRegister(false); setEmailKind("verification/resend"); } : undefined}
         onBackToSignIn={() => setShowRegister(false)}
       />
     );
@@ -383,7 +343,7 @@ function PasswordForm({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "7px" }}>
         <label htmlFor="tlf-password-login" style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)" }}>{copy.password}</label>
         {transactionalEmailAvailable ? (
-          <button type="button" onClick={() => setEmailKind("password/request")} style={linkStyle}>{copy.forgotPassword}</button>
+          <button type="button" onClick={() => setShowReset(true)} style={linkStyle}>{copy.forgotPassword}</button>
         ) : <a href="#" style={linkStyle as React.CSSProperties}>{copy.forgotPassword}</a>}
       </div>
       <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
@@ -398,9 +358,6 @@ function PasswordForm({
       <button type="submit" disabled={loading} style={primaryButtonStyle(loading)} onMouseEnter={hoverPrimary} onMouseLeave={unhoverPrimary}>
         {loading ? copy.signingIn : copy.signIn}
       </button>
-      {transactionalEmailAvailable && <p style={{ textAlign: "center" }}>
-        <button type="button" onClick={() => setEmailKind("verification/resend")} style={linkStyle}>{copy.resendVerification}</button>
-      </p>}
       {allowRegistration && (
         <div style={{ textAlign: "center", marginTop: "16px", fontSize: "12.5px", color: "var(--text-muted)" }}>
           {copy.noAccount}{" "}

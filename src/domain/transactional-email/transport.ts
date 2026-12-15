@@ -45,11 +45,12 @@ export function createTransactionalMailTransport(
     catch { /* Accounting is best-effort; do not alter delivery, retry, or log. */ }
   }
   return {
-    async allowRequest(email: string, ip: string): Promise<boolean> {
+    async allowRequest(email: string, ip: string, account?: { tenantId: string; userId: string }): Promise<boolean> {
       if (!email || email.length>254 || !ip || ip.length>80) return false;
       try {
         const t = Math.floor(now()/1000), since=t-3600;
-        const [recipient,origin] = await Promise.all([digest("recipient:"+email.trim().toLowerCase()),digest("origin:"+ip)]);
+        const rateKey = account ? "account:" + JSON.stringify([account.tenantId, account.userId]) : "recipient:" + email.trim().toLowerCase();
+        const [recipient,origin] = await Promise.all([digest(rateKey),digest("origin:"+ip)]);
         const [,res] = await env.DB.batch([
           env.DB.prepare("DELETE FROM transactional_email_attempt WHERE ts<=?").bind(since),
           env.DB.prepare(`INSERT INTO transactional_email_attempt(ts,recipient,origin)

@@ -4,11 +4,45 @@ import { Hono } from "hono";
 import { readFile, readdir } from "node:fs/promises";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 import { expect, it, vi } from "vitest";
-import { emailActionUrl, mountTransactionalEmailRoutes } from "../../src/app/transactional-email";
+import { deliverAccountEmail, emailActionUrl, mountTransactionalEmailRoutes } from "../../src/app/transactional-email";
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { createAccountEmailSignup } from "../../src/domain/messaging/account-email";
 import { provisionUser } from "../../src/domain/users/provision-user";
 import { readMailAlertConfig, drainMailAlerts } from "../../src/domain/transactional-email/company-alert";
+
+it("resend requires a same-tenant session and rate-limits its own account and IP", async () => {
+  const tenant = { id: "tenant", slug: "ck" };
+  const account = { tenantId: tenant.id, userId: "user" };
+  const email = "owner@example.test";
+  const users = new MemoryUserRepository({ users: [{
+    id: account.userId, tenantId: account.tenantId, email, emailVerified: false, username: null,
+    displayName: "Owner", status: "active", createdAt: "0", updatedAt: "0"
+  }] });
+  const allowRequest = vi.fn(async () => false);
+  const send = vi.fn(async () => "sent" as const);
+  const host = "auth.example.test", origin = "https://" + host;
+  const ip = "192.0.2.1";
+  const app = new Hono();
+  let session: typeof account | null = null;
+  mountTransactionalEmailRoutes(app, {
+    mode: "live", tenants: new Set([tenant.slug]), db: {} as D1Database, transport: { send, allowRequest }
+  }, host, users, async () => tenant, () => session);
+  const post = (body: object) => app.request(origin + "/t/ck/email/verification/resend", {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    body: JSON.stringify(body)
+  });
+  expect((await post({})).status).toBe(401);
+  session = { ...account, tenantId: "other" };
+  expect((await post({})).status).toBe(401);
+  session = account;
+  expect((await post({ email: "different@example.test" })).status).toBe(400);
+  expect(allowRequest).not.toHaveBeenCalled();
+  const limited = await post({});
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toEqual({ error: "rate_limited" });
+  expect(allowRequest).toHaveBeenCalledExactlyOnceWith(email, ip, account);
+  expect(send).not.toHaveBeenCalled();
+});
 
 it("D63 routes stay neutral, bind POST to origin, and GET does not consume", async () => {
   const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
@@ -33,20 +67,22 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
     for (const path of ["verification/resend", "password/request", "action/verify", "action/reset", "action/invite"]) {
       const url = origin + "/t/company/email/" + path;
       expect((await app.request(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "known@example.test" }) })).status).toBe(404);
+        body: JSON.stringify({ email: "known@example.test" }) })).status).toBe(path === "verification/resend" ? 503 : 404);
       if (path.startsWith("action/")) expect((await app.request(url)).status).toBe(404);
     }
     expect(allowRequest).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
-    await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"});
+    expect(await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"})).toBe(true);
+    expect(await createAccountEmailSignup(db, {tenantId: tenant.id, email: "known@example.test"})).toBe(false);
     const post = (route: string, body: unknown, caller = origin) => app.request(base + route, {
       method: "POST", headers: { Origin: caller, "Content-Type": "application/json" }, body: JSON.stringify(body)
     });
     const known = await post("verification/resend", { email: "known@example.test" });
     const unknown = await post("verification/resend", { email: "unknown@example.test" });
-    expect([known.status, unknown.status]).toEqual([202,202]);
+    expect([known.status, unknown.status]).toEqual([401,401]);
     expect(await known.text()).toBe(await unknown.text());
-    expect(allowRequest).toHaveBeenCalledTimes(2);
+    expect(allowRequest).not.toHaveBeenCalled();
+    await deliverAccountEmail({ ...live, transport: { send, allowRequest } }, host, tenant, "known@example.test", "verify", true);
     expect(sent).toHaveLength(1);
     const verifyUrl = new URL(sent[0]!.url);
     const token = new URLSearchParams(verifyUrl.hash.slice(1)).get("token")!;

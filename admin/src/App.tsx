@@ -10,6 +10,7 @@ import AuthGuard from "./components/AuthGuard";
 
 // 管理后台页面按路由懒加载：租户登录首屏不需要为这些大页面付解析/编译成本
 const LoginPage = lazy(() => import("./pages/LoginPage"));
+const VerificationResendPage = lazy(() => import("./pages/VerificationResendPage"));
 const TenantsPage = lazy(() => import("./pages/TenantsPage"));
 const TenantUsersPage = lazy(() => import("./pages/TenantUsersPage"));
 const TenantClientsPage = lazy(() => import("./pages/TenantClientsPage"));
@@ -46,6 +47,7 @@ export default function App() {
         <Routes>
           <Route path="/login" element={<Suspense fallback={null}><LoginPage /></Suspense>} />
           <Route path="/login/:tenant" element={<TenantLoginPage />} />
+          <Route path="/email/verification/resend/:tenant" element={<Suspense fallback={null}><VerificationResendPage /></Suspense>} />
           <Route element={<AuthGuard />}>
             <Route path="/tenants" element={<Suspense fallback={null}><TenantsPage /></Suspense>} />
             <Route path="/tenants/:tenantId/users" element={<Suspense fallback={null}><TenantUsersPage /></Suspense>} />

@@ -1,10 +1,12 @@
 import { mailFixture as env } from "./mail-policy-fixture";
 import { createHmac } from "node:crypto";
+import { drizzle } from "drizzle-orm/d1";
 import { readdir, readFile } from "node:fs/promises";
 import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
+import { D1UserRepository } from "../../src/adapters/db/drizzle/runtime";
 import { resolveMailOptions } from "../../src/app/mail-policy";
 import { mountTransactionalEmailRoutes } from "../../src/app/transactional-email";
 import { createAccountEmailSignup, issueAccountEmailAction } from "../../src/domain/messaging/account-email";
@@ -53,9 +55,10 @@ it("explicit live shutdown leaves only a bounded redemption window, without send
   for (const kind of ["verify", "reset", "invite"]) {
     expect((await app.request(origin + "/t/ck/email/action/" + kind)).status).toBe(200);
   }
-  for (const endpoint of ["verification/resend", "password/request"]) {
-    expect((await app.request(origin + "/t/ck/email/" + endpoint, { method: "POST" })).status).toBe(404);
-  }
+  expect((await app.request(origin + "/t/ck/email/password/request", { method: "POST" })).status).toBe(404);
+  const unavailable = await app.request(origin + "/t/ck/email/verification/resend");
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toEqual({ error: "email_service_unavailable" });
 });
 
 it("real D1: QA issues only for a pinned active subject and verifies once; signs the direct link", async () => {
@@ -77,21 +80,26 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     if (options.mode !== "qa") throw new Error("fixture misconfigured");
     const app = new Hono();
     let session: { userId: string; tenantId: string } | null = null;
-    mountTransactionalEmailRoutes(app, options, host, new MemoryUserRepository(),
+    mountTransactionalEmailRoutes(app, options, host, new D1UserRepository(drizzle(db)),
       async slug => slug === tenant.slug ? tenant : null, () => session);
     const post = (path: string, data: object, slug = "ck") => app.request(origin + "/t/" + slug + "/email/" + path, {
       method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(data)
     });
-    const resend = (address = email) => post("verification/resend", { email: address });
-    for (const forbidden of [null, { tenantId: "other", userId }, { tenantId, userId: "other" }]) {
+    const resend = (data = {}) => post("verification/resend", data);
+    for (const forbidden of [null, { tenantId: "other", userId }]) {
       session = forbidden;
-      expect(await (await resend()).json()).toEqual({ accepted: true });
+      expect((await resend()).status).toBe(401);
     }
+    const otherUserId = crypto.randomUUID();
+    await db.prepare(`INSERT INTO users(id,tenant_id,email,email_verified,display_name,status,created_at,updated_at,kind)
+      VALUES(?,?,?,0,'Not pilot','active','0','0','human')`).bind(otherUserId, tenantId, "outside@example.test").run();
+    session = { tenantId, userId: otherUserId };
+    expect((await resend()).status).toBe(503);
     session = { tenantId, userId };
     for (const address of ["other@example.test", email.toUpperCase(), email + " ", "d63-verify+more@qa.example.test"]) {
-      expect((await resend(address)).status).toBe(202);
+      expect((await resend({ email: address })).status).toBe(400);
     }
-    expect((await post("verification/resend", { email }, "other")).status).toBe(404);
+    expect((await post("verification/resend", {}, "other")).status).toBe(503);
     for (const path of ["password/request", "action/reset", "action/invite"]) {
       expect((await post(path, { email })).status).toBe(404);
     }
@@ -134,7 +142,65 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     expect((await verify(token)).status).toBe(200);
     expect((await verify(token)).status).toBe(400);
     expect(await db.prepare("SELECT email_verified FROM users WHERE id=?").bind(userId).first("email_verified")).toBe(1);
-    expect(await db.prepare("SELECT email_verified FROM users WHERE id<>?").bind(userId).first("email_verified")).toBe(0);
+    expect(await db.prepare("SELECT email_verified FROM users WHERE email='other@example.test'").first("email_verified")).toBe(0);
+  } finally { await platform.dispose(); }
+}, 60_000);
+
+it("real D1: live resends bind recipient to the session and enforce account and IP limits", async () => {
+  const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
+  const db = platform.env.DB;
+  try {
+    for (const name of (await readdir("drizzle/migrations")).filter(n => n.endsWith(".sql")).sort()) {
+      const sql = await readFile("drizzle/migrations/" + name, "utf8");
+      await db.batch(unstable_splitSqlQuery(sql).map(s => db.prepare(s)));
+    }
+    const app = new Hono();
+    const off = new Hono();
+    const users = new D1UserRepository(drizzle(db));
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+    const options = resolveMailOptions({ ...env, EMAIL_MODE: "live" }, db, root, undefined, fetcher, now);
+    const findTenant = async () => tenant;
+    await db.prepare("INSERT INTO tenants VALUES (?,?,?,'active','0','0')").bind(tenant.id, tenant.slug, "Fixture").run();
+    let session: { tenantId: string; userId: string } | null = null;
+    mountTransactionalEmailRoutes(app, options, host, users, findTenant, () => session);
+    mountTransactionalEmailRoutes(off, undefined, host, users, findTenant, () => session);
+    const url = origin + "/t/ck/email/verification/resend";
+    const post = (data: object, ip = "192.0.2.1", caller = origin, target = app) => target.request(url, {
+      method: "POST", headers: { Origin: caller, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+      body: JSON.stringify(data)
+    });
+    expect(await (await off.request(url)).json()).toEqual({ error: "email_service_unavailable" });
+    expect((await post({}, undefined, undefined, off)).status).toBe(503);
+    expect((await app.request(url)).status).toBe(401);
+    expect((await post({})).status).toBe(401);
+    expect((await post({}, undefined, "https://other.example.test")).status).toBe(400);
+    const account = async (index: number) => {
+      const userId = "user-" + index;
+      await db.batch([
+        db.prepare(`INSERT INTO users(id,tenant_id,email,email_verified,display_name,status,created_at,updated_at,kind)
+          VALUES(?,?,?,0,'Fixture','active','0','0','human')`).bind(userId, tenant.id, userId + "@example.test"),
+        db.prepare(`INSERT INTO user_password_credentials(id,tenant_id,user_id,password_hash,created_at,updated_at)
+          VALUES(?,?,?,'fixture','0','0')`).bind("password-" + index, tenant.id, userId)
+      ]);
+      return { tenantId: tenant.id, userId };
+    };
+    session = await account(0);
+    expect((await app.request(url)).status).toBe(200);
+    expect((await post({ email: "other@example.test" })).status).toBe(400);
+    expect(fetcher).not.toHaveBeenCalled();
+    for (let index = 0; index < 3; index++) expect((await post({})).status).toBe(202);
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).to).toEqual(["user-0@example.test"]);
+    await db.prepare("UPDATE users SET email='updated@example.test' WHERE id='user-0'").run();
+    expect((await post({}, "192.0.2.2")).status).toBe(429);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    for (let index = 1; index <= 12; index++) {
+      session = await account(index);
+      expect((await post({})).status).toBe(202);
+    }
+    session = await account(13);
+    expect((await post({})).status).toBe(429);
+    expect(fetcher).toHaveBeenCalledTimes(15);
+    expect((await post({}, "192.0.2.2")).status).toBe(202);
   } finally { await platform.dispose(); }
 }, 60_000);
 

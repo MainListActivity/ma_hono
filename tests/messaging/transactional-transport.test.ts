@@ -98,4 +98,13 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     expect(stored).not.toMatch(/example\.test|192\.0\.2/);
     f.advance(3600); expect(await f.service.allowRequest("a@example.test","192.0.2.1")).toBe(true);
   });
+  it("rolling account limit survives an email change and a different IP",async()=>{
+    const f=fixture();
+    const account={tenantId:"tenant",userId:"user"};
+    for(let i=0;i<3;i++)expect(await f.service.allowRequest("a@example.test","192.0.2.1",account)).toBe(true);
+    expect(await f.service.allowRequest("b@example.test","192.0.2.2",account)).toBe(false);
+    expect(await f.service.allowRequest("b@example.test","192.0.2.2",{...account,tenantId:"other"})).toBe(true);
+    f.advance(3600);
+    expect(await f.service.allowRequest("b@example.test","192.0.2.2",account)).toBe(true);
+  });
 });
