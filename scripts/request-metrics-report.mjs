@@ -123,7 +123,7 @@ export function formatClientEventsReport(rows, since, until, { title, totalLabel
 export function formatClientRegistryReport(rows) {
   const lines = [`total_clients=${rows.length}`, "clients:"];
   for (const row of rows) {
-    lines.push(`  client=${row.client_id} name=${row.client_name || "(unnamed)"} type=${row.application_type || "(unknown)"} auth=${row.token_endpoint_auth_method || "(unknown)"} grants=${row.grant_types || "[]"}`);
+    lines.push(`  client=${row.client_id} name=${row.client_name || "(unnamed)"} type=${row.application_type || "(unknown)"} auth=${row.token_endpoint_auth_method || "(unknown)"} audience=${row.access_token_audience || "(default-client-id)"} grants=${row.grant_types || "[]"}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -331,7 +331,7 @@ async function main() {
     countLabel: "events",
   }));
 
-  const clientRows = await d1Query(account, token, database.uuid, `SELECT client_id, client_name, application_type, token_endpoint_auth_method, grant_types
+  const clientRows = await d1Query(account, token, database.uuid, `SELECT client_id, client_name, application_type, token_endpoint_auth_method, grant_types, access_token_audience
             FROM oidc_clients
             ORDER BY client_id ASC`);
   process.stdout.write("\n== registered OAuth clients (metadata only; no secrets) ==\n");

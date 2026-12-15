@@ -58,10 +58,10 @@ describe("token and client attribution report", () => {
 
   it("prints client metadata without secrets", () => {
     const report = formatClientRegistryReport([
-      { client_id: "ck-web", client_name: "web", application_type: "web", token_endpoint_auth_method: "none", grant_types: '["authorization_code"]' }
+      { client_id: "ck-web", client_name: "web", application_type: "web", token_endpoint_auth_method: "none", access_token_audience: "https://l.example/api", grant_types: '["authorization_code"]' }
     ]);
 
-    expect(report).toContain("client=ck-web name=web type=web auth=none");
+    expect(report).toContain("client=ck-web name=web type=web auth=none audience=https://l.example/api");
     expect(report).not.toContain("secret_hash");
   });
 });
