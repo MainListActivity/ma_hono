@@ -43,6 +43,19 @@ describe("token and client attribution report", () => {
     expect(report).toContain("2026-12-14T15:00:00Z total=10");
   });
 
+  it("aggregates token audit events by client and event kind", () => {
+    const report = formatClientEventsReport([
+      { hour_key: "2026-12-14T15", client_id: "company-runner", resource: "", event_kind: "oidc.client_credentials.succeeded", events: 37 }
+    ], "2026-12-14T15:00:00Z", "2026-12-14T16:00:00Z", {
+      title: "token_endpoint_audit_totals",
+      totalLabel: "total_token_endpoint_audit_events",
+      countLabel: "events"
+    });
+
+    expect(report).toContain("total_token_endpoint_audit_events=37");
+    expect(report).toContain("oidc.client_credentials.succeeded client=company-runner resource=(default-resource): events=37");
+  });
+
   it("prints client metadata without secrets", () => {
     const report = formatClientRegistryReport([
       { client_id: "ck-web", client_name: "web", application_type: "web", token_endpoint_auth_method: "none", access_token_audience: "https://l.example/api", grant_types: '["authorization_code"]' }
