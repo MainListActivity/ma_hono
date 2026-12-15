@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error 报表脚本是 plain ESM，无独立类型声明
-import { formatHttpRequestsReport, formatReport, normalizeHttpPath } from "../../scripts/request-metrics-report.mjs";
+import { formatClientEventsReport, formatClientRegistryReport, formatHttpRequestsReport, formatReport, normalizeHttpPath } from "../../scripts/request-metrics-report.mjs";
 
 describe("request metrics report", () => {
   it("aggregates route and method by hour without query data", () => {
@@ -14,6 +14,42 @@ describe("request metrics report", () => {
     expect(report).toContain("total_worker_requests=30");
     expect(report).toContain("GET /t/:tenant/jwks.json: requests=23");
     expect(report).toContain("2026-12-14T02:00:00Z total=27 GET /t/:tenant/jwks.json=20 POST /t/:tenant/introspect=7");
+  });
+
+  it("keeps route status-class totals when present", () => {
+    const report = formatReport([
+      { hour_ts: Date.UTC(2026, 11, 14, 15), route: "/t/:tenant/token", method: "POST", requests: 42, err4xx: 2, err5xx: 1 }
+    ], "2026-12-14T15:00:00Z", "2026-12-14T16:00:00Z");
+
+    expect(report).toContain("POST /t/:tenant/token: requests=42 err4xx=2 err5xx=1");
+    expect(report).toContain("POST /t/:tenant/token=42/err4xx=2/err5xx=1");
+  });
+});
+
+describe("token and client attribution report", () => {
+  it("aggregates refresh issuance by hour client resource and grant kind", () => {
+    const report = formatClientEventsReport([
+      { hour_key: "2026-12-14T15", client_id: "ck-remote", resource: "https://auth.example/ops", grant_kind: "remote-refresh-token-issued", events: 8 },
+      { hour_key: "2026-12-14T15", client_id: "ck-web", resource: "", grant_kind: "refresh-token-issued", events: 2 }
+    ], "2026-12-14T15:00:00Z", "2026-12-14T16:00:00Z", {
+      title: "refresh_token_issue_totals",
+      totalLabel: "total_refresh_tokens_issued",
+      countLabel: "issued"
+    });
+
+    expect(report).toContain("total_refresh_tokens_issued=10");
+    expect(report).toContain("remote-refresh-token-issued client=ck-remote resource=https://auth.example/ops: issued=8");
+    expect(report).toContain("refresh-token-issued client=ck-web resource=(default-resource): issued=2");
+    expect(report).toContain("2026-12-14T15:00:00Z total=10");
+  });
+
+  it("prints client metadata without secrets", () => {
+    const report = formatClientRegistryReport([
+      { client_id: "ck-web", client_name: "web", application_type: "web", token_endpoint_auth_method: "none", grant_types: '["authorization_code"]' }
+    ]);
+
+    expect(report).toContain("client=ck-web name=web type=web auth=none");
+    expect(report).not.toContain("secret_hash");
   });
 });
 
