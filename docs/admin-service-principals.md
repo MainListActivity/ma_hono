@@ -118,6 +118,12 @@ curl -X POST https://o.maplayer.top/admin/tenants/<tenantId>/users \
 
 Successful `user.provisioned` / `user.provision.failed` audit events use `actorType=service_principal` and `actorId=<principal id>` (table id, not the token). Payloads never include the bearer, invitation token, or activation URL.
 
+### Invitation email with copy fallback
+
+`POST /admin/tenants/<tenantId>/users` and `POST /admin/tenants/<tenantId>/users/<userId>/reissue-activation` accept `"send_invitation": true` from either human admin sessions or service principals. The service principal gains no new activation-link capability: the same principal can already receive the manual `activation_url` without this flag.
+
+When live tenant mail is enabled, the IdP attempts the invitation email and returns `email_delivery` (`sent`, `suppressed`, or `failed`) plus a one-time `activation_url` for the inviter's copy fallback. When mail is disabled or rate-limited, the request fails before provisioning with `email_delivery_disabled` or `email_rate_limited`; callers may retry without `send_invitation` to use the manual-link path. Invitation lifetime stays the standard 24 hours in both paths. Audit payloads may record only the bounded delivery outcome, never the token or URL.
+
 Client, tenant, and key routes write the same actor fields for their audit events (for example `oidc.client.registered`, `oidc.client.updated`, `tenant.created`, `tenant.updated`, `signing_key.prepublished`、`signing_key.activated`).
 
 ## Notes

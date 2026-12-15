@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
@@ -26,7 +26,7 @@ interface MintResponse {
 
 const bootstrapHash = "1:AQEBAQEBAQEBAQEBAQEBAQ:-niO1HggQYX5120bMdQ1NLtflreXdKdYKUoUQe1oPdI";
 
-const createFixture = () => {
+const createFixture = (transactionalEmail?: Parameters<typeof createApp>[0]["transactionalEmail"]) => {
   const adminRepository = new MemoryAdminRepository({
     adminUsers: [{ email: "admin@example.test", id: "admin_1", status: "active" }]
   });
@@ -60,6 +60,7 @@ const createFixture = () => {
     authDomain: "auth.example.test",
     tenantRepository,
     userRepository,
+    ...(transactionalEmail ? { transactionalEmail } : {}),
     totpRepository: new MemoryTotpRepository(),
     mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
     totpEncryptionKey: new Uint8Array(32).fill(0)
@@ -188,6 +189,79 @@ describe("admin service principals", () => {
     expect(JSON.stringify(provisioned)).not.toContain(minted.token);
     expect(JSON.stringify(provisioned)).not.toContain(provisionBody.invitation_token);
     expect(JSON.stringify(provisioned)).not.toContain(provisionBody.activation_url);
+  });
+
+  it("lets a service principal use invitation email while keeping a copyable fallback on failure", async () => {
+    const send = vi.fn(async (_mail: { url: string }) => "failed" as const);
+    const allowRequest = vi.fn(async () => true);
+    const { app, auditRepository, userRepository } = createFixture({
+      mode: "live",
+      tenants: new Set(["ck"]),
+      db: {} as D1Database,
+      transport: { send, allowRequest }
+    });
+    const sessionToken = await loginAsAdmin(app);
+    const principal = await mintPrincipal(app, sessionToken);
+    const endpoint = "https://idp.example.test/admin/tenants/tenant_ck/users";
+    const post = (path: string, body: object) => app.request(`${endpoint}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const tokenFrom = (url: string) => {
+      const token = new URL(url).searchParams.get("token");
+      expect(token).toBeTypeOf("string");
+      return token as string;
+    };
+    const activate = (token: string) => app.request("https://idp.example.test/activate-account", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ invitation_token: token, email: "mail-fallback@example.test", password: "CorrectHorseBatteryStaple!42" })
+    });
+
+    const provisioned = await post("", {
+      email: "mail-fallback@example.test",
+      display_name: "Mail Fallback",
+      send_invitation: true
+    });
+    expect(provisioned.status).toBe(201);
+    const provisionBody = await provisioned.json() as {
+      user: { id: string; email: string };
+      user_id: string;
+      email_delivery: string;
+      activation_url: string;
+    };
+    expect(provisionBody).toMatchObject({
+      email_delivery: "failed",
+      user: { email: "mail-fallback@example.test" },
+      user_id: provisionBody.user.id
+    });
+    expect(provisionBody.activation_url).toContain("/activate-account");
+    expect(provisionBody).not.toHaveProperty("invitation_token");
+    const invitation = userRepository.listInvitations().find((row) => row.userId === provisionBody.user.id);
+    expect(invitation).toBeDefined();
+    expect(Date.parse(invitation?.expiresAt ?? "") - Date.parse(invitation?.createdAt ?? "")).toBe(24 * 60 * 60 * 1000);
+    expect(send).toHaveBeenCalledTimes(1);
+    const mailedUrl = String(send.mock.calls[0]?.[0].url);
+    expect(mailedUrl).toContain("https://auth.example.test/api/t/ck/email/action/invite#token=");
+    expect(mailedUrl).toContain(`user=${provisionBody.user.id}`);
+
+    const firstToken = tokenFrom(provisionBody.activation_url);
+    const reissued = await post(`/${provisionBody.user.id}/reissue-activation`, { send_invitation: true });
+    expect(reissued.status).toBe(200);
+    const reissueBody = await reissued.json() as { email_delivery: string; activation_url: string; user: { id: string } };
+    expect(reissueBody).toMatchObject({ email_delivery: "failed", user: { id: provisionBody.user.id } });
+    const secondToken = tokenFrom(reissueBody.activation_url);
+    expect(secondToken).not.toBe(firstToken);
+    expect((await activate(firstToken)).status).toBe(400);
+    expect((await activate(secondToken)).status).toBe(200);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(allowRequest).toHaveBeenCalled();
+
+    const serializedAudit = JSON.stringify(auditRepository.listEvents());
+    expect(serializedAudit).not.toContain(firstToken);
+    expect(serializedAudit).not.toContain(secondToken);
+    expect(serializedAudit).not.toContain("activation_url");
   });
 
   it.each(["lowercase", "uppercase"])("cancels only a pending user bound to the original %s provision proof", async (format) => {
