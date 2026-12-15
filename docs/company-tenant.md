@@ -265,13 +265,9 @@ curl -X PATCH "$API/admin/tenants/$TENANT_ID/users/$AGENT_USER_ID" \
   -d '{"status":"disabled"}'
 ```
 
-轮换签名密钥。这个操作需要 `key.rotate` scope，开通服务主体不包含该 scope。
-
-```bash
-curl -X POST "$API/admin/tenants/$TENANT_ID/keys/rotate" \
-  -H "Authorization: Bearer <service-token-with-key-rotate>"
-# → 200 { "kid": "...", "alg": "RS256", "rotated_at": "..." }
-```
+签名密钥的预发布、激活与紧急吊销分开操作，见 [签名钥轮换手册](signing-key-rotation.md)。
+`POST /admin/tenants/:tenantId/keys/rotate` 只预发布，需要 `key.rotate`；
+开通服务主体不包含该 scope。
 
 开通完成后撤销开通用的服务主体。这需要人类管理员会话。
 

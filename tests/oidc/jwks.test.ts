@@ -107,7 +107,7 @@ describe("OIDC JWKS", () => {
     const response = await app.request("https://idp.example.test/t/acme/jwks.json");
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     const body = (await response.json()) as JwksResponse;
 
     expect(body.keys).toHaveLength(1);
@@ -136,7 +136,7 @@ describe("OIDC JWKS", () => {
     const response = await app.request("https://login.acme.test/jwks.json");
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).not.toBe("public, max-age=300");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     await expect(response.json()).resolves.toMatchObject({
       keys: [expect.objectContaining({ kid: "kid-active" })]
     });
@@ -187,8 +187,8 @@ describe("OIDC JWKS", () => {
     const keyRepositoryWithPrivateKey: KeyRepository = {
       async listActiveKeysForTenant(tenantId: string) {
         return tenantId === "tenant_acme" ? [tenantKey] : [];
-      },
-      async retireActiveKeysForTenant() {}
+      }
+
     };
     const keyMaterialStore = createMemoryKeyMaterialStore({
       "signing-keys/tenant_acme/kid-active.json": JSON.stringify(privateJwk)
@@ -217,8 +217,7 @@ describe("OIDC JWKS", () => {
       keyRepository: {
         async listActiveKeysForTenant() {
           return [];
-        },
-        async retireActiveKeysForTenant() {}
+        }
       },
       bootstrapSigningKey: async (input) => {
         bootstrapCalls.push({
@@ -297,12 +296,10 @@ describe("OIDC JWKS", () => {
     });
     let insertCalls = 0;
     const fakeDb = {
-      insert: () => ({
-        values: async () => {
-          insertCalls++;
-          throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: signing_keys.kid_unique");
-        }
-      }),
+      all: async () => {
+        insertCalls++;
+        throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: signing_keys.kid_unique");
+      },
       select: () => ({
         from: () => ({
           where: () => ({
@@ -354,8 +351,7 @@ describe("OIDC JWKS", () => {
       keyRepository: {
         async listActiveKeysForTenant() {
           return [];
-        },
-        async retireActiveKeysForTenant() {}
+        }
       },
       bootstrapSigningKey: async (input) => {
         capturedPrivateKeyRef = input.privateKeyRef;

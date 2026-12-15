@@ -10,8 +10,7 @@ import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tena
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { createApp } from "../../src/app/app";
 import type { Client } from "../../src/domain/clients/types";
-import type { KeyRepository } from "../../src/domain/keys/repository";
-import type { SigningKeySigner } from "../../src/domain/keys/signer";
+import type { KeyRotation } from "../../src/domain/keys/rotation";
 import { sha256Base64Url } from "../../src/lib/hash";
 
 const bootstrapHash = "1:AQEBAQEBAQEBAQEBAQEBAQ:-niO1HggQYX5120bMdQ1NLtflreXdKdYKUoUQe1oPdI";
@@ -27,31 +26,14 @@ const ALL_SCOPES = [
   "key.rotate"
 ];
 
-const keyRotationRepository: KeyRepository = {
-  async listActiveKeysForTenant() {
-    return [];
+const keyRotation: KeyRotation = {
+  async list() { return []; },
+  async prepare() {
+    return { kid: "kid_rotated", alg: "RS256", status: "prepublished",
+             published_at: "2026-01-01T00:00:00.000Z", activated_at: null, retire_at: null };
   },
-  async retireActiveKeysForTenant() {}
-};
-
-const keyRotationSigner: SigningKeySigner = {
-  async loadActiveSigningKeyMaterial() {
-    return null;
-  },
-  async ensureActiveSigningKeyMaterial(tenantId: string) {
-    return {
-      key: {
-        id: "key_rotated",
-        tenantId,
-        kid: "kid_rotated",
-        alg: "RS256",
-        kty: "RSA",
-        status: "active",
-        publicJwk: { kty: "RSA", kid: "kid_rotated", alg: "RS256", use: "sig" }
-      },
-      privateJwk: { kty: "RSA", kid: "kid_rotated", alg: "RS256" }
-    };
-  }
+  async activate() { return true; },
+  async revoke() { return true; }
 };
 
 const createFixture = () => {
@@ -86,11 +68,10 @@ const createFixture = () => {
     auditRepository,
     clientAuthMethodPolicyRepository: new MemoryClientAuthMethodPolicyRepository(),
     clientRepository,
-    keyRepository: keyRotationRepository,
+    keyRotation,
     managementApiToken: "mgmt-token-not-for-provision",
     oidcHost: "idp.example.test",
     authDomain: "auth.example.test",
-    signer: keyRotationSigner,
     tenantRepository,
     totpRepository: new MemoryTotpRepository(),
     mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
@@ -431,7 +412,7 @@ describe("service principal scopes for tenant, client and key routes", () => {
     await expect(clientRepository.listByTenantId("tenant_ck")).resolves.toHaveLength(0);
   });
 
-  it("lets key.rotate rotate signing keys and audits it, while other scopes get 403", async () => {
+  it("scopes planned rotation, audits prep and activation, and denies service revocation", async () => {
     const { app, auditRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);
     const rotator = await mintPrincipal(app, sessionToken, ["key.rotate"]);
@@ -446,10 +427,24 @@ describe("service principal scopes for tenant, client and key routes", () => {
 
     const rotated = await adminRequest(app, rotator.token, "POST", "/admin/tenants/tenant_ck/keys/rotate");
     expect(rotated.status).toBe(200);
-    await expect(rotated.json()).resolves.toMatchObject({ kid: "kid_rotated", alg: "RS256" });
+    await expect(rotated.json()).resolves.toMatchObject({ kid: "kid_rotated", alg: "RS256", status: "prepublished" });
+
+    const endpoint = "/admin/tenants/tenant_ck/keys/kid_rotated";
+    const windows = { max_token_ttl_seconds: 360000, cache_window_seconds: 46800 };
+    expect((await adminRequest(app, other.token, "POST", endpoint + "/activate", windows)).status).toBe(403);
+    expect((await adminRequest(app, rotator.token, "POST", endpoint + "/activate", windows)).status).toBe(200);
+    expect((await adminRequest(app, rotator.token, "POST", endpoint + "/revoke",
+      { confirm_kid: "kid_rotated" })).status).toBe(403);
+    expect((await adminRequest(app, sessionToken, "POST", endpoint + "/revoke",
+      { confirm_kid: "wrong" })).status).toBe(400);
+    expect((await adminRequest(app, sessionToken, "POST", endpoint + "/revoke",
+      { confirm_kid: "kid_rotated" })).status).toBe(200);
+    expect(auditRepository.listEvents().some(event => event.eventType === "signing_key.activated")).toBe(true);
+    expect(auditRepository.listEvents().find(event => event.eventType === "signing_key.revoked"))
+      .toMatchObject({ actorType: "admin_user", actorId: "admin_1" });
 
     expect(
-      auditRepository.listEvents().find((event) => event.eventType === "signing_key.rotated")
+      auditRepository.listEvents().find((event) => event.eventType === "signing_key.prepublished")
     ).toMatchObject({
       actorType: "service_principal",
       actorId: rotator.id,

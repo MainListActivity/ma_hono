@@ -222,6 +222,7 @@ export default {
       clientRepository: repositories.clientRepository,
       keyMaterialBucket: runtimeConfig.keyMaterialBucket,
       keyRepository: repositories.keyRepository,
+      keyRotation: repositories.keyRotation,
       loginChallengeLookupRepository: repositories.authenticationLoginChallengeRepository,
       loginChallengeRepository: repositories.loginChallengeRepository,
       managementApiToken: platformConfig.managementApiToken,

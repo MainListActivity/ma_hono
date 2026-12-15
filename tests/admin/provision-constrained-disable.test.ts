@@ -21,8 +21,7 @@ const TEST_PATTERN = "qa-[a-z0-9-]{1,40}@qa[.]maplayer[.]top";
 const keyRotationRepository: KeyRepository = {
   async listActiveKeysForTenant() {
     return [];
-  },
-  async retireActiveKeysForTenant() {}
+  }
 };
 
 const keyRotationSigner: SigningKeySigner = {

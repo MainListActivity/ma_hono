@@ -19,6 +19,8 @@ export interface SigningKeyBootstrapper {
 }
 
 export interface SigningKeySigner {
+  canBootstrap?(tenantId: string): Promise<boolean>;
+  listVerificationKeys?(tenantId: string): Promise<SigningKey[]>;
   loadActiveSigningKeyMaterial(tenantId: string): Promise<SigningKeyMaterial | null>;
   ensureActiveSigningKeyMaterial(tenantId: string): Promise<SigningKeyMaterial>;
 }
@@ -99,7 +101,7 @@ export const createSigningKeySigner = ({
   const bootstrapKeyMaterial = async (
     tenantId: string
   ): Promise<SigningKeyMaterial> => {
-    if (bootstrapSigningKey === undefined) {
+    if (bootstrapSigningKey === undefined || !await (keyRepository.canBootstrap?.(tenantId) ?? true)) {
       throw new Error(`No active signing key material is available for ${tenantId}`);
     }
 
@@ -148,6 +150,9 @@ export const createSigningKeySigner = ({
 
   return {
     ensureActiveSigningKeyMaterial,
-    loadActiveSigningKeyMaterial
+    loadActiveSigningKeyMaterial,
+    canBootstrap: (tenantId) => keyRepository.canBootstrap?.(tenantId) ?? Promise.resolve(true),
+    listVerificationKeys: (tenantId) => keyRepository.listVerificationKeysForTenant?.(tenantId) ??
+      keyRepository.listActiveKeysForTenant(tenantId)
   };
 };

@@ -2,5 +2,6 @@ import type { SigningKey } from "./types";
 
 export interface KeyRepository {
   listActiveKeysForTenant(tenantId: string): Promise<SigningKey[]>;
-  retireActiveKeysForTenant(tenantId: string, retiredAt: string): Promise<void>;
+  canBootstrap?(tenantId: string): Promise<boolean>;
+  listVerificationKeysForTenant?(tenantId: string): Promise<SigningKey[]>;
 }
