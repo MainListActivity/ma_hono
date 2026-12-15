@@ -310,6 +310,27 @@ async function main() {
     countLabel: "redeemed",
   }));
 
+  const auditRows = await d1Query(account, token, database.uuid, `SELECT strftime('%Y-%m-%dT%H', occurred_at) AS hour_key,
+              event_type AS event_kind,
+              COALESCE(actor_id, '(unknown-client)') AS client_id,
+              '' AS resource,
+              COUNT(*) AS events
+            FROM audit_events
+            WHERE occurred_at >= ? AND occurred_at < ?
+              AND event_type IN (
+                'oidc.token.exchange.succeeded', 'oidc.token.exchange.failed',
+                'oidc.client_credentials.succeeded', 'oidc.client_credentials.failed',
+                'oidc.agent_token.exchange.succeeded', 'oidc.agent_token.exchange.failed'
+              )
+            GROUP BY hour_key, event_kind, client_id
+            ORDER BY hour_key ASC, events DESC`, [isoSince, isoUntil]);
+  process.stdout.write("\n== token endpoint audit events by grant family/client (D1; success and failure) ==\n");
+  process.stdout.write(formatClientEventsReport(auditRows, since, until, {
+    title: "token_endpoint_audit_totals",
+    totalLabel: "total_token_endpoint_audit_events",
+    countLabel: "events",
+  }));
+
   const clientRows = await d1Query(account, token, database.uuid, `SELECT client_id, client_name, application_type, token_endpoint_auth_method, grant_types
             FROM oidc_clients
             ORDER BY client_id ASC`);
