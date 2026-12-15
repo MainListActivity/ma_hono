@@ -4688,9 +4688,6 @@ export const createApp = (options: AppOptions) => {
     if (payload.send_invitation !== undefined && typeof payload.send_invitation !== "boolean") {
       return context.json({ error: "invalid_request" }, 400);
     }
-    if (sendInvitation && scopeGate.auth.kind !== "session") {
-      return context.json({ error: "forbidden" }, 403);
-    }
     if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
     const inviteTenant = sendInvitation ? await tenantRepository.findById(tenantId) : undefined;
     if (sendInvitation && !transactionalEmail?.tenants.has(inviteTenant?.slug ?? "")) {
@@ -4742,7 +4739,6 @@ export const createApp = (options: AppOptions) => {
       } else {
         const result = await provisionUser({
           cancellationTokenHash: typeof cancellationTokenHash === "string" ? cancellationTokenHash : undefined,
-          ...(sendInvitation ? { invitationTtlMs: 30 * 60 * 1000 } : {}),
           userRepository,
           tenantId,
           email,
@@ -4787,7 +4783,14 @@ export const createApp = (options: AppOptions) => {
         targetId: provisioned.user.id, payload: { delivery }
       });
       context.header("Cache-Control", "no-store");
-      return context.json({ user_id: provisioned.user.id, email_delivery: delivery }, 201);
+      const activationLink = new URL("/activate-account", context.req.url);
+      activationLink.searchParams.set("token", token);
+      return context.json({
+        user: userAdminWire(provisioned.user),
+        user_id: provisioned.user.id,
+        email_delivery: delivery,
+        activation_url: activationLink.toString()
+      }, 201);
     }
     let activationUrl: string | null = null;
 
@@ -4811,6 +4814,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(provisioned.user),
@@ -4937,6 +4941,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(provisioned.user),
@@ -5006,9 +5011,6 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
     const sendInvitation = body.send_invitation === true;
-    if (sendInvitation && scopeGate.auth.kind !== "session") {
-      return context.json({ error: "forbidden" }, 403);
-    }
     if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
     const tenant = await tenantRepository.findById(tenantId);
     if (sendInvitation && !transactionalEmail?.tenants.has(tenant?.slug ?? "")) {
@@ -5027,7 +5029,6 @@ export const createApp = (options: AppOptions) => {
 
     const result = await reissueUserActivation({
       userRepository,
-      ...(sendInvitation ? { invitationTtlMs: 30 * 60 * 1000 } : {}),
       tenantId,
       userId
     });
@@ -5063,7 +5064,14 @@ export const createApp = (options: AppOptions) => {
         targetId: result.user.id, payload: { delivery }
       });
       context.header("Cache-Control", "no-store");
-      return context.json({ user_id: result.user.id, email_delivery: delivery });
+      const activationUrl = new URL("/activate-account", context.req.url);
+      activationUrl.searchParams.set("token", token);
+      return context.json({
+        user: userAdminWire(result.user),
+        user_id: result.user.id,
+        email_delivery: delivery,
+        activation_url: activationUrl.toString()
+      });
     }
 
     const activationUrl = new URL("/activate-account", context.req.url);
@@ -5082,6 +5090,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(result.user),
