@@ -258,10 +258,45 @@ describe("admin service principals", () => {
     expect(created.status).toBe(201);
     const { invitation_token } = await created.json() as { invitation_token: string };
     expect((await post("/activate-account", {
-      invitation_token, password: "FixturePasswordOnly!42"
+      invitation_token, email: "active@example.test", password: "FixturePasswordOnly!42"
     })).status).toBe(200);
     expect((await cancel(activeProof)).status).toBe(409);
     expect(userRepository.listUsers()).toMatchObject([{ email: "active@example.test", status: "active" }]);
+  });
+
+  it("lets user.provision cancel a pending invitation by user id without a cancellation proof", async () => {
+    const { app, userRepository } = createFixture();
+    const principal = await mintPrincipal(app, await loginAsAdmin(app));
+    const post = (path: string, body: object) => app.request(`https://idp.example.test${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const usersPath = "/admin/tenants/tenant_ck/users";
+
+    const created = await post(usersPath, { email: "revoked-invite@example.test", display_name: "Revoked Invite" });
+    expect(created.status).toBe(201);
+    const createdBody = await created.json() as { user: { id: string }; invitation_token: string };
+    expect((await post(`${usersPath}/cancel-provision`, { user_id: createdBody.user.id })).status).toBe(204);
+    expect(userRepository.listUsers()).toHaveLength(0);
+
+    const activation = await post("/activate-account", {
+      invitation_token: createdBody.invitation_token,
+      email: "revoked-invite@example.test",
+      password: "FixturePasswordOnly!42"
+    });
+    expect(activation.status).toBe(400);
+    expect(await activation.json()).toEqual({ error: "invalid_invitation" });
+
+    const active = await post(usersPath, { email: "already-active@example.test", display_name: "Already Active" });
+    const activeBody = await active.json() as { user: { id: string }; invitation_token: string };
+    expect((await post("/activate-account", {
+      invitation_token: activeBody.invitation_token,
+      email: "already-active@example.test",
+      password: "FixturePasswordOnly!42"
+    })).status).toBe(200);
+    expect((await post(`${usersPath}/cancel-provision`, { user_id: activeBody.user.id })).status).toBe(409);
+    expect(userRepository.listUsers()).toMatchObject([{ email: "already-active@example.test", status: "active" }]);
   });
 
   it("rejects a revoked service token with 403 and does not create a user", async () => {

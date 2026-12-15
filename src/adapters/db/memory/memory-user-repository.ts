@@ -49,6 +49,7 @@ export class MemoryUserRepository implements UserRepository {
 
   async activateUserByInvitationToken({
     createPasswordHash,
+    expectedEmail,
     now,
     tokenHash
   }: ActivateUserByInvitationTokenInput): Promise<ActivateUserByInvitationTokenResult> {
@@ -90,6 +91,12 @@ export class MemoryUserRepository implements UserRepository {
     if (user === undefined) {
       return {
         kind: "not_found"
+      };
+    }
+
+    if (user.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+      return {
+        kind: "email_mismatch"
       };
     }
 
@@ -185,6 +192,21 @@ export class MemoryUserRepository implements UserRepository {
     const index = this.users.findIndex((user) => user.tenantId === tenantId && user.id === proof.userId);
     const user = this.users[index];
     if (!user || (user.status !== "provisioned" && user.status !== "disabled") || user.kind === "agent" || user.emailVerified) return "not_provisioned";
+    this.users.splice(index, 1);
+    for (let i = this.invitations.length - 1; i >= 0; i--) {
+      const invitation = this.invitations[i];
+      if (invitation?.tenantId === tenantId && invitation.userId === user.id) this.invitations.splice(i, 1);
+    }
+    return { userId: user.id };
+  }
+
+  async cancelProvisionedUserById(tenantId: string, userId: string) {
+    const index = this.users.findIndex((user) => user.tenantId === tenantId && user.id === userId);
+    const user = this.users[index];
+    if (!user) return "absent" as const;
+    if ((user.status !== "provisioned" && user.status !== "disabled") || user.kind === "agent" || user.emailVerified) {
+      return "not_provisioned" as const;
+    }
     this.users.splice(index, 1);
     for (let i = this.invitations.length - 1; i >= 0; i--) {
       const invitation = this.invitations[i];

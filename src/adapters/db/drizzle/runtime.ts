@@ -1180,6 +1180,7 @@ export class D1UserRepository implements UserRepository {
 
   async activateUserByInvitationToken({
     createPasswordHash,
+    expectedEmail,
     now,
     tokenHash
   }: ActivateUserByInvitationTokenInput): Promise<ActivateUserByInvitationTokenResult> {
@@ -1221,6 +1222,10 @@ export class D1UserRepository implements UserRepository {
 
     if (userRow === undefined) {
       return { kind: "not_found" };
+    }
+
+    if (userRow.email.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+      return { kind: "email_mismatch" };
     }
 
     if (userRow.status === "disabled") {
@@ -1393,6 +1398,20 @@ export class D1UserRepository implements UserRepository {
     ]);
     if (deleted) return { userId: deleted.id };
     return remaining ? "not_provisioned" as const : reserved ? "reserved" as const : "absent" as const;
+  }
+
+  async cancelProvisionedUserById(tenantId: string, userId: string) {
+    const [deleted] = await this.db.delete(users).where(and(
+      eq(users.tenantId, tenantId),
+      eq(users.id, userId),
+      eq(users.kind, "human"),
+      inArray(users.status, ["provisioned", "disabled"]),
+      eq(users.emailVerified, false)
+    )).returning({ id: users.id });
+    if (deleted) return { userId: deleted.id };
+    const [existing] = await this.db.select({ id: users.id }).from(users)
+      .where(and(eq(users.tenantId, tenantId), eq(users.id, userId))).limit(1);
+    return existing ? "not_provisioned" as const : "absent" as const;
   }
 
   async findActivationInvitation(tenantId: string, userId: string, tokenHash: string) {

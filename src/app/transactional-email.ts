@@ -67,6 +67,9 @@ function actionPage(c: Context, kind: Kind) {
   const title = isVerification ? "验证邮箱并设置密码" : kind === "reset" ? "重新设置密码" : "接受邀请";
   const success = isVerification ? "邮箱已验证。请返回应用退出并重新登录，再继续操作。"
     : "操作完成。请返回应用重新登录。";
+  const emailField = kind === "invite"
+    ? '<label>被邀请的邮箱 <input name="email" type="email" autocomplete="email" required></label><br>'
+    : "";
   c.header("Cache-Control", "no-store, private");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
@@ -76,7 +79,7 @@ function actionPage(c: Context, kind: Kind) {
   // Token is in the fragment, never included in navigation or server/access logs.
   // Opening the page (including by a mailbox scanner) does not consume it.
   return c.html(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>
-  <h1>${title}</h1><form><label>密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>再次输入密码 <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">确认</button></form><p role="status"></p>
+  <h1>${title}</h1><form>${emailField}<label>密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>再次输入密码 <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">确认</button></form><p role="status"></p>
   <script nonce="${nonce}">const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("token") || "";
   const user = params.get("user") || "";
@@ -96,7 +99,7 @@ function actionPage(c: Context, kind: Kind) {
       const response = await fetch(location.pathname, {
         method:"POST", headers:{"Content-Type":"application/json"},
         credentials:"omit", cache:"no-store", redirect:"error",
-        body:JSON.stringify({token, user, password})
+        body:JSON.stringify({token, user, email:fields.get("email"), password})
       });
       ok = response.ok;
     } catch {}
@@ -195,7 +198,7 @@ export function mountTransactionalEmailRoutes(
     c.header("Referrer-Policy", "no-referrer");
     if (!isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
     const kind = c.req.param("kind");
-    const body = await c.req.json<{ token?: unknown; user?: unknown; password?: unknown }>().catch(() => null);
+    const body = await c.req.json<{ token?: unknown; user?: unknown; email?: unknown; password?: unknown }>().catch(() => null);
     if (!allowedKind(kind) || !tokenShape(body?.token) || !passwordBounds(body?.password)) {
       return c.json({ error: "invalid_or_expired" }, 400);
     }
@@ -210,7 +213,9 @@ export function mountTransactionalEmailRoutes(
         if (!invitation || invitation.consumedAt || Date.parse(invitation.expiresAt) <= Date.now()) {
           return c.json({ error: "invalid_or_expired" }, 400);
         }
-        const result = await activateUser({ userRepository: users, invitationToken: body.token, password: body.password });
+        const invitedEmail = normalizeEmailInput(body.email);
+        if (!invitedEmail) return c.json({ error: "invalid_or_expired" }, 400);
+        const result = await activateUser({ email: invitedEmail, userRepository: users, invitationToken: body.token, password: body.password });
         return result.ok ? c.json({ completed: true }) : c.json({ error: "invalid_or_expired" }, 400);
       }
       const completed = await consumeAccountEmailAction(options.db, {

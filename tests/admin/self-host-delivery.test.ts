@@ -171,7 +171,7 @@ it("按订单幂等开通、修复中断的客户端配置，并限制管理凭�
     }
     const password = randomBytes(24).toString("base64url");
     const activation = await app.request(activationUrl, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password })
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: administrator.email, password })
     });
     expect(activation.ok).toBe(true);
     expect((await api("PUT", `${path}/administrator`, administrator)).status).toBe(409);
