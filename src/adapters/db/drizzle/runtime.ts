@@ -1,5 +1,7 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
+import { D1KeyRotationStore } from "./key-rotation-store";
+import { createKeyRotation } from "../../../domain/keys/rotation";
 
 import type { AuditRepository } from "../../../domain/audit/repository";
 import type { AuditEvent } from "../../../domain/audit/types";
@@ -140,19 +142,16 @@ export class D1SigningKeyBootstrapper {
     };
 
     try {
-      await this.db.insert(signingKeys).values({
-        id: key.id,
-        tenantId: key.tenantId,
-        kid: key.kid,
-        alg: key.alg,
-        kty: key.kty,
-        publicJwk: key.publicJwk as Record<string, unknown>,
-        privateKeyRef: key.privateKeyRef,
-        status: key.status,
-        activatedAt: now,
-        retireAt: null,
-        createdAt: now
-      });
+      const inserted = await this.db.all<{ kid: string }>(sql`
+        INSERT INTO signing_keys (id, tenant_id, kid, alg, kty, public_jwk, private_key_ref,
+                                  status, activated_at, created_at)
+        SELECT ${key.id}, ${key.tenantId}, ${key.kid}, ${key.alg}, ${key.kty},
+               ${JSON.stringify(key.publicJwk)}, ${key.privateKeyRef}, 'active', ${now}, ${now}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM signing_keys WHERE tenant_id IS ${key.tenantId}
+            AND status IN ('active', 'prepublished', 'overlap', 'revoked')
+        ) RETURNING kid`);
+      if (inserted.length !== 1) throw new Error("Signing key bootstrap blocked");
     } catch (error) {
       const [existingRow] = await this.db
         .select()
@@ -160,7 +159,8 @@ export class D1SigningKeyBootstrapper {
         .where(eq(signingKeys.kid, input.kid))
         .limit(1);
 
-      if (existingRow === undefined) {
+      if (existingRow === undefined || existingRow.status !== "active" ||
+          existingRow.tenantId !== input.tenantId) {
         throw error;
       }
 
@@ -188,7 +188,7 @@ export class D1SigningKeyBootstrapper {
     try {
       await this.keyMaterialStore.put(input.privateKeyRef, JSON.stringify(input.privateJwk));
     } catch (error) {
-      await this.db.delete(signingKeys).where(eq(signingKeys.kid, input.kid));
+      await this.db.delete(signingKeys).where(and(eq(signingKeys.kid, input.kid), eq(signingKeys.status, "active")));
       throw error;
     }
 
@@ -393,39 +393,26 @@ export class D1KeyRepository implements KeyRepository {
     }));
   }
 
-  async retireActiveKeysForTenant(tenantId: string, retiredAt: string): Promise<void> {
-    await this.db
-      .update(signingKeys)
-      .set({ status: "retired", retireAt: retiredAt })
-      .where(and(eq(signingKeys.status, "active"), eq(signingKeys.tenantId, tenantId)));
+  async canBootstrap(tenantId: string): Promise<boolean> {
+    const blocked = await this.db.all<{ present: number }>(sql`
+      SELECT 1 AS present FROM signing_keys WHERE tenant_id = ${tenantId}
+        AND status IN ('prepublished', 'overlap', 'revoked') LIMIT 1`);
+    return blocked.length === 0;
+  }
+
+  async listVerificationKeysForTenant(tenantId: string): Promise<SigningKey[]> {
+    const now = new Date().toISOString();
+    const rows = await this.db.select().from(signingKeys).where(sql`
+      ${signingKeys.tenantId} = ${tenantId} AND (
+        ${signingKeys.status} IN ('active', 'prepublished') OR
+        (${signingKeys.status} = 'overlap' AND ${signingKeys.retireAt} > ${now})
+      )`).orderBy(desc(signingKeys.createdAt), desc(signingKeys.kid));
+    return rows.map((row) => ({
+      id: row.id, tenantId: row.tenantId, kid: row.kid, alg: row.alg, kty: row.kty,
+      status: row.status as SigningKey["status"], publicJwk: row.publicJwk as SigningKey["publicJwk"]
+    }));
   }
 }
-
-export const rotateSigningKeysForTenants = async ({
-  db,
-  signer,
-  tenantRepository
-}: {
-  db: ReturnType<typeof drizzle>;
-  signer: SigningKeySigner;
-  tenantRepository: TenantRepository;
-}) => {
-  const retiredAt = new Date().toISOString();
-
-  await db
-    .update(signingKeys)
-    .set({
-      status: "retired",
-      retireAt: retiredAt
-    })
-    .where(eq(signingKeys.status, "active"));
-
-  const allTenants = await tenantRepository.list();
-
-  for (const tenant of allTenants) {
-    await signer.ensureActiveSigningKeyMaterial(tenant.id);
-  }
-};
 
 export const ensureTenantSigningKeys = async ({
   signer,
@@ -439,7 +426,7 @@ export const ensureTenantSigningKeys = async ({
   for (const tenant of allTenants) {
     const existingMaterial = await signer.loadActiveSigningKeyMaterial(tenant.id);
 
-    if (existingMaterial === null) {
+    if (existingMaterial === null && await (signer.canBootstrap?.(tenant.id) ?? true)) {
       await signer.ensureActiveSigningKeyMaterial(tenant.id);
     }
   }
@@ -2186,6 +2173,7 @@ export const createRuntimeRepositories = async (config: RuntimeConfig) => {
     clientRepository: new D1ClientRepository(db),
     keyMaterialStore,
     keyRepository,
+    keyRotation: createKeyRotation(new D1KeyRotationStore(db), keyMaterialStore),
     loginChallengeRepository,
     authenticationLoginChallengeRepository: loginChallengeRepository,
     userRepository: new D1UserRepository(db),

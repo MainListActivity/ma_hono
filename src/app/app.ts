@@ -111,6 +111,7 @@ import {
 } from "../domain/clients/types";
 import type { ClientAuthMethodPolicyRepository, ClientRepository } from "../domain/clients/repository";
 import { buildJwks } from "../domain/keys/jwks";
+import { MIN_KEY_CACHE_SECONDS, type KeyRotation } from "../domain/keys/rotation";
 import type { SigningKeySigner } from "../domain/keys/signer";
 import type { KeyRepository } from "../domain/keys/repository";
 import type { TenantRepository } from "../domain/tenants/repository";
@@ -174,9 +175,6 @@ class EmptyTenantRepository implements TenantRepository {
 class EmptyKeyRepository implements KeyRepository {
   async listActiveKeysForTenant(): Promise<[]> {
     return [];
-  }
-  async retireActiveKeysForTenant(): Promise<void> {
-    return;
   }
 }
 
@@ -506,6 +504,7 @@ export interface AppOptions {
   clientRepository?: ClientRepository;
   keyMaterialBucket?: R2Bucket;
   keyRepository?: KeyRepository;
+  keyRotation?: KeyRotation;
   loginChallengeLookupRepository?: AuthenticationLoginChallengeRepository;
   loginChallengeRepository?: LoginChallengeRepository;
   magicLinkRepository?: MagicLinkRepository;
@@ -3583,6 +3582,7 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
+    context.header("Cache-Control", "no-store");
     return context.json(await buildJwks(keyRepository, issuerContext.tenant.id));
   });
 
@@ -3597,7 +3597,7 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
-    cacheTenantMetadata(context);
+    context.header("Cache-Control", "no-store");
     return context.json(await buildJwks(keyRepository, issuerContext.tenant.id));
   });
 
@@ -5217,38 +5217,86 @@ export const createApp = (options: AppOptions) => {
     return context.json(tenantToWire(updated!));
   });
 
-  app.post("/admin/tenants/:tenantId/keys/rotate", async (context) => {
-    const scopeGate = await requireAdminScope(context.req.header("authorization"), "key.rotate");
-    if (!scopeGate.ok) {
-      return context.json({ error: scopeGate.error }, scopeGate.status);
-    }
-    const actor = auditActorFromAuthorization(scopeGate.auth);
-    if (signer === undefined) {
-      return context.json({ error: "key_rotation_unavailable" }, 503);
-    }
+  app.get("/admin/tenants/:tenantId/keys", async (context) => {
+    const gate = await requireAdminScope(context.req.header("authorization"), "key.rotate");
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
     const tenantId = context.req.param("tenantId");
-    const tenant = await tenantRepository.findById(tenantId);
-    if (tenant === null) {
-      return context.notFound();
-    }
-    const rotatedAt = new Date().toISOString();
+    if (await tenantRepository.findById(tenantId) === null) return context.notFound();
+    if (!options.keyRotation) return context.json({ error: "key_rotation_unavailable" }, 503);
+    return context.json({ keys: await options.keyRotation.list(tenantId) });
+  });
+
+  // Legacy route is now only prepare. It must never immediately change the signer.
+  app.post("/admin/tenants/:tenantId/keys/rotate", async (context) => {
+    const gate = await requireAdminScope(context.req.header("authorization"), "key.rotate");
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
+    const tenantId = context.req.param("tenantId");
+    if (await tenantRepository.findById(tenantId) === null) return context.notFound();
+    if (!options.keyRotation) return context.json({ error: "key_rotation_unavailable" }, 503);
     try {
-      await keyRepository.retireActiveKeysForTenant(tenantId, rotatedAt);
-      const material = await signer.ensureActiveSigningKeyMaterial(tenantId);
-      await auditRepository.record({
-        id: crypto.randomUUID(),
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        tenantId,
-        eventType: "signing_key.rotated",
-        targetType: "signing_key",
-        targetId: material.key.kid,
-        payload: { alg: material.key.alg, rotated_at: rotatedAt },
-        occurredAt: rotatedAt
+      const row = await options.keyRotation.prepare(tenantId);
+      await recordAuditEventBestEffort({
+        ...auditActorFromAuthorization(gate.auth), tenantId, eventType: "signing_key.prepublished",
+        targetType: "signing_key", targetId: row.kid, payload: { published_at: row.published_at }
       });
-      return context.json({ kid: material.key.kid, alg: material.key.alg, rotated_at: rotatedAt }, 200);
+      return context.json(row);
     } catch {
-      return context.json({ error: "key_rotation_failed" }, 500);
+      return context.json({ error: "key_prepare_failed" }, 503);
+    }
+  });
+
+  app.post("/admin/tenants/:tenantId/keys/:kid/activate", async (context) => {
+    const gate = await requireAdminScope(context.req.header("authorization"), "key.rotate");
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
+    const { tenantId, kid } = context.req.param();
+    if (await tenantRepository.findById(tenantId) === null) return context.notFound();
+    if (!options.keyRotation) return context.json({ error: "key_rotation_unavailable" }, 503);
+    const parsed = z.strictObject({
+      max_token_ttl_seconds: z.number().int(),
+      cache_window_seconds: z.number().int().default(MIN_KEY_CACHE_SECONDS)
+    }).safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) return context.json({ error: "invalid_rotation_window" }, 400);
+    const { max_token_ttl_seconds: maxTtl, cache_window_seconds: cacheWindow } = parsed.data;
+    try {
+      if (!await options.keyRotation.activate(tenantId, kid, maxTtl, cacheWindow)) {
+        return context.json({ error: "key_activation_precondition_failed" }, 409);
+      }
+      await recordAuditEventBestEffort({
+        ...auditActorFromAuthorization(gate.auth), tenantId, eventType: "signing_key.activated",
+        targetType: "signing_key", targetId: kid,
+        payload: { max_token_ttl_seconds: maxTtl, cache_window_seconds: cacheWindow }
+      });
+      return context.json({ kid, status: "active" });
+    } catch {
+      return context.json({ error: "key_activation_outcome_unknown" }, 503);
+    }
+  });
+
+  // Private-key compromise is not a planned rotation and never waits out overlap.
+  app.post("/admin/tenants/:tenantId/keys/:kid/revoke", async (context) => {
+    const gate = await requireHumanAdmin(context.req.header("authorization"));
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
+    const { tenantId, kid } = context.req.param();
+    if (await tenantRepository.findById(tenantId) === null) return context.notFound();
+    if (!options.keyRotation) return context.json({ error: "key_rotation_unavailable" }, 503);
+    const parsed = z.strictObject({
+      confirm_kid: z.literal(kid),
+      replacement_kid: z.string().min(1).max(256).nullable().optional()
+    }).safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) return context.json({ error: "invalid_revocation_confirmation" }, 400);
+    const replacement = parsed.data.replacement_kid ?? null;
+    try {
+      if (!await options.keyRotation.revoke(tenantId, kid, replacement)) {
+        return context.json({ error: "key_revocation_precondition_failed" }, 409);
+      }
+      await recordAuditEventBestEffort({
+        actorType: "admin_user", actorId: gate.session.adminUserId, tenantId,
+        eventType: "signing_key.revoked", targetType: "signing_key", targetId: kid,
+        payload: { replacement_kid: replacement }
+      });
+      return context.json({ kid, status: "revoked", replacement_kid: replacement });
+    } catch {
+      return context.json({ error: "key_revocation_outcome_unknown" }, 503);
     }
   });
 

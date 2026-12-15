@@ -34,7 +34,7 @@ Provisioning a company tenant (see `docs/company-tenant.md`) also creates tenant
 | `user.write` | All provision operations plus `PATCH /admin/tenants/:tenantId/users/:userId` |
 | `client.read` | `GET /admin/tenants/:tenantId/clients`, `GET /admin/tenants/:tenantId/clients/:clientId` |
 | `client.write` | `POST /admin/tenants/:tenantId/clients`, `PATCH /admin/tenants/:tenantId/clients/:clientId`, `DELETE /admin/tenants/:tenantId/clients/:clientId`, `POST /admin/tenants/:tenantId/clients/:clientId/secret/reset`, `PATCH /admin/tenants/:tenantId/clients/:clientId/auth-method-policy` |
-| `key.rotate` | `POST /admin/tenants/:tenantId/keys/rotate` |
+| `key.rotate` | 读状态、预发布和激活；紧急吊销仅人类管理员（[手册](signing-key-rotation.md)） |
 
 `user.provision` is kept for compatibility: it opens users and reissues activation, as `user.write` does. A principal without the route's scope gets **403**. Human admin sessions are not limited by scope.
 
@@ -118,7 +118,7 @@ curl -X POST https://o.maplayer.top/admin/tenants/<tenantId>/users \
 
 Successful `user.provisioned` / `user.provision.failed` audit events use `actorType=service_principal` and `actorId=<principal id>` (table id, not the token). Payloads never include the bearer, invitation token, or activation URL.
 
-Client, tenant, and key routes write the same actor fields for their audit events (for example `oidc.client.registered`, `oidc.client.updated`, `tenant.created`, `tenant.updated`, `signing_key.rotated`).
+Client, tenant, and key routes write the same actor fields for their audit events (for example `oidc.client.registered`, `oidc.client.updated`, `tenant.created`, `tenant.updated`, `signing_key.prepublished`、`signing_key.activated`).
 
 ## Notes
 

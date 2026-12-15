@@ -98,17 +98,17 @@ export const deleteTenant = async (token: string, tenantId: string) => {
   );
 };
 
-export const rotateTenantKey = async (
+export const prepareTenantKey = async (
   token: string,
   tenantId: string
-): Promise<{ kid: string; alg: string; rotated_at: string }> => {
+): Promise<{ kid: string; alg: string; published_at: string; status: "prepublished" }> => {
   const res = await checkOk(
     await fetch(`${BASE_URL}/admin/tenants/${tenantId}/keys/rotate`, {
       method: "POST",
       headers: authHeaders(token)
     })
   );
-  return res.json() as Promise<{ kid: string; alg: string; rotated_at: string }>;
+  return res.json() as Promise<{ kid: string; alg: string; published_at: string; status: "prepublished" }>;
 };
 
 export const createTenant = async (token: string, slug: string, displayName: string) => {

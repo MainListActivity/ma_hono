@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
-import { createTenant, updateTenant, deleteTenant, listTenants, rotateTenantKey, type TenantSummary } from "../api/client";
+import { createTenant, updateTenant, deleteTenant, listTenants, prepareTenantKey, type TenantSummary } from "../api/client";
 import { useAuth } from "../App";
 import Modal from "../components/Modal";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
@@ -147,10 +147,10 @@ export default function TenantsPage() {
     setRotateError(null);
     setRotateSubmitting(true);
     try {
-      await rotateTenantKey(token!, rotatingTenant.id);
+      await prepareTenantKey(token!, rotatingTenant.id);
       setRotatingTenant(null);
     } catch {
-      setRotateError("ROTATION FAILED");
+      setRotateError("PREPUBLICATION FAILED");
     } finally {
       setRotateSubmitting(false);
     }
@@ -354,7 +354,7 @@ export default function TenantsPage() {
                   }}
                   onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.borderColor = '#f59e0b'; (e.currentTarget as HTMLButtonElement).style.color = '#f59e0b'; }}
                   onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.borderColor = 'var(--border)'; (e.currentTarget as HTMLButtonElement).style.color = 'var(--text-muted)'; }}
-                >ROTATE</button>
+                >PREPUBLISH</button>
                 <button
                   onClick={e => { e.stopPropagation(); setDeletingTenant(t); }}
                   style={{
@@ -435,13 +435,13 @@ export default function TenantsPage() {
 
       {/* Rotate key confirm modal */}
       {rotatingTenant && (
-        <Modal title="ROTATE SIGNING KEY" onClose={() => { setRotatingTenant(null); setRotateError(null); }}>
+        <Modal title="PREPUBLISH SIGNING KEY" onClose={() => { setRotatingTenant(null); setRotateError(null); }}>
           <div style={{ marginBottom: '20px', padding: '12px', background: 'rgba(245,158,11,0.05)', border: '1px solid rgba(245,158,11,0.3)' }}>
             <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-primary)', marginBottom: '6px' }}>
-              Rotate signing key for <strong style={{ fontFamily: "'Space Mono', monospace", color: '#f59e0b' }}>{rotatingTenant.slug}</strong>?
+              Prepublish a signing key for <strong style={{ fontFamily: "'Space Mono', monospace", color: '#f59e0b' }}>{rotatingTenant.slug}</strong>?
             </p>
             <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>
-              The current active key will be immediately retired. All tokens signed with the old key will become invalid. New tokens will use the freshly generated key.
+              The new public key will appear in JWKS. The active key still signs tokens. Activation and emergency revocation are separate operator steps.
             </p>
           </div>
           {rotateError && (
@@ -461,7 +461,7 @@ export default function TenantsPage() {
               disabled={rotateSubmitting}
               style={{ flex: 1, background: 'rgba(245,158,11,0.08)', border: '1px solid #f59e0b', color: rotateSubmitting ? 'var(--text-muted)' : '#f59e0b', padding: '10px', fontSize: '11px', fontFamily: "'Space Mono', monospace", letterSpacing: '0.12em', textTransform: 'uppercase', cursor: rotateSubmitting ? 'not-allowed' : 'pointer' }}
             >
-              {rotateSubmitting ? 'ROTATING...' : 'ROTATE KEY'}
+              {rotateSubmitting ? 'PUBLISHING...' : 'PREPUBLISH KEY'}
             </button>
           </div>
         </Modal>

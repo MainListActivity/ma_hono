@@ -1,6 +1,6 @@
 import type { JWK } from "jose";
 
-export type SigningKeyStatus = "active" | "retired";
+export type SigningKeyStatus = "active" | "retired" | "prepublished" | "overlap" | "revoked";
 
 export interface SigningKey {
   id: string;

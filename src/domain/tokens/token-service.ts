@@ -1,5 +1,5 @@
 import { canonicalOwnerGrant, isCompanyOwnerGrant, listedOwner, OwnerGrantDenied, protectsClient, type OwnerPolicy } from "./owner-policy";
-import { importJWK, jwtVerify, SignJWT } from "jose";
+import { createLocalJWKSet, importJWK, jwtVerify, SignJWT } from "jose";
 
 import type { AuthorizationCodeRepository } from "../authorization/repository";
 import { verifyPkce } from "../authorization/pkce";
@@ -403,6 +403,23 @@ const createSignedJwt = async ({
     .sign(privateKey);
 };
 
+const verifyTenantSignedJwt = async (
+  signer: SigningKeySigner, tenantId: string, token: string, issuer: string
+) => {
+  if (signer.listVerificationKeys) {
+    const keys = await signer.listVerificationKeys(tenantId);
+    return jwtVerify(token, createLocalJWKSet({
+      keys: keys.filter((row) => row.status !== "prepublished").map((row) => row.publicJwk)
+    }), { issuer, algorithms: ["RS256"] });
+  }
+  // Compatibility for callers supplying a custom signer adapter. The Worker always
+  // injects the durable repository's key set.
+  const active = await signer.loadActiveSigningKeyMaterial(tenantId);
+  if (active === null) throw new Error("No tenant verification key");
+  return jwtVerify(token, await importJWK(active.key.publicJwk, active.key.alg),
+                   { issuer, algorithms: [active.key.alg] });
+};
+
 const verifyTenantAccessToken = async ({
   issuerContext,
   signer,
@@ -416,17 +433,8 @@ const verifyTenantAccessToken = async ({
 }): Promise<Record<string, unknown> | null> => {
   if (signer === undefined) return null;
 
-  const signingKeyMaterial = await signer.loadActiveSigningKeyMaterial(tenantId);
-  if (signingKeyMaterial === null) return null;
-
   try {
-    const publicKey = await importJWK(
-      signingKeyMaterial.key.publicJwk,
-      signingKeyMaterial.key.alg
-    );
-    const verification = await jwtVerify(token, publicKey, {
-      issuer: issuerContext.issuer
-    });
+    const verification = await verifyTenantSignedJwt(signer, tenantId, token, issuerContext.issuer);
     return verification.payload as Record<string, unknown>;
   } catch {
     return null;
@@ -1039,29 +1047,10 @@ export const issueScopeToken = async ({
     };
   }
 
-  const signingKeyMaterial = await signer.loadActiveSigningKeyMaterial(issuerContext.tenant.id);
-
-  if (signingKeyMaterial === null) {
-    return {
-      kind: "error",
-      clientId: authenticatedClient.client.clientId,
-      error: scopeMode === "content_reader" ? "temporarily_unavailable" : "server_error",
-      mode: scopeMode,
-      status: 503,
-      tenantId: issuerContext.tenant.id,
-      userId: null
-    };
-  }
-
   let payload: Record<string, unknown>;
   try {
-    const publicKey = await importJWK(
-      signingKeyMaterial.key.publicJwk,
-      signingKeyMaterial.key.alg
-    );
-    const verification = await jwtVerify(request.subjectToken, publicKey, {
-      issuer: issuerContext.issuer
-    });
+    const verification = await verifyTenantSignedJwt(
+      signer, issuerContext.tenant.id, request.subjectToken, issuerContext.issuer);
     payload = verification.payload as Record<string, unknown>;
   } catch {
     return {
