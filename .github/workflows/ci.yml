@@ -44,5 +44,8 @@ jobs:
           echo "subset size: $((size / 1024)) KiB"
           [ "$size" -le 92160 ] || { echo "::error::subset exceeds 90 KiB limit"; exit 1; }
 
+      - name: Security scan script unit tests
+        run: python3 scripts/security-scan.test.py
+
       - name: Dependency vulnerability gate
         run: bash scripts/audit-dependencies.sh
