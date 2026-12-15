@@ -225,6 +225,7 @@ describe("admin service principals", () => {
       send_invitation: true
     });
     expect(provisioned.status).toBe(201);
+    expect(provisioned.headers.get("cache-control")).toBe("no-store");
     const provisionBody = await provisioned.json() as {
       user: { id: string; email: string };
       user_id: string;
@@ -249,6 +250,7 @@ describe("admin service principals", () => {
     const firstToken = tokenFrom(provisionBody.activation_url);
     const reissued = await post(`/${provisionBody.user.id}/reissue-activation`, { send_invitation: true });
     expect(reissued.status).toBe(200);
+    expect(reissued.headers.get("cache-control")).toBe("no-store");
     const reissueBody = await reissued.json() as { email_delivery: string; activation_url: string; user: { id: string } };
     expect(reissueBody).toMatchObject({ email_delivery: "failed", user: { id: provisionBody.user.id } });
     const secondToken = tokenFrom(reissueBody.activation_url);

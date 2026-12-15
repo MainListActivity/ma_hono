@@ -4814,6 +4814,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(provisioned.user),
@@ -4940,6 +4941,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(provisioned.user),
@@ -5088,6 +5090,7 @@ export const createApp = (options: AppOptions) => {
       }
     });
 
+    context.header("Cache-Control", "no-store");
     return context.json(
       {
         user: userAdminWire(result.user),
