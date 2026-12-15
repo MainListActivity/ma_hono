@@ -46,6 +46,7 @@ jobs:
           GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
           OPS_ALERT_COMPANY_URL: ${{ secrets.OPS_ALERT_COMPANY_URL }}
           OPS_ALERT_COMPANY_KEY: ${{ secrets.OPS_ALERT_COMPANY_KEY }}
+          SECURITY_SCAN_MAX_SECONDS: "2400"
         run: >-
           python3 scripts/security-scan.py
           --dependency-command 'bash scripts/audit-dependencies.sh'
