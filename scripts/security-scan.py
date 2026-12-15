@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,7 +50,10 @@ def iso_now() -> str:
 
 
 def run_quiet(argv: list[str], cwd: Path | None = None, timeout: int = 300) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise ScanError(f"command-timeout-{timeout}") from error
 
 
 def git_output(root: Path, *args: str) -> str:
@@ -245,7 +249,7 @@ def public_finding(row: dict, fallback_commit: str) -> dict:
     return {"file": file_name[:500], "commit": commit[:80], "rule_id": str(row.get("RuleID") or "unknown")[:120]}
 
 
-def scan_git(root: Path, gitleaks: str, state: dict, work: Path) -> tuple[list[dict], dict]:
+def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float) -> tuple[list[dict], dict]:
     head = git_output(root, "rev-parse", "HEAD")
     git_state = dict(state.get("git") or {})
     previous = str(git_state.get("head_sha") or "")
@@ -261,17 +265,17 @@ def scan_git(root: Path, gitleaks: str, state: dict, work: Path) -> tuple[list[d
     count = int(count_text or "0")
     if count == 0:
         return [], {"head_sha": head, "commits": 0}
-    rows = run_gitleaks(gitleaks, ["git", f"--log-opts={previous}..{head}", str(root)], work / "git-report.json")
+    rows = run_gitleaks(gitleaks, ["git", f"--log-opts={previous}..{head}", str(root)], work / "git-report.json", timeout=max(1, min(1800, int(deadline - time.monotonic()))))
     findings = [public_finding(row, head) for row in rows if not suppress_finding(row)]
     return findings, {"head_sha": head, "commits": count}
 
 
-def scan_zip(gitleaks: str, zip_path: Path, fallback_commit: str, work: Path) -> list[dict]:
+def scan_zip(gitleaks: str, zip_path: Path, fallback_commit: str, work: Path, deadline: float) -> list[dict]:
     scan_dir = work / "scan-input"
     scan_dir.mkdir()
     stable = scan_dir / "input.zip"
     shutil.move(str(zip_path), stable)
-    rows = run_gitleaks(gitleaks, ["dir", "--max-archive-depth", "3", str(scan_dir)], work / "dir-report.json")
+    rows = run_gitleaks(gitleaks, ["dir", "--max-archive-depth", "3", str(scan_dir)], work / "dir-report.json", timeout=max(1, min(1800, int(deadline - time.monotonic()))))
     return [public_finding(row, fallback_commit) for row in rows if not suppress_finding(row)]
 
 
@@ -330,7 +334,7 @@ def retry_entries(section: dict) -> list[int]:
     return sorted(set(values))[:1000]
 
 
-def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Path) -> tuple[list[dict], list[str], dict]:
+def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Path, deadline: float) -> tuple[list[dict], list[str], dict]:
     section = dict(state.get("runs") or {})
     cursor = int(section.get("cursor_id") or 0)
     permanent = {int(x) for x in section.get("permanent_gap_ids") or [] if str(x).isdigit()}
@@ -344,8 +348,13 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
     by_id = {int(run.get("id") or 0): run for run in runs}
     for rid in sorted(retries):
         by_id.setdefault(rid, {"id": rid, "head_sha": "unknown", "status": "completed", "conclusion": "unknown"})
+    # 先把这个窗口全部放入 retry，成功后才移除：受控超时/中断不会越过 cursor 丢扫。
+    retries.update(by_id)
     scanned_max = cursor
     for index, (rid, run) in enumerate(sorted(by_id.items()), 1):
+        if time.monotonic() > deadline:
+            errors.append("run-scan-deadline")
+            break
         if rid in permanent:
             retries.discard(rid)
             continue
@@ -354,7 +363,7 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
         zip_path = item_tmp / "runlogs.zip"
         try:
             download_zip(token, f"{API}/repos/{repo}/actions/runs/{rid}/logs", zip_path)
-            found = scan_zip(gitleaks, zip_path, str(run.get("head_sha") or "unknown"), item_tmp)
+            found = scan_zip(gitleaks, zip_path, str(run.get("head_sha") or "unknown"), item_tmp, deadline)
             findings.extend(found)
             retries.discard(rid)
             scanned_max = max(scanned_max, rid)
@@ -363,7 +372,11 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
             status = str(run.get("status") or "")
             retries.discard(rid)
             scanned_max = max(scanned_max, rid)
-            if conclusion in EXPECTED_NO_LOG_CONCLUSIONS or status not in {"completed", "success"}:
+            if status not in {"completed", "success"}:
+                # 进行中的 run 稍后会有日志；不能因为 cursor 越过而永久漏扫。
+                retries.add(rid)
+                continue
+            if conclusion in EXPECTED_NO_LOG_CONCLUSIONS:
                 continue
             permanent.add(rid)
             errors.append("run-log-expired")
@@ -374,7 +387,7 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
     return findings, errors, section
 
 
-def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Path) -> tuple[list[dict], list[str], dict]:
+def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Path, deadline: float) -> tuple[list[dict], list[str], dict]:
     section = dict(state.get("artifacts") or {})
     cursor = int(section.get("cursor_id") or 0)
     permanent = {int(x) for x in section.get("permanent_gap_ids") or [] if str(x).isdigit()}
@@ -388,8 +401,13 @@ def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tm
     by_id = {int(artifact.get("id") or 0): artifact for artifact in artifacts}
     for aid in sorted(retries):
         by_id.setdefault(aid, {"id": aid, "workflow_run": {}, "expires_at": ""})
+    # 同 runs：未处理窗口先按 retry 记账，避免按 expires_at 优先扫描时低 id 被高 id cursor 越过。
+    retries.update(by_id)
     scanned_max = cursor
     for aid, artifact in sorted(by_id.items(), key=lambda pair: (str(pair[1].get("expires_at") or "9999"), pair[0])):
+        if time.monotonic() > deadline:
+            errors.append("artifact-scan-deadline")
+            break
         if aid in permanent:
             retries.discard(aid)
             continue
@@ -400,7 +418,7 @@ def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tm
         commit = str(run_info.get("head_sha") or "unknown")
         try:
             download_zip(token, f"{API}/repos/{repo}/actions/artifacts/{aid}/zip", zip_path)
-            found = scan_zip(gitleaks, zip_path, commit, item_tmp)
+            found = scan_zip(gitleaks, zip_path, commit, item_tmp, deadline)
             findings.extend(found)
             retries.discard(aid)
             scanned_max = max(scanned_max, aid)
@@ -419,7 +437,10 @@ def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tm
 def run_dependency_gate(command: str, cwd: Path) -> str | None:
     if not command:
         return None
-    proc = subprocess.run(command, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
+    try:
+        proc = subprocess.run(command, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
+    except subprocess.TimeoutExpired:
+        return "dependency-gate-timeout"
     if proc.returncode == 0:
         return None
     return f"dependency-gate-exit-{proc.returncode}"
@@ -508,15 +529,22 @@ def main() -> int:
         state, _sha = load_state(token, args.repo, root, args.state_file)
     except ScanError as error:
         print(f"security-scan: state read failed {error}")
-        state = {"version": 1, "git": {}, "runs": {}, "artifacts": {}}
-        errors.append(str(error))
+        # 状态不可读时不能用空 cursor 重扫/覆写；直接 fail-closed 并告警。
+        try:
+            send_ops_alert(args.repo, [], [f"state-read:{error}"])
+            print("security-scan ops_alert sent")
+        except ScanError as alert_error:
+            print(f"security-scan ops_alert failed {alert_error}", file=sys.stderr)
+        return 1
     dep_error = run_dependency_gate(args.dependency_command, root)
     if dep_error:
         errors.append(dep_error)
+    max_seconds = int(os.environ.get("SECURITY_SCAN_MAX_SECONDS", "2400") or "2400")
+    deadline = time.monotonic() + max_seconds
     with tempfile.TemporaryDirectory(prefix="security-scan-") as tmp_name:
         tmp = Path(tmp_name)
         try:
-            git_findings, git_state = scan_git(root, args.gitleaks, state, tmp)
+            git_findings, git_state = scan_git(root, args.gitleaks, state, tmp, deadline)
             findings.extend(git_findings)
             # workflow_dispatch 可在临时分支做告警演练；git cursor 只跟随默认分支，
             # 否则删除演练分支后 main 与 cursor 不再是祖先链，后续扫描会 fail-closed。
@@ -526,7 +554,7 @@ def main() -> int:
             errors.append(f"git:{error}")
         for kind, processor in (("runs", process_runs), ("artifacts", process_artifacts)):
             try:
-                found, item_errors, section = processor(token, args.repo, args.gitleaks, state, tmp)
+                found, item_errors, section = processor(token, args.repo, args.gitleaks, state, tmp, deadline)
                 findings.extend(found)
                 errors.extend(item_errors)
                 state[kind] = section
