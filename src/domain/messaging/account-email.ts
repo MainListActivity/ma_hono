@@ -4,7 +4,8 @@ import { hashPassword } from "../users/passwords";
 
 type Purpose = "verify" | "reset";
 export type PilotRecipient = { userId: string; email: string };
-type ActionInput = { tenantId: string; purpose: Purpose; email: string; pilot?: PilotRecipient };
+type ActionInput = { tenantId: string; purpose: Purpose; email: string; pilot?: PilotRecipient;
+  userId?: string; pendingOnly?: boolean };
 type ConsumeInput = { tenantId: string; token: string; purpose: Purpose; password: string; pilot?: PilotRecipient };
 const lifetimeMs = { verify: 30 * 60_000, reset: 15 * 60_000 };
 const currentMs = "(unixepoch('subsec') * 1000)";
@@ -27,18 +28,19 @@ const purposeGuard = (purpose: Purpose) => purpose === "reset"
 /** A conflicting existing email or username is a no-op and is never adopted. */
 export async function createAccountEmailSignup(
   db: D1Database, { tenantId, email, username }: { tenantId: string; email: string; username?: string | null }
-): Promise<void> {
+): Promise<boolean> {
   email = email.trim().toLowerCase();
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+$/u.test(email)) return;
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+$/u.test(email)) return false;
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  await db.batch([
+  const [, enrollment] = await db.batch([
     db.prepare(`INSERT INTO users(id,tenant_id,email,email_verified,username,display_name,status,created_at,updated_at,kind)
       SELECT ?,id,?,0,?,?,'provisioned',?,?,'human' FROM tenants WHERE id=? AND status='active'
       ON CONFLICT DO NOTHING`).bind(id,email,username ?? null,username || email.split("@")[0],now,now,tenantId),
     db.prepare(`INSERT INTO account_email_enrollments(tenant_id,user_id)
       SELECT tenant_id,id FROM users WHERE tenant_id=? AND id=? AND changes()=1`).bind(tenantId,id)
   ]);
+  return enrollment.meta.changes === 1;
 }
 
 /** Internal capability: never return this value from an HTTP endpoint or log it.
@@ -58,8 +60,10 @@ export async function issueAccountEmailAction(db: D1Database, input: ActionInput
       (token_hash, tenant_id,user_id,address_digest,purpose,expires_at_ms,credential_updated_at)
       SELECT ?,u.tenant_id,u.id,?,?,${currentMs}+?,${credentialVersion}
       FROM users u WHERE u.tenant_id=? AND u.email=? AND ${eligible}
-      AND ${purposeGuard(purpose)} ${input.pilot ? "AND u.id=? AND " + legacy : ""}`)
-      .bind(digest, addressDigest, purpose, lifetimeMs[purpose], tenantId, email, ...(input.pilot ? [input.pilot.userId] : []))
+      AND ${purposeGuard(purpose)} ${input.pendingOnly ? "AND " + pending : ""}
+      ${input.userId !== undefined ? "AND u.id=?" : ""} ${input.pilot ? "AND u.id=? AND " + legacy : ""}`)
+      .bind(digest, addressDigest, purpose, lifetimeMs[purpose], tenantId, email,
+        ...(input.userId !== undefined ? [input.userId] : []), ...(input.pilot ? [input.pilot.userId] : []))
   ]);
   return results[1].meta.changes === 1 ? { email, token } : null;
 }

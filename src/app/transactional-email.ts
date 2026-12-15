@@ -29,17 +29,21 @@ export function emailActionUrl(authDomain: string, slug: string, kind: Kind, tok
   return url.toString();
 }
 
-export async function deliverAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset"): Promise<void> {
+function sendAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, action: { email: string; token: string }, purpose: "verify" | "reset") {
+  return sha256Base64Url(action.token).then(requestId => options.transport.send({
+    to: action.email, kind: purpose, url: emailActionUrl(authDomain, tenant.slug, purpose, action.token),
+    requestId
+  }));
+}
+
+export async function deliverAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset", pendingOnly = false): Promise<void> {
   if (options.mode === "qa" && tenant.slug !== "ck") return;
   if (options.mode === "live" && !options.tenants.has(tenant.slug)) return;
   const action = await issueAccountEmailAction(options.db, {
-    tenantId: tenant.id, email, purpose, pilot: options.mode === "qa" ? options.recipient : undefined
+    tenantId: tenant.id, email, purpose, pendingOnly, pilot: options.mode === "qa" ? options.recipient : undefined
   });
   if (action === null) return;
-  await options.transport.send({
-    to: action.email, kind: purpose, url: emailActionUrl(authDomain, tenant.slug, purpose, action.token),
-    requestId: await sha256Base64Url(action.token)
-  });
+  await sendAccountEmail(options, authDomain, tenant, action, purpose);
 }
 
 /** Keep existence-dependent work out of the public request/response path in the Worker. */
@@ -103,7 +107,7 @@ function actionPage(c: Context, kind: Kind) {
 }
 
 export function mountTransactionalEmailRoutes(
-  app: Hono, options: TransactionalEmailOptions, authDomain: string, users: UserRepository,
+  app: Hono, options: TransactionalEmailOptions | undefined, authDomain: string, users: UserRepository,
   findTenant: (slug: string) => Promise<TenantTarget | null>,
   resolveSession: ResolveSession = () => null
 ) {
@@ -112,18 +116,57 @@ export function mountTransactionalEmailRoutes(
   const isSameOriginPost = (c: Context) => isTrusted(c)
     && c.req.header("origin") === authOrigin
     && c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json";
+  const limit = bodyLimit({ maxSize: 4096 });
+  const resend = async (c: Context) => {
+    const post = c.req.method === "POST";
+    if (!isTrusted(c)) return c.notFound();
+    c.header("Cache-Control", "no-store");
+    if (post && !isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
+    const slug = c.req.param("tenant");
+    if (!slug) return c.notFound();
+    if (!options || options.mode === "off" ||
+        (options.mode === "qa" ? slug !== "ck" : !options.tenants.has(slug))) {
+      return c.json({ error: "email_service_unavailable" }, 503);
+    }
+    const session = await resolveSession(c);
+    const tenant = await findTenant(slug);
+    if (!session || !tenant || session.tenantId !== tenant.id) {
+      return c.json({ error: "sign_in_required" }, 401);
+    }
+    const user = await users.findUserById(tenant.id, session.userId);
+    const email = normalizeEmailInput(user?.email);
+    if (!user || !email || user.status !== "active" || user.kind === "agent") {
+      return c.json({ error: "sign_in_required" }, 401);
+    }
+    if (options.mode === "qa" && (session.userId !== options.recipient.userId || email !== options.recipient.email)) {
+      return c.json({ error: "email_service_unavailable" }, 503);
+    }
+    if (user.emailVerified) return c.json({ error: "email_already_verified" }, 409);
+    if (!post) return c.json({ available: true });
+    const body = await c.req.json<unknown>().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 0) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    if (!await options.transport.allowRequest(email, connectingIp(c), session)) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const action = await issueAccountEmailAction(options.db, {
+      tenantId: tenant.id, userId: session.userId, email, purpose: "verify",
+      pilot: options.mode === "qa" ? options.recipient : undefined
+    });
+    if (!action) return c.json({ error: "email_resend_ineligible" }, 409);
+    await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify"); });
+    return c.json({ accepted: true }, 202);
+  };
+  app.get("/t/:tenant/email/verification/resend", resend);
+  app.post("/t/:tenant/email/verification/resend", limit, resend);
+  if (!options) return;
   if (options.mode === "live") {
     app.use("/t/:tenant/email/*", async (c, next) =>
       options.tenants.has(c.req.param("tenant")) ? next() : c.notFound());
   }
-  const limit = bodyLimit({ maxSize: 4096 });
-  for (const [route, purpose] of [
-    ["verification/resend", "verify"],
-    ["password/request", "reset"]
-  ] as const) {
-    if (options.mode === "off" || (options.mode === "qa" && purpose !== "verify")) continue;
-    app.post(`/t/:tenant/email/${route}`, limit, async (c) => {
-      if (options.mode === "qa" && c.req.param("tenant") !== "ck") return c.notFound();
+  if (options.mode === "live") {
+    app.post("/t/:tenant/email/password/request", limit, async (c) => {
       if (!isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
       c.header("Cache-Control", "no-store");
       const slug = c.req.param("tenant");
@@ -132,18 +175,9 @@ export function mountTransactionalEmailRoutes(
       const ip = connectingIp(c);
       await backgroundEmailWork(c, async () => {
         if (!email) return;
-        if (options.mode === "qa") {
-          if (body?.email !== options.recipient.email) return;
-          const session = await resolveSession(c);
-          if (!session || session.userId !== options.recipient.userId) return;
-          const tenant = await findTenant(slug);
-          if (!tenant || session.tenantId !== tenant.id || !await options.transport.allowRequest(email, ip)) return;
-          await deliverAccountEmail(options, authDomain, tenant, email, purpose);
-          return;
-        }
         if (!await options.transport.allowRequest(email, ip)) return;
         const tenant = await findTenant(slug);
-        if (tenant) await deliverAccountEmail(options, authDomain, tenant, email, purpose);
+        if (tenant) await deliverAccountEmail(options, authDomain, tenant, email, "reset");
       });
       return c.json({ accepted: true }, 202);
     });

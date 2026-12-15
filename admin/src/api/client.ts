@@ -384,12 +384,8 @@ export const getChallengeInfo = async (
   };
 };
 
-export type EmailRequestKind = "password/request" | "verification/resend";
-
-export const requestAccountEmail = async (
-  tenantSlug: string, kind: EmailRequestKind, email: string
-): Promise<void> => {
-  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/${kind}`, {
+export const requestPasswordReset = async (tenantSlug: string, email: string): Promise<void> => {
+  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/password/request`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     cache: "no-store",
@@ -397,6 +393,16 @@ export const requestAccountEmail = async (
   });
   if (!response.ok || (await response.json()).accepted !== true) throw new Error("email_request_unavailable");
 };
+
+export async function accountVerificationResend(tenantSlug: string, method: "GET" | "POST"): Promise<string | null> {
+  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/verification/resend`, {
+    method, cache: "no-store",
+    ...(method === "POST" ? { headers: { "content-type": "application/json" }, body: "{}" } : {})
+  });
+  const body = await response.json() as { available?: boolean; accepted?: boolean; error?: string };
+  if (method === "GET" ? response.status === 200 && body.available === true : response.status === 202 && body.accepted === true) return null;
+  return body.error ?? "request_failed";
+}
 
 export const loginWithPassword = async (
   tenantSlug: string,
