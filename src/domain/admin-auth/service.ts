@@ -52,11 +52,13 @@ export const loginAdmin = async ({
     } satisfies AdminUser);
 
   const sessionToken = crypto.randomUUID().replaceAll("-", "");
+  const loggedInAt = Date.now();
   const session: AdminSession = {
     id: crypto.randomUUID(),
     adminUserId: user.id,
     sessionTokenHash: await sha256Base64Url(sessionToken),
-    expiresAt: new Date(Date.now() + sessionLifetimeMs).toISOString()
+    createdAt: new Date(loggedInAt).toISOString(),
+    expiresAt: new Date(loggedInAt + sessionLifetimeMs).toISOString()
   };
 
   await adminRepository.createSession(session);

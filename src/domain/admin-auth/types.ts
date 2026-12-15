@@ -10,6 +10,7 @@ export interface AdminSession {
   id: string;
   adminUserId: string;
   sessionTokenHash: string;
+  createdAt?: string;
   expiresAt: string;
 }
 
