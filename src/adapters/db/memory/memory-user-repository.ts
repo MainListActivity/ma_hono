@@ -200,6 +200,21 @@ export class MemoryUserRepository implements UserRepository {
     return { userId: user.id };
   }
 
+  async cancelProvisionedUserById(tenantId: string, userId: string) {
+    const index = this.users.findIndex((user) => user.tenantId === tenantId && user.id === userId);
+    const user = this.users[index];
+    if (!user) return "absent" as const;
+    if ((user.status !== "provisioned" && user.status !== "disabled") || user.kind === "agent" || user.emailVerified) {
+      return "not_provisioned" as const;
+    }
+    this.users.splice(index, 1);
+    for (let i = this.invitations.length - 1; i >= 0; i--) {
+      const invitation = this.invitations[i];
+      if (invitation?.tenantId === tenantId && invitation.userId === user.id) this.invitations.splice(i, 1);
+    }
+    return { userId: user.id };
+  }
+
   private assertUserUnique(user: User): void {
     if (this.users.some((storedUser) => storedUser.tenantId === user.tenantId && storedUser.email === user.email)) {
       throw new Error(`user email already exists for tenant: ${user.tenantId}`);

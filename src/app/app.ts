@@ -424,6 +424,10 @@ class EmptyUserRepository implements UserRepository {
     throw new Error("User repository unavailable");
   }
 
+  async cancelProvisionedUserById(): Promise<never> {
+    throw new Error("User repository unavailable");
+  }
+
   async activateUserByInvitationToken() {
     return {
       kind: "not_found" as const
@@ -4949,15 +4953,27 @@ export const createApp = (options: AppOptions) => {
     if (!scopeGate.ok) return context.json({ error: scopeGate.error }, scopeGate.status);
 
     const tenantId = context.req.param("tenantId");
-    const payload = await context.req.json<{ cancellation_token?: unknown }>().catch(() => null);
+    const payload = await context.req.json<{ cancellation_token?: unknown; user_id?: unknown }>().catch(() => null);
     const proof = payload?.cancellation_token;
-    const validatedProof = z.guid().safeParse(proof);
-    if (!validatedProof.success) {
+    const userId = typeof payload?.user_id === "string" ? payload.user_id.trim() : "";
+    const hasProof = typeof proof === "string" && proof.length > 0;
+    if (hasProof === (userId.length > 0)) {
       return context.json({ error: "invalid_request" }, 400);
     }
     if ((await tenantRepository.findById(tenantId)) === null) return context.json({ error: "tenant_not_found" }, 404);
 
-    const result = await userRepository.cancelProvisionedUser(tenantId, await sha256Base64Url(validatedProof.data));
+    let result: { userId: string } | "reserved" | "absent" | "not_provisioned";
+    if (hasProof) {
+      const validatedProof = z.guid().safeParse(proof);
+      if (!validatedProof.success) {
+        return context.json({ error: "invalid_request" }, 400);
+      }
+      result = await userRepository.cancelProvisionedUser(tenantId, await sha256Base64Url(validatedProof.data));
+    } else {
+      // user.provision 本来就能重签发/使旧激活链接失效；按同租户 user_id 撤销
+      // provisioned 用户不扩大该 scope 的能力边界，但让邀请方无需保存撤销凭证。
+      result = await userRepository.cancelProvisionedUserById(tenantId, userId);
+    }
     if (result === "not_provisioned") return context.json({ error: "invalid_state" }, 409);
     if (typeof result === "object" || result === "reserved") {
       const actor = auditActorFromAuthorization(scopeGate.auth);

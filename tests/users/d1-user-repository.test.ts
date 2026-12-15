@@ -159,6 +159,12 @@ it("persists early cancellation, cascades pending invitations, and preserves act
     expect(await repo.cancelProvisionedUser(tenantId, pendingProof)).toBe("absent");
     await expect(provision("replayed@example.test", pendingProof)).rejects.toThrow();
 
+    const byIdProof = await makeProof();
+    const byId = await provision("cancel-by-id@example.test", byIdProof);
+    expect(await repo.cancelProvisionedUserById(tenantId, byId.user.id)).toEqual({ userId: byId.user.id });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM user_invitations WHERE user_id = ?").bind(byId.user.id).first("n")).toBe(0);
+    expect(await repo.cancelProvisionedUserById(tenantId, byId.user.id)).toBe("absent");
+
     const disabledProof = await makeProof();
     const disabled = await provision("disabled@example.test", disabledProof);
     await repo.updateUser({ ...disabled.user, status: "disabled" });
@@ -175,6 +181,7 @@ it("persists early cancellation, cascades pending invitations, and preserves act
       createPasswordHash: async () => "fixture_password_hash"
     })).toMatchObject({ kind: "activated" });
     expect(await repo.cancelProvisionedUser(tenantId, activeProof)).toBe("not_provisioned");
+    expect(await repo.cancelProvisionedUserById(tenantId, active.user.id)).toBe("not_provisioned");
     expect(await db.prepare("SELECT status FROM users WHERE id = ?").bind(active.user.id).first("status")).toBe("active");
   } finally {
     await platform.dispose();
