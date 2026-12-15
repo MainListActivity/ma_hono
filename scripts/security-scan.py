@@ -230,10 +230,6 @@ def suppress_finding(row: dict) -> bool:
     file_name = str(row.get("File") or "")
     if "PUBLIC_PADDLE_CLIENT_TOKEN" in match:
         return True
-    # 已合并的 scanner 自测使用这个显式假值验证“凭证不进 query”；不是可用凭证。
-    # 拼接写法避免 scanner 源码自身再次形成密钥形态。
-    if "OPS_ALERT_COMPANY_KEY" in match and secret == "fixture-company" + "-key":
-        return True
     if "claim_access_token" in match and ("127.0.0.1" in match or "localhost" in match):
         return True
     if DIGEST_RE.search(match):
