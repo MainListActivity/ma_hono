@@ -1,6 +1,6 @@
 import { sha256Base64Url } from "../../lib/hash";
 import { drainMailAlerts, readMailAlertConfig } from "./company-alert";
-import { deliveryPilotUrl, readDeliveryPilot } from "./delivery-pilot-config";
+import { deliveryPilotDate, deliveryPilotUrl, readDeliveryPilot } from "./delivery-pilot-config";
 import { createTransactionalMailTransport } from "./transport";
 
 /** Static, read-only landing. No login, token consumption, redirect, analytics or form. */
@@ -60,6 +60,16 @@ export async function runDeliveryPilot(env: Record<string, unknown>, now = Date.
       AND NOT EXISTS (SELECT 1 FROM email_delivery_pilot_receipt)`)
       .bind(stamp(), cfg.start, digest).run();
     if (claim.meta.changes !== 1) return;
+    // Durable cross-version and cross-pilot-binding latch. Unlike the isolated
+    // receipts this cannot be reset by replacing a forgotten pilot database.
+    // Consume even if an ACK is lost or delivery later fails (never resend).
+    const once = await primary.prepare(`INSERT INTO d63_delivery_pilot_once(id,claimed_at)
+      VALUES (1,?) ON CONFLICT (id) DO NOTHING`).bind(stamp()).run();
+    if (once.meta.changes !== 1) {
+      await db.prepare(`UPDATE email_delivery_pilot_run SET state='stopped',finished_at=?
+        WHERE id=1 AND state='claimed'`).bind(stamp()).run();
+      return;
+    }
     claimed = true;
 
     let accepted = 0;
@@ -78,7 +88,7 @@ export async function runDeliveryPilot(env: Record<string, unknown>, now = Date.
         else if (admitted === "allowed") {
           const outcome = await transport.send({
             to: email, kind: "verify", url: deliveryPilotUrl.href,
-            requestId: `d63-delivery-${cfg.day}-${provider}`
+            requestId: `d63-delivery-${deliveryPilotDate}-${provider}`
           });
           state = outcome === "sent" ? "provider_accepted"
             : outcome === "suppressed" ? "blocked_or_throttled" : "failed_or_unknown";

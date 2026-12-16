@@ -18,7 +18,7 @@ DOMAIN_ORDER = ("qq.com", "outlook.com", "gmail.com")
 
 def prepare(start, recipients, nonce):
     parsed = dt.datetime.strptime(start, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != start:
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != start or parsed.date().isoformat() != "2026-12-16":
         raise ValueError("bad_start")
     if parsed.date() != (parsed + dt.timedelta(minutes=10, seconds=-1)).date():
         raise ValueError("window_crosses_midnight")

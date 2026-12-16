@@ -5,7 +5,7 @@ import worker from "../../src/index";
 import { resolveMailOptions } from "../../src/app/mail-policy";
 import { sha256Base64Url } from "../../src/lib/hash";
 import { deliveryPilotLanding, runDeliveryPilot } from "../../src/domain/transactional-email/delivery-pilot";
-import { deliveryPilotCron, deliveryPilotUrl } from "../../src/domain/transactional-email/delivery-pilot-config";
+import { deliveryPilotCron, deliveryPilotUrl, readDeliveryPilot } from "../../src/domain/transactional-email/delivery-pilot-config";
 import { mailMac } from "../../src/domain/transactional-email/delivery";
 import { mailFixture } from "./mail-policy-fixture";
 
@@ -49,7 +49,7 @@ async function fixture() {
   prod.sql.exec("CREATE TABLE users (id TEXT PRIMARY KEY, email_verified INTEGER); INSERT INTO users VALUES ('fixture',0)");
   for (const migrationName of [
     "0022_transactional_email_limits.sql", "0023_request_metrics_minute.sql",
-    "0024_transactional_email_outcomes.sql", "0025_delivery.sql"
+    "0024_transactional_email_outcomes.sql", "0025_delivery.sql", "0027_d63_delivery_pilot_once.sql"
   ]) prod.sql.exec(migration(migrationName));
   isolated.sql.exec(schema);
   const digest = await sha256Base64Url(JSON.stringify(["d63-delivery-v1", start, nonce, recipients]));
@@ -99,6 +99,53 @@ describe("operator-only D63 delivery pilot", () => {
     expect(f.prod.sql.prepare("SELECT email_verified FROM users").get()?.email_verified).toBe(0);
     expect(f.prod.sql.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'email_delivery_pilot_%'").all()).toHaveLength(0);
     expect(JSON.stringify(f.receipt())).not.toContain("@");
+  });
+
+  it("permanently refuses a new window and replacement pilot D1 after the first claim", async () => {
+    const first = await fixture(), second = await fixture();
+    await first.fire();
+    const newStart = "2026-12-16T10:01:00Z";
+    const otherNonce = "b".repeat(32);
+    const digest = await sha256Base64Url(JSON.stringify(["d63-delivery-v1", newStart, otherNonce, recipients]));
+    second.isolated.sql.prepare("UPDATE email_delivery_pilot_run SET start=?,manifest_digest=? WHERE id=1")
+      .run(newStart, digest);
+    second.move(60_000);
+    await second.fire({
+      ...second.env, DB: first.prod.binding,
+      EMAIL_DELIVERY_PILOT: JSON.stringify({ ...settings, start: newStart, nonce: otherNonce })
+    });
+    expect(first.emails()).toHaveLength(3);
+    expect(second.network).not.toHaveBeenCalled();
+    expect(second.run()).toBe("stopped");
+    expect(second.receipt()).toHaveLength(0);
+    expect(first.prod.sql.prepare("SELECT count(*) AS n FROM d63_delivery_pilot_once").get()?.n).toBe(1);
+  });
+
+  it("uses the hard UTC cutoff even with a new, otherwise-valid window", async () => {
+    const f = await fixture();
+    const config = (when: string) => ({
+      ...f.env, EMAIL_DELIVERY_PILOT: JSON.stringify({ ...settings, start: when })
+    });
+    const after = "2026-12-17T00:00:00Z";
+    const latest = "2026-12-16T23:50:00Z";
+    const crosses = "2026-12-16T23:50:01Z";
+    expect(readDeliveryPilot(config(after), Date.parse(after)+1)).toBeUndefined();
+    expect(readDeliveryPilot(config(crosses), Date.parse(crosses)+1)).toBeUndefined();
+    expect(readDeliveryPilot(config(latest), Date.parse(after))).toBeUndefined();
+    expect(readDeliveryPilot(config(latest), Date.parse(after)-1)?.endMs).toBe(Date.parse(after));
+  });
+
+  it("never reads or writes a user, credential, entitlement, or session", async () => {
+    const f = await fixture();
+    const statements: string[] = [];
+    const primary = {
+      ...f.prod.binding,
+      prepare(query: string) { statements.push(query); return f.prod.binding.prepare(query); }
+    };
+    await f.fire({ ...f.env, DB: primary });
+    expect(f.emails()).toHaveLength(3);
+    expect(statements.some(sql => /\b(?:users|user_password_credentials|account_email_actions|email_verified|authorization_codes|refresh_tokens|sessions|entitlements)\b/i.test(sql))).toBe(false);
+    expect(statements.some(sql => /INSERT INTO d63_delivery_pilot_once/.test(sql))).toBe(true);
   });
 
   it.each([
@@ -212,6 +259,28 @@ describe("operator-only D63 delivery pilot", () => {
     await f.fire();
     expect(f.network).not.toHaveBeenCalled();
     expect(f.receipt()).toHaveLength(0);
+  });
+
+  it("cannot reattempt after the shared permanent claim was written but its ACK was lost", async () => {
+    const first = await fixture(), second = await fixture();
+    const brokenPrimary = {
+      ...first.prod.binding,
+      prepare(query: string) {
+        const stmt = first.prod.binding.prepare(query);
+        if (!query.includes("INSERT INTO d63_delivery_pilot_once")) return stmt;
+        return { bind: (...args: unknown[]) => ({ run: async () => {
+          await stmt.bind(...args).run();
+          throw new Error("untrusted D1 failure");
+        } }) };
+      }
+    };
+    await expect(first.fire({ ...first.env, DB: brokenPrimary })).rejects.toThrow(/^email_delivery_pilot_failed$/);
+    // Same production D1, even under a different Worker/pilot D1.
+    await second.fire({ ...second.env, DB: first.prod.binding });
+    expect(first.network).not.toHaveBeenCalled();
+    expect(second.network).not.toHaveBeenCalled();
+    expect(first.run()).toBe("claimed");
+    expect(second.run()).toBe("stopped");
   });
 
   it("honors an operator cancellation of a claimed window and does not admit the next address", async () => {
