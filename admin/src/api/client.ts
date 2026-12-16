@@ -391,7 +391,9 @@ export const requestPasswordReset = async (tenantSlug: string, email: string): P
     cache: "no-store",
     body: JSON.stringify({ email })
   });
-  if (!response.ok || (await response.json()).accepted !== true) throw new Error("email_request_unavailable");
+  if (!response.ok) throw new Error("email_request_unavailable");
+  const result = await response.json().catch(() => null) as { accepted?: boolean } | null;
+  if (result?.accepted !== true) throw new Error("email_request_unavailable");
 };
 
 export async function accountVerificationResend(tenantSlug: string, method: "GET" | "POST"): Promise<string | null> {
@@ -399,9 +401,12 @@ export async function accountVerificationResend(tenantSlug: string, method: "GET
     method, cache: "no-store",
     ...(method === "POST" ? { headers: { "content-type": "application/json" }, body: "{}" } : {})
   });
-  const body = await response.json() as { available?: boolean; accepted?: boolean; error?: string };
-  if (method === "GET" ? response.status === 200 && body.available === true : response.status === 202 && body.accepted === true) return null;
-  return body.error ?? "request_failed";
+  const body = await response.json().catch(() => null) as { available?: boolean; accepted?: boolean; error?: string } | null;
+  if (method === "GET" ? response.status === 200 && body?.available === true : response.status === 202 && body?.accepted === true) return null;
+  // During a rolling release the old app used 503 for a deliberately disabled route.
+  if (body?.error === "email_service_unavailable") return body.error;
+  if (response.status >= 500) return "temporarily_unavailable";
+  return typeof body?.error === "string" ? body.error : "request_failed";
 }
 
 export const loginWithPassword = async (
@@ -418,18 +423,24 @@ export const loginWithPassword = async (
   });
 };
 
+export type MagicLinkRequestState = "sent" | "disabled" | "temporarily_unavailable" | "too_many_requests" | "failed";
 export const requestMagicLink = async (
   tenantSlug: string,
   loginChallenge: string,
   email: string
-): Promise<void> => {
+): Promise<MagicLinkRequestState> => {
   const body = new URLSearchParams({ login_challenge: loginChallenge, email });
   const res = await fetch(`${BASE_URL}/login/${tenantSlug}/magic-link/request`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body
   });
-  if (!res.ok) throw new ApiError(res.status, "Failed to send magic link");
+  if (res.ok) return "sent";
+  const payload = await res.json().catch(() => null) as { error?: unknown } | null;
+  if (payload?.error === "email_delivery_unavailable" || payload?.error === "magic_link_login_disabled") return "disabled";
+  if (res.status === 429) return "too_many_requests";
+  if (res.status >= 500) return "temporarily_unavailable";
+  return "failed";
 };
 
 export const consumeMagicLink = async (

@@ -6,6 +6,7 @@ import {
 } from "./transactional-email";
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
 import { Hono, type Context } from "hono";
+import { checkAuthLimit, recordAuthLimit } from "../lib/auth-availability";
 import { getCookie } from "hono/cookie";
 import { routePath } from "hono/route";
 import { cors } from "hono/cors";
@@ -519,6 +520,7 @@ export interface AppOptions {
   /** 邮件投递适配层。缺省 = 无邮件通道：magic_link fail-closed（请求拒绝、配置校验拒绝启用）。 */
   emailSender?: EmailSender;
   transactionalEmail?: TransactionalEmailOptions;
+  unavailableMailSetupTenants?: ReadonlySet<string>;
   managementApiToken: string;
   /** Public protected-resource URI for the operations MCP, when enabled. */
   mcpResource?: string;
@@ -780,7 +782,7 @@ export const createApp = (options: AppOptions) => {
   mountTransactionalEmailRoutes(app, options.transactionalEmail, options.authDomain, userRepository, async (slug) => {
     const resolved = await resolveIssuerContextBySlug({ slug, oidcHost, tenantRepository });
     return resolved?.tenant ?? null;
-  }, authorizeSessionResolver);
+  }, authorizeSessionResolver, options.unavailableMailSetupTenants);
   const mcpRegistrationBuckets = new Map<string, { windowStartedAt: number; count: number }>();
 
 
@@ -1683,7 +1685,7 @@ export const createApp = (options: AppOptions) => {
       if (policy.password.enabled) {
         methods.push({ method: "password", allow_registration: policy.password.allowRegistration });
       }
-      if (policy.emailMagicLink.enabled) {
+      if (policy.emailMagicLink.enabled && emailSender !== undefined) {
         methods.push({ method: "magic_link", allow_registration: policy.emailMagicLink.allowRegistration });
       }
       if (policy.passkey.enabled) {
@@ -1779,8 +1781,11 @@ export const createApp = (options: AppOptions) => {
     const loginChallengeToken = String(formData.get("login_challenge") ?? "");
     const rateAccount = `${issuerContext.tenant.id}:${String(formData.get("username") ?? "")}`;
     const rateIp = connectingIp(context);
-    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.allow("password_login", rateIp, rateAccount))) {
-      return context.json({ error: "too_many_requests" }, 429);
+    const limiter = options.authRateLimiter;
+    if (limiter !== undefined) {
+      const admission = await checkAuthLimit("password_login", () => limiter.allow("password_login", rateIp, rateAccount));
+      if (admission === "unavailable") return context.json({ error: "temporarily_unavailable" }, 503);
+      if (admission === "limited") return context.json({ error: "too_many_requests" }, 429);
     }
 
     const result = await authenticateWithPassword({
@@ -1794,8 +1799,9 @@ export const createApp = (options: AppOptions) => {
     });
 
     if (result.kind === "rejected") {
-      if (result.reason === "invalid_credentials" && options.authRateLimiter !== undefined) {
-        await options.authRateLimiter.record("password_login", rateIp, rateAccount);
+      if (result.reason === "invalid_credentials" && limiter !== undefined &&
+          !(await recordAuthLimit("password_login", () => limiter.record("password_login", rateIp, rateAccount)))) {
+        return context.json({ error: "temporarily_unavailable" }, 503);
       }
       const status =
         result.reason === "password_login_disabled"
@@ -2029,6 +2035,10 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
+    // No sender is an intentionally unavailable method, not an upstream failure.
+    // Decline before using account input, the challenge store, or rate-limit writes.
+    if (emailSender === undefined) return context.json({ error: "email_delivery_unavailable" }, 403);
+
     let formData: FormData;
     try {
       formData = await context.req.formData();
@@ -2038,13 +2048,16 @@ export const createApp = (options: AppOptions) => {
 
     const rateAccount = `${issuerContext.tenant.id}:${String(formData.get("email") ?? "")}`;
     const rateIp = connectingIp(context);
-    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.admit("magic_link_request", rateIp, rateAccount))) {
-      return context.json({ error: "too_many_requests" }, 429);
+    const limiter = options.authRateLimiter;
+    if (limiter !== undefined) {
+      const admission = await checkAuthLimit("magic_link_request", () => limiter.admit("magic_link_request", rateIp, rateAccount));
+      if (admission === "unavailable") return context.json({ error: "temporarily_unavailable" }, 503);
+      if (admission === "limited") return context.json({ error: "too_many_requests" }, 429);
     }
 
     const result = await requestMagicLink({
       email: String(formData.get("email") ?? ""),
-      emailDeliveryAvailable: emailSender !== undefined,
+      emailDeliveryAvailable: true,
       issuer: issuerContext.issuer,
       loginChallengeRepository: loginChallengeLookupRepository,
       loginChallengeToken: String(formData.get("login_challenge") ?? ""),
@@ -2057,10 +2070,6 @@ export const createApp = (options: AppOptions) => {
       if (result.reason === "magic_link_login_disabled") {
         return context.json({ error: "magic_link_login_disabled" }, 403);
       }
-      if (result.reason === "email_delivery_unavailable") {
-        return context.json({ error: "email_delivery_unavailable" }, 503);
-      }
-
       // For user_not_found and invalid_login_challenge we return 400 to avoid leaking info
       return context.json({ error: "invalid_request" }, 400);
     }
@@ -2079,9 +2088,6 @@ export const createApp = (options: AppOptions) => {
       tenantDisplayName: issuerContext.tenant.displayName,
       expiresMinutes: 15
     });
-    if (emailSender === undefined) {
-      return context.json({ error: "email_delivery_unavailable" }, 503);
-    }
     await emailSender.send({ to: String(formData.get("email") ?? "").trim(), ...rendered });
 
     await recordAuditEventBestEffort({
@@ -3227,9 +3233,16 @@ export const createApp = (options: AppOptions) => {
     const rateClientId = formData.get("client_id")?.toString() || basicAuthorizationClientId(context.req.header("authorization"));
     const rateAccount = `${issuerContext.tenant.id}:${rateClientId}`;
     const rateIp = connectingIp(context);
-    if (options.authRateLimiter !== undefined && !(await options.authRateLimiter.allow("token_exchange", rateIp, rateAccount))) {
-      setTokenResponseHeaders();
-      return context.json({ error: "too_many_requests" }, 429);
+    const limiter = options.authRateLimiter;
+    if (limiter !== undefined) {
+      const admission = await checkAuthLimit("token_exchange", () => limiter.allow("token_exchange", rateIp, rateAccount));
+      if (admission !== "allowed") {
+        setTokenResponseHeaders();
+        // Never replay a code or omit the limiter when its store is unavailable.
+        return admission === "unavailable"
+          ? context.json({ error: "temporarily_unavailable" }, 503)
+          : context.json({ error: "too_many_requests" }, 429);
+      }
     }
 
     const grantType = String(formData.get("grant_type") ?? "");
@@ -3273,8 +3286,10 @@ export const createApp = (options: AppOptions) => {
     }
 
     if (result.kind === "error") {
-      if (options.authRateLimiter !== undefined) {
-        await options.authRateLimiter.record("token_exchange", rateIp, rateAccount);
+      if (limiter !== undefined &&
+          !(await recordAuthLimit("token_exchange", () => limiter.record("token_exchange", rateIp, rateAccount)))) {
+        setTokenResponseHeaders();
+        return context.json({ error: "temporarily_unavailable" }, 503);
       }
       await recordAuditEventBestEffort({
         actorType: "oidc_client",

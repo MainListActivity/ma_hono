@@ -2,6 +2,25 @@ import { drainMailAlerts, readMailAlertConfig } from "../domain/transactional-em
 import { createTransactionalMailTransport } from "../domain/transactional-email/transport";
 import type { TransactionalEmailOptions } from "./transactional-email";
 
+function parseLiveMailTenants(raw: unknown): ReadonlySet<string> | undefined {
+  // Only an absent binding defaults to ck. Empty or malformed lists fail closed.
+  if (raw !== undefined && typeof raw !== "string") return;
+  const tenants = new Set<string>();
+  for (const entry of (raw ?? "ck").split(",")) {
+    const slug = entry.trim();
+    if (!/^[a-z0-9][a-z0-9-]*$/u.test(slug)) return;
+    tenants.add(slug);
+  }
+  return tenants;
+}
+
+/** Only the explicitly enabled tenant can see a setup failure. This never authorizes a send. */
+export function unavailableMailSetupTenants(env: Record<string, unknown>): ReadonlySet<string> | undefined {
+  if (env.EMAIL_MODE === "qa") return new Set(["ck"]);
+  if (env.EMAIL_MODE === "live") return parseLiveMailTenants(env.EMAIL_LIVE_TENANTS);
+  return undefined;
+}
+
 // Resolve on every request. Neither an API key nor the QA rollout may turn on
 // global passwordless registration. A missing/invalid policy has no mail routes.
 export function resolveMailOptions(
@@ -17,17 +36,8 @@ export function resolveMailOptions(
       && elapsed >= 0 && elapsed < 30 * 60_000) return { mode, db };
   }
   if (mode !== "qa" && mode !== "live") return;
-  // Only an absent binding defaults to ck. Empty or malformed lists fail closed.
-  const tenants = new Set<string>();
-  if (mode === "live") {
-    const raw = env.EMAIL_LIVE_TENANTS;
-    if (raw !== undefined && typeof raw !== "string") return;
-    for (const entry of (raw ?? "ck").split(",")) {
-      const slug = entry.trim();
-      if (!/^[a-z0-9][a-z0-9-]*$/u.test(slug)) return;
-      tenants.add(slug);
-    }
-  }
+  const tenants = mode === "live" ? parseLiveMailTenants(env.EMAIL_LIVE_TENANTS) : new Set<string>();
+  if (!tenants) return;
   if (env.EMAIL_WEBHOOK_ENABLED !== undefined && typeof env.EMAIL_WEBHOOK_ENABLED !== "string") return;
   const alerts = readMailAlertConfig(env);
   if (!alerts) return;

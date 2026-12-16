@@ -5,6 +5,7 @@ import type { createTransactionalMailTransport } from "../domain/transactional-e
 import { activateUser } from "../domain/users/activate-user";
 import type { UserRepository } from "../domain/users/repository";
 import { sha256Base64Url } from "../lib/hash";
+import { warnAuthAvailability } from "../lib/auth-availability";
 
 type Kind = "verify" | "reset" | "invite";
 type MailTransport = NonNullable<ReturnType<typeof createTransactionalMailTransport>>;
@@ -112,7 +113,8 @@ function actionPage(c: Context, kind: Kind) {
 export function mountTransactionalEmailRoutes(
   app: Hono, options: TransactionalEmailOptions | undefined, authDomain: string, users: UserRepository,
   findTenant: (slug: string) => Promise<TenantTarget | null>,
-  resolveSession: ResolveSession = () => null
+  resolveSession: ResolveSession = () => null,
+  unavailableSetupTenants?: ReadonlySet<string>
 ) {
   const authOrigin = new URL(`https://${authDomain}`).origin;
   const isTrusted = (c: Context) => new URL(c.req.url).origin === authOrigin;
@@ -127,39 +129,53 @@ export function mountTransactionalEmailRoutes(
     if (post && !isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
     const slug = c.req.param("tenant");
     if (!slug) return c.notFound();
+    const unavailable = () => c.json({ error: "email_service_unavailable" }, 403);
+    if (!options && unavailableSetupTenants?.has(slug)) {
+      warnAuthAvailability("verification_resend", "initialize_mail");
+      return c.json({ error: "temporarily_unavailable" }, 503);
+    }
     if (!options || options.mode === "off" ||
         (options.mode === "qa" ? slug !== "ck" : !options.tenants.has(slug))) {
-      return c.json({ error: "email_service_unavailable" }, 503);
+      return unavailable();
     }
-    const session = await resolveSession(c);
-    const tenant = await findTenant(slug);
-    if (!session || !tenant || session.tenantId !== tenant.id) {
-      return c.json({ error: "sign_in_required" }, 401);
+
+    try {
+      const session = await resolveSession(c);
+      const tenant = await findTenant(slug);
+      if (!session || !tenant || session.tenantId !== tenant.id) {
+        return c.json({ error: "sign_in_required" }, 401);
+      }
+      if (options.mode === "qa" && session.userId !== options.recipient.userId) return unavailable();
+      const user = await users.findUserById(tenant.id, session.userId);
+      const email = normalizeEmailInput(user?.email);
+      if (!user || !email || user.status !== "active" || user.kind === "agent") {
+        return c.json({ error: "sign_in_required" }, 401);
+      }
+      if (options.mode === "qa" && email !== options.recipient.email) return unavailable();
+      if (user.emailVerified) return c.json({ error: "email_already_verified" }, 409);
+      if (!post) return c.json({ available: true });
+      const body = await c.req.json<unknown>().catch(() => null);
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 0) {
+        return c.json({ error: "invalid_request" }, 400);
+      }
+      const admission = await options.transport.checkRequest(email, connectingIp(c), session);
+      if (admission === "unavailable") {
+        warnAuthAvailability("verification_resend", "limit_check");
+        return c.json({ error: "temporarily_unavailable" }, 503);
+      }
+      if (admission === "limited") return c.json({ error: "rate_limited" }, 429);
+
+      const action = await issueAccountEmailAction(options.db, {
+        tenantId: tenant.id, userId: session.userId, email, purpose: "verify",
+        pilot: options.mode === "qa" ? options.recipient : undefined
+      });
+      if (!action) return c.json({ error: "email_resend_ineligible" }, 409);
+      await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify"); });
+      return c.json({ accepted: true }, 202);
+    } catch (error) {
+      warnAuthAvailability("verification_resend", "prepare_verification", error);
+      return c.json({ error: "temporarily_unavailable" }, 503);
     }
-    const user = await users.findUserById(tenant.id, session.userId);
-    const email = normalizeEmailInput(user?.email);
-    if (!user || !email || user.status !== "active" || user.kind === "agent") {
-      return c.json({ error: "sign_in_required" }, 401);
-    }
-    if (options.mode === "qa" && (session.userId !== options.recipient.userId || email !== options.recipient.email)) {
-      return c.json({ error: "email_service_unavailable" }, 503);
-    }
-    if (user.emailVerified) return c.json({ error: "email_already_verified" }, 409);
-    if (!post) return c.json({ available: true });
-    const body = await c.req.json<unknown>().catch(() => null);
-    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 0) {
-      return c.json({ error: "invalid_request" }, 400);
-    }
-    if (!await options.transport.allowRequest(email, connectingIp(c), session)) {
-      return c.json({ error: "rate_limited" }, 429);
-    }
-    const action = await issueAccountEmailAction(options.db, {
-      tenantId: tenant.id, userId: session.userId, email, purpose: "verify",
-      pilot: options.mode === "qa" ? options.recipient : undefined
-    });
-    if (!action) return c.json({ error: "email_resend_ineligible" }, 409);
-    await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify"); });
-    return c.json({ accepted: true }, 202);
   };
   app.get("/t/:tenant/email/verification/resend", resend);
   app.post("/t/:tenant/email/verification/resend", limit, resend);

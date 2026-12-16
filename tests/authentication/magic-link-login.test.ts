@@ -518,6 +518,7 @@ describe("magic link login", () => {
       loginChallengeLookupRepository: loginChallengeRepository,
       loginChallengeRepository,
       magicLinkRepository: new MemoryMagicLinkRepository(),
+      emailSender: new MemoryEmailSender(),
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
       managementApiToken: "",
@@ -662,7 +663,7 @@ describe("magic link fail-closed without email delivery", () => {
       method: "POST"
     });
 
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(403);
     const body = await response.json() as Record<string, unknown>;
     expect(body.error).toBe("email_delivery_unavailable");
     expect(body.magic_link_token).toBeUndefined();

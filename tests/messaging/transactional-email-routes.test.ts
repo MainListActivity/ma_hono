@@ -19,13 +19,14 @@ it("resend requires a same-tenant session and rate-limits its own account and IP
     displayName: "Owner", status: "active", createdAt: "0", updatedAt: "0"
   }] });
   const allowRequest = vi.fn(async () => false);
+  const checkRequest = vi.fn(async () => "limited" as const);
   const send = vi.fn(async () => "sent" as const);
   const host = "auth.example.test", origin = "https://" + host;
   const ip = "192.0.2.1";
   const app = new Hono();
   let session: typeof account | null = null;
   mountTransactionalEmailRoutes(app, {
-    mode: "live", tenants: new Set([tenant.slug]), db: {} as D1Database, transport: { send, allowRequest }
+    mode: "live", tenants: new Set([tenant.slug]), db: {} as D1Database, transport: { send, allowRequest, checkRequest }
   }, host, users, async () => tenant, () => session);
   const post = (body: object) => app.request(origin + "/t/ck/email/verification/resend", {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": ip },
@@ -36,11 +37,12 @@ it("resend requires a same-tenant session and rate-limits its own account and IP
   expect((await post({})).status).toBe(401);
   session = account;
   expect((await post({ email: "different@example.test" })).status).toBe(400);
-  expect(allowRequest).not.toHaveBeenCalled();
+  expect(checkRequest).not.toHaveBeenCalled();
   const limited = await post({});
   expect(limited.status).toBe(429);
   expect(await limited.json()).toEqual({ error: "rate_limited" });
-  expect(allowRequest).toHaveBeenCalledExactlyOnceWith(email, ip, account);
+  expect(checkRequest).toHaveBeenCalledExactlyOnceWith(email, ip, account);
+  expect(allowRequest).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 });
 
@@ -60,14 +62,15 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
     const sent: Array<{ url: string; kind: string }> = [];
     const send = vi.fn(async (input: { url: string; kind: string }) => { sent.push(input); return "sent" as const; });
     const allowRequest = vi.fn(async () => true);
+    const checkRequest = vi.fn(async () => "allowed" as const);
     const live = resolveMailOptions({ ...mailFixture, EMAIL_MODE: "live" }, db, "example.test");
     if (live?.mode !== "live") throw new Error("expected live");
-    mountTransactionalEmailRoutes(app, { ...live, transport: { send, allowRequest } }, host, users,
+    mountTransactionalEmailRoutes(app, { ...live, transport: { send, allowRequest, checkRequest } }, host, users,
       async slug => ({ ...tenant, slug }));
     for (const path of ["verification/resend", "password/request", "action/verify", "action/reset", "action/invite"]) {
       const url = origin + "/t/company/email/" + path;
       expect((await app.request(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "known@example.test" }) })).status).toBe(path === "verification/resend" ? 503 : 404);
+        body: JSON.stringify({ email: "known@example.test" }) })).status).toBe(path === "verification/resend" ? 403 : 404);
       if (path.startsWith("action/")) expect((await app.request(url)).status).toBe(404);
     }
     expect(allowRequest).not.toHaveBeenCalled();
@@ -82,7 +85,7 @@ it("D63 routes stay neutral, bind POST to origin, and GET does not consume", asy
     expect([known.status, unknown.status]).toEqual([401,401]);
     expect(await known.text()).toBe(await unknown.text());
     expect(allowRequest).not.toHaveBeenCalled();
-    await deliverAccountEmail({ ...live, transport: { send, allowRequest } }, host, tenant, "known@example.test", "verify", true);
+    await deliverAccountEmail({ ...live, transport: { send, allowRequest, checkRequest } }, host, tenant, "known@example.test", "verify", true);
     expect(sent).toHaveLength(1);
     const verifyUrl = new URL(sent[0]!.url);
     const token = new URLSearchParams(verifyUrl.hash.slice(1)).get("token")!;

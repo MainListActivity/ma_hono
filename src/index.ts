@@ -20,7 +20,7 @@ import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
 import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
 import { receiveDelivery } from "./domain/transactional-email/delivery";
-import { resolveMailOptions } from "./app/mail-policy";
+import { resolveMailOptions, unavailableMailSetupTenants } from "./app/mail-policy";
 import { runMailSmoke } from "./domain/transactional-email/smoke";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
@@ -160,8 +160,10 @@ export default {
       return new Uint8Array(await totpKeyObject!.arrayBuffer());
     };
 
+    const transactionalEmail = resolveMailOptions(env, runtimeConfig.db, platformConfig.rootDomain, executionContext);
     const app = createApp({
-      transactionalEmail: resolveMailOptions(env, runtimeConfig.db, platformConfig.rootDomain, executionContext),
+      transactionalEmail,
+      unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>
         cachedMetadataRead("test-user-disable-pattern", "singleton", () => loadTestUserDisableEmailPattern(runtimeConfig.db), runtimeConfig.db),
       adminBootstrapPasswordHash: platformConfig.adminBootstrapPasswordHash,

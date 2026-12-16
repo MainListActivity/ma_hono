@@ -40,6 +40,8 @@ const chinese = {
   noAccount: "还没有账号？",
   register: "注册",
   magicLinkFailed: "发送登录链接失败 — 请重试",
+  magicLinkDisabled: "当前不提供邮件链接登录。请改用密码或通行密钥；没有其他方式时请联系管理员。",
+  signInTemporarilyUnavailable: "暂时无法完成登录。请稍后重试，或返回原应用重新打开登录。",
   checkEmail: "请查收邮箱",
   magicLinkDescription: "我们会向你的邮箱发送一个一次性登录链接，点击即可完成登录，无需密码。",
   sending: "发送中…",
@@ -142,6 +144,8 @@ const english: typeof chinese = {
   noAccount: "Don’t have an account?",
   register: "Register",
   magicLinkFailed: "Could not send a sign-in link. Try again.",
+  magicLinkDisabled: "Email-link sign-in is unavailable. Use your password or passkey, or contact your administrator.",
+  signInTemporarilyUnavailable: "Sign-in is temporarily unavailable. Try again later, or restart sign-in from the original app.",
   checkEmail: "Check your email",
   magicLinkDescription: "We’ll email you a one-time sign-in link. No password needed.",
   sending: "Sending…",
@@ -209,7 +213,9 @@ const withErrorAndMethodLabels = (messages: typeof chinese) => ({
   loginErrors: {
     invalid_credentials: messages.invalidCredentials,
     invalid_request: messages.expiredSession,
-    password_login_disabled: messages.passwordDisabled
+    password_login_disabled: messages.passwordDisabled,
+    temporarily_unavailable: messages.signInTemporarilyUnavailable,
+    too_many_requests: messages.tooManyAttempts
   } as Record<string, string>,
   registerErrors: {
     email_already_exists: messages.emailExists,

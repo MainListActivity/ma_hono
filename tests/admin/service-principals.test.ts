@@ -198,7 +198,7 @@ describe("admin service principals", () => {
       mode: "live",
       tenants: new Set(["ck"]),
       db: {} as D1Database,
-      transport: { send, allowRequest }
+      transport: { send, allowRequest, checkRequest: async () => "allowed" }
     });
     const sessionToken = await loginAsAdmin(app);
     const principal = await mintPrincipal(app, sessionToken);
