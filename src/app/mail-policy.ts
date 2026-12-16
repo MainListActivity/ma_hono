@@ -14,10 +14,15 @@ function parseLiveMailTenants(raw: unknown): ReadonlySet<string> | undefined {
   return tenants;
 }
 
+function verifyOnlyTenants(raw: unknown): ReadonlySet<string> | undefined {
+  return parseLiveMailTenants(raw)?.has("ck") ? new Set(["ck"]) : undefined;
+}
+
 /** Only the explicitly enabled tenant can see a setup failure. This never authorizes a send. */
 export function unavailableMailSetupTenants(env: Record<string, unknown>): ReadonlySet<string> | undefined {
   if (env.EMAIL_MODE === "qa") return new Set(["ck"]);
   if (env.EMAIL_MODE === "live") return parseLiveMailTenants(env.EMAIL_LIVE_TENANTS);
+  if (env.EMAIL_MODE === "verify_only") return verifyOnlyTenants(env.EMAIL_LIVE_TENANTS);
   return undefined;
 }
 
@@ -35,17 +40,24 @@ export function resolveMailOptions(
     if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(env.EMAIL_LIVE_STOPPED_AT)
       && elapsed >= 0 && elapsed < 30 * 60_000) return { mode, db };
   }
-  if (mode !== "qa" && mode !== "live") return;
-  const tenants = mode === "live" ? parseLiveMailTenants(env.EMAIL_LIVE_TENANTS) : new Set<string>();
+  if (mode !== "qa" && mode !== "live" && mode !== "verify_only") return;
+  const tenants = mode === "verify_only" ? verifyOnlyTenants(env.EMAIL_LIVE_TENANTS)
+    : mode === "live" ? parseLiveMailTenants(env.EMAIL_LIVE_TENANTS) : new Set<string>();
   if (!tenants) return;
   if (env.EMAIL_WEBHOOK_ENABLED !== undefined && typeof env.EMAIL_WEBHOOK_ENABLED !== "string") return;
   const alerts = readMailAlertConfig(env);
   if (!alerts) return;
 
   let pilot: { email: string; userId: string; proofKey: string; verifyPrefix: string } | undefined;
-  if (mode === "qa") {
+  const qaOnly = env.EMAIL_VERIFY_ONLY_QA_ONLY;
+  if (mode === "verify_only" && qaOnly !== undefined && qaOnly !== "false" && qaOnly !== "true") return;
+  if (mode === "qa" || (mode === "verify_only" && qaOnly === "true")) {
     const { EMAIL_QA_RECIPIENT: email, EMAIL_QA_USER_ID: userId, EMAIL_QA_PROOF_KEY: proofKey } = env;
-    if (email !== `d63-verify@qa.${rootDomain}`
+    const exactD63 = email === `d63-verify@qa.${rootDomain}`;
+    const testKit = mode === "verify_only" && typeof email === "string"
+      && email.split("@").length === 2 && email.split("@")[1] === `qa.${rootDomain}`
+      && /^qa-[a-z0-9-]{1,40}$/u.test(email.split("@")[0]!);
+    if (typeof email !== "string" || (!exactD63 && !testKit)
       || typeof userId !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(userId)
       || typeof proofKey !== "string" || !/^[0-9a-f]{64}$/u.test(proofKey)) return;
     pilot = { email, userId, proofKey, verifyPrefix: `https://auth.${rootDomain}/api/t/ck/email/action/verify#token=` };
@@ -69,7 +81,7 @@ export function resolveMailOptions(
       return result;
     }
   };
-  return pilot
-    ? { mode: "qa", db, transport, recipient: { email: pilot.email, userId: pilot.userId } }
-    : { mode: "live", db, transport, tenants };
+  const recipient = pilot && { email: pilot.email, userId: pilot.userId };
+  if (mode === "verify_only") return { mode, db, transport, tenants, recipient };
+  return recipient ? { mode: "qa", db, transport, recipient } : { mode: "live", db, transport, tenants };
 }

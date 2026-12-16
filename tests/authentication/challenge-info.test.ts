@@ -153,7 +153,8 @@ const makeApp = (
   policyRepo: MemoryClientAuthMethodPolicyRepository,
   transactionalEmail?: TransactionalEmailOptions,
   adminRepository?: MemoryAdminRepository,
-  emailSender?: MemoryEmailSender
+  emailSender?: MemoryEmailSender,
+  tenants = tenantRepository
 ) =>
   createApp({
     transactionalEmail,
@@ -167,7 +168,7 @@ const makeApp = (
     oidcHost: "idp.example.test",
     authDomain: "auth.example.test",
     auditRepository: new MemoryAuditRepository(),
-    tenantRepository,
+    tenantRepository: tenants,
     userRepository: new MemoryUserRepository({ policies: [] }),
     clientRepository,
     clientAuthMethodPolicyRepository: policyRepo,
@@ -388,9 +389,13 @@ it("D63 gates the new API and never makes a registration session before email co
   expect(send).not.toHaveBeenCalled();
 });
 
-it.each(["legacy", "off", "qa", "live", "empty"] as const)("D63 %s keeps normal password registration, login UI and manual invitation behavior", async mode => {
+it.each([
+  ["legacy", "acme"], ["off", "acme"], ["qa", "acme"], ["live", "acme"], ["empty", "acme"],
+  ["off", "ck"], ["verify_only", "ck"], ["verify_only", "acme"]
+] as const)("D63 %s keeps normal password registration, login UI and manual invitation behavior in %s", async (mode, slug) => {
   const raw = "fixture-password-signup";
-  const repo = new TestLoginChallengeRepository([await buildChallenge(raw)]);
+  const issuer = "https://idp.example.test/t/" + slug;
+  const repo = new TestLoginChallengeRepository([{ ...await buildChallenge(raw), issuer }]);
   const policies = new MemoryClientAuthMethodPolicyRepository();
   await policies.create(makePolicy({ password: { enabled: true, allowRegistration: true } }));
   const origin = "https://auth.example.test";
@@ -401,14 +406,18 @@ it.each(["legacy", "off", "qa", "live", "empty"] as const)("D63 %s keeps normal 
     ...(mode === "empty" ? { EMAIL_LIVE_TENANTS: "" } : {})
   },
     { prepare } as unknown as D1Database, "example.test", undefined, provider);
-  expect(mail?.mode).toBe(mode === "qa" || mode === "live" ? mode : undefined);
+  expect(mail?.mode).toBe(mode === "qa" || mode === "live" || mode === "verify_only" ? mode : undefined);
   const adminToken = crypto.randomUUID();
   const admin = new MemoryAdminRepository({ sessions: [{
     id: "session", adminUserId: "administrator", sessionTokenHash: await sha256Base64Url(adminToken),
     expiresAt: new Date(Date.now() + 60_000).toISOString()
   }] });
-  const app = makeApp(repo, policies, mail, admin);
-  const info = await app.request(origin + "/login/acme/challenge-info?login_challenge=" + raw);
+  const tenant = (await tenantRepository.findById("tenant_acme"))!;
+  const tenants = new MemoryTenantRepository([{ ...tenant, slug, issuers: tenant.issuers.map(value => ({
+    ...value, issuerUrl: issuer
+  })) }]);
+  const app = makeApp(repo, policies, mail, admin, undefined, tenants);
+  const info = await app.request(origin + "/login/" + slug + "/challenge-info?login_challenge=" + raw);
   expect(info.status).toBe(200);
   expect(await info.json()).not.toHaveProperty("transactional_email_available");
   const post = (path: string, data: object) => app.request(origin + path, {
@@ -416,14 +425,20 @@ it.each(["legacy", "off", "qa", "live", "empty"] as const)("D63 %s keeps normal 
       ...(path.startsWith("/admin/") ? { Authorization: "Bearer " + adminToken } : {}) },
     body: JSON.stringify(data)
   });
-  expect((await app.request(origin + "/t/acme/email/action/verify")).status).toBe(404);
+  expect((await app.request(origin + "/t/" + slug + "/email/action/verify")).status)
+    .toBe(mode === "verify_only" && slug === "ck" ? 200 : 404);
   if (mode === "empty") expect((await app.request(origin + "/t/ck/email/action/verify")).status).toBe(404);
   const registration = { login_challenge: raw, email: "ordinary@example.test" };
-  expect((await post("/t/acme/register", registration)).status).toBe(400);
-  const result = await post("/t/acme/register", { ...registration, password: "fixture-password" });
+  expect((await post("/t/" + slug + "/register", registration)).status).toBe(400);
+  const result = await post("/t/" + slug + "/register", { ...registration, password: "fixture-password" });
   expect(result.status).toBe(200);
   expect(result.headers.get("set-cookie")).toContain("user_session=");
-  expect((await post("/t/acme/email/password/request", registration)).status).toBe(404);
+  expect((await post("/t/" + slug + "/email/password/request", registration)).status).toBe(404);
+  for (const kind of ["reset", "invite"]) {
+    const path = origin + "/t/" + slug + "/email/action/" + kind;
+    expect((await app.request(path)).status).toBe(404);
+    expect((await post(path.slice(origin.length), registration)).status).toBe(404);
+  }
   const invite = { email: "invitee@example.test", display_name: "Invitee" };
   const users = "/admin/tenants/tenant_acme/users";
   const denied = await post(users, { ...invite, send_invitation: true });
