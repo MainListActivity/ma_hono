@@ -1,5 +1,4 @@
 import { deliveryReady, mailMac, type DeliverySettings } from "./delivery";
-import { deliveryPilotUrl } from "./delivery-pilot-config";
 // Authentication mail only. Do not install this transport as the global magic-link sender.
 export type TransactionalEmailKind = "verify" | "reset" | "invite";
 export type MailAlertCategory = "day_limit" | "month_limit" | "provider_throttle" | "provider_auth" | "bounce_rate" | "complaint_rate";
@@ -9,8 +8,6 @@ export interface MailTransportEnv extends DeliverySettings {
   EMAIL_FROM_DOMAIN?: string;
   EMAIL_FROM?: string;
   pilot?: { email: string; proofKey: string; verifyPrefix: string };
-  /** Server-owned flag only, set by the dedicated UTC cron, not by any account API. */
-  deliveryProbeUntilMs?: number;
 }
 type MailInput = {to: string; kind: TransactionalEmailKind; url: string; requestId: string};
 const address = /^[^@\s<>(),;:\\"\[\]\x00-\x1f\x7f]+@([a-z\d-]+(?:\.[a-z\d-]+)+)$/i;
@@ -19,8 +16,6 @@ const copy = {
   reset: ["重设密码", "请打开以下链接以重设你的密码。"],
   invite: ["接受邀请", "请打开以下链接查看并接受邀请。"],
 } as const;
-const probeCopy = ["[投递测试] 验证你的吉吉账户邮箱",
-  "这是吉吉账户的邮件投递测试，不关联任何账号。无需点击链接、登录或输入密码。"] as const;
 const enc = new TextEncoder();
 const escapeHtml = (value: string) => value
   .replaceAll("&", "&amp;")
@@ -28,9 +23,9 @@ const escapeHtml = (value: string) => value
   .replaceAll(">", "&gt;")
   .replaceAll('"', "&quot;");
 const verificationText = (intro: string, url: string) => `${intro}\n\n${url}\n`;
-const verificationHtml = (intro: string, url: string, subject: string, action: string) => {
+const verificationHtml = (intro: string, url: string) => {
   const href = escapeHtml(url);
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${subject}</title></head><body><p>${intro}</p><p><a href="${href}" style="display:inline-block;padding:10px 18px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px">${action}</a></p></body></html>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证你的吉吉账户邮箱</title></head><body><p>${intro}</p><p><a href="${href}" style="display:inline-block;padding:10px 18px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px">验证邮箱</a></p></body></html>`;
 };
 export function createTransactionalMailTransport(
   env: MailTransportEnv, fetcher: typeof fetch = fetch, now: () => number = Date.now,
@@ -77,9 +72,6 @@ export function createTransactionalMailTransport(
       try {
         if (!address.test(to) || to.length>254 || !/^[a-z0-9_-]{8,128}$/i.test(requestId) ||
             !Object.hasOwn(copy,kind)) return "failed";
-        const probeUntil = env.deliveryProbeUntilMs;
-        if (probeUntil !== undefined && (env.pilot || kind !== "verify" || url !== deliveryPilotUrl.href ||
-          !Number.isFinite(probeUntil) || now() >= probeUntil)) return "failed";
         const target = new URL(url);
         if (target.protocol!=="https:" || target.username || target.password || /[\s\x00-\x1f\x7f]/u.test(url)) return "failed";
         const t = Math.floor(now()/1000), day=new Date(t*1000).toISOString().slice(0,10), month=day.slice(0,7);
@@ -114,7 +106,7 @@ export function createTransactionalMailTransport(
         ]);
         if (blocked.meta.changes===1) await countOutcome(day,"suppressed");
         if (res.meta.changes!==1) return "suppressed";
-        const [subject,intro] = probeUntil === undefined ? copy[kind] : probeCopy;
+        const [subject,intro] = copy[kind];
         const text = kind === "verify"
           ? verificationText(intro, url)
           : intro+"\n\n"+url+"\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。";
@@ -126,10 +118,7 @@ export function createTransactionalMailTransport(
           payload.tags = [{ name: "auth_ref", value: ref }, { name: "auth_day", value: day },
             { name: "auth_mac", value: await mailMac(salt, ref + ":" + recipient + ":" + day) }];
         }
-        if (kind === "verify") payload.html = verificationHtml(intro, url, subject,
-          probeUntil === undefined ? "验证邮箱" : "查看投递测试说明");
-        // A slow budget reservation cannot start a new provider request after the window.
-        if (probeUntil !== undefined && now() >= probeUntil) return "failed";
+        if (kind === "verify") payload.html = verificationHtml(intro, url);
         const signal = AbortSignal.timeout(8000);
         let response: Response;
         try {
