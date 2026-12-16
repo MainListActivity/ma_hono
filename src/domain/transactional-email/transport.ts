@@ -44,23 +44,29 @@ export function createTransactionalMailTransport(
     try { await mailOutcome(env.DB, day, outcome).run(); }
     catch { /* Accounting is best-effort; do not alter delivery, retry, or log. */ }
   }
+  async function checkRequest(email: string, ip: string, account?: { tenantId: string; userId: string }):
+    Promise<"allowed" | "limited" | "unavailable"> {
+    if (!email || email.length>254 || !ip || ip.length>80) return "limited";
+    try {
+      const t = Math.floor(now()/1000), since=t-3600;
+      const rateKey = account ? "account:" + JSON.stringify([account.tenantId, account.userId]) : "recipient:" + email.trim().toLowerCase();
+      const [recipient,origin] = await Promise.all([digest(rateKey),digest("origin:"+ip)]);
+      const [,res] = await env.DB.batch([
+        env.DB.prepare("DELETE FROM transactional_email_attempt WHERE ts<=?").bind(since),
+        env.DB.prepare(`INSERT INTO transactional_email_attempt(ts,recipient,origin)
+          SELECT ?,?,? WHERE
+            (SELECT COUNT(*) FROM transactional_email_attempt WHERE recipient=? AND ts>?)<3 AND
+            (SELECT COUNT(*) FROM transactional_email_attempt WHERE origin=? AND ts>?)<15`)
+          .bind(t,recipient,origin,recipient,since,origin,since),
+      ]);
+      return res.meta.changes===1 ? "allowed" : "limited";
+    } catch { return "unavailable"; }
+  }
   return {
-    async allowRequest(email: string, ip: string, account?: { tenantId: string; userId: string }): Promise<boolean> {
-      if (!email || email.length>254 || !ip || ip.length>80) return false;
-      try {
-        const t = Math.floor(now()/1000), since=t-3600;
-        const rateKey = account ? "account:" + JSON.stringify([account.tenantId, account.userId]) : "recipient:" + email.trim().toLowerCase();
-        const [recipient,origin] = await Promise.all([digest(rateKey),digest("origin:"+ip)]);
-        const [,res] = await env.DB.batch([
-          env.DB.prepare("DELETE FROM transactional_email_attempt WHERE ts<=?").bind(since),
-          env.DB.prepare(`INSERT INTO transactional_email_attempt(ts,recipient,origin)
-            SELECT ?,?,? WHERE
-              (SELECT COUNT(*) FROM transactional_email_attempt WHERE recipient=? AND ts>?)<3 AND
-              (SELECT COUNT(*) FROM transactional_email_attempt WHERE origin=? AND ts>?)<15`)
-            .bind(t,recipient,origin,recipient,since,origin,since),
-        ]);
-        return res.meta.changes===1;
-      } catch { return false; }
+    checkRequest,
+    // Keep the boolean privacy-preserving admission contract for other/background mail paths.
+    async allowRequest(email: string, ip: string, account?: { tenantId: string; userId: string }) {
+      return await checkRequest(email, ip, account) === "allowed";
     },
     async send({to,kind,url,requestId}: MailInput): Promise<"sent"|"suppressed"|"failed"> {
       try {

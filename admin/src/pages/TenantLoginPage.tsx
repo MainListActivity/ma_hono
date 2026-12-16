@@ -386,10 +386,14 @@ function MagicLinkForm({
     setError(null);
     setLoading(true);
     try {
-      await requestMagicLink(tenantSlug, loginChallenge, email);
-      setSent(true);
+      const result = await requestMagicLink(tenantSlug, loginChallenge, email);
+      if (result === "sent") setSent(true);
+      else if (result === "disabled") setError(copy.magicLinkDisabled);
+      else if (result === "temporarily_unavailable") setError(copy.signInTemporarilyUnavailable);
+      else if (result === "too_many_requests") setError(copy.tooManyAttempts);
+      else setError(copy.magicLinkFailed);
     } catch {
-      setError(copy.magicLinkFailed);
+      setError(copy.networkError);
     } finally {
       setLoading(false);
     }

@@ -7,7 +7,7 @@ import { expect, it, vi } from "vitest";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { D1UserRepository } from "../../src/adapters/db/drizzle/runtime";
-import { resolveMailOptions } from "../../src/app/mail-policy";
+import { resolveMailOptions, unavailableMailSetupTenants } from "../../src/app/mail-policy";
 import { mountTransactionalEmailRoutes } from "../../src/app/transactional-email";
 import { createAccountEmailSignup, issueAccountEmailAction } from "../../src/domain/messaging/account-email";
 
@@ -45,6 +45,33 @@ it("requires explicit mode, all alert settings and a single exact QA mailbox and
   expect(options({ EMAIL_MODE: "off", EMAIL_LIVE_STOPPED_AT: "2026-01-01T00:31:00Z" })).toBeUndefined();
 });
 
+it("missing configuration is temporary only for a tenant explicitly intended to be open", async () => {
+  for (const input of [{}, {EMAIL_MODE:"off"}, {EMAIL_MODE:"live", EMAIL_LIVE_TENANTS:""}]) {
+    expect(unavailableMailSetupTenants(input)).toBeUndefined();
+  }
+  const warn = vi.spyOn(console,"warn").mockImplementation(() => undefined);
+  try {
+    const app = new Hono();
+    const configured = { EMAIL_MODE: "live", EMAIL_LIVE_TENANTS: "ck" };
+    expect(resolveMailOptions(configured, {} as D1Database, root)).toBeUndefined();
+    const tenantLookup = vi.fn(async () => null);
+    const sessionLookup = vi.fn(async () => null);
+    mountTransactionalEmailRoutes(app, undefined, host, new MemoryUserRepository(), tenantLookup, sessionLookup,
+      unavailableMailSetupTenants(configured));
+    const opted = await app.request(origin + "/t/ck/email/verification/resend");
+    const other = await app.request(origin + "/t/other/email/verification/resend");
+    expect(opted.status).toBe(503);
+    expect(await opted.json()).toEqual({error:"temporarily_unavailable"});
+    expect(other.status).toBe(403);
+    expect(await other.json()).toEqual({error:"email_service_unavailable"});
+    expect(tenantLookup).not.toHaveBeenCalled();
+    expect(sessionLookup).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("[idp-auth-availability]", {
+      operation: "verification_resend", stage: "initialize_mail", reason: "configuration_unavailable"
+    });
+  } finally { warn.mockRestore(); }
+});
+
 it("explicit live shutdown leaves only a bounded redemption window, without sending bindings", async () => {
   const options = resolveMailOptions({ EMAIL_MODE: "off", EMAIL_LIVE_STOPPED_AT: "2026-01-01T00:29:59Z" },
     {} as D1Database, root, undefined, fetch, now)!;
@@ -57,7 +84,7 @@ it("explicit live shutdown leaves only a bounded redemption window, without send
   }
   expect((await app.request(origin + "/t/ck/email/password/request", { method: "POST" })).status).toBe(404);
   const unavailable = await app.request(origin + "/t/ck/email/verification/resend");
-  expect(unavailable.status).toBe(503);
+  expect(unavailable.status).toBe(403);
   expect(await unavailable.json()).toEqual({ error: "email_service_unavailable" });
 });
 
@@ -94,12 +121,12 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     await db.prepare(`INSERT INTO users(id,tenant_id,email,email_verified,display_name,status,created_at,updated_at,kind)
       VALUES(?,?,?,0,'Not pilot','active','0','0','human')`).bind(otherUserId, tenantId, "outside@example.test").run();
     session = { tenantId, userId: otherUserId };
-    expect((await resend()).status).toBe(503);
+    expect((await resend()).status).toBe(403);
     session = { tenantId, userId };
     for (const address of ["other@example.test", email.toUpperCase(), email + " ", "d63-verify+more@qa.example.test"]) {
       expect((await resend({ email: address })).status).toBe(400);
     }
-    expect((await post("verification/resend", {}, "other")).status).toBe(503);
+    expect((await post("verification/resend", {}, "other")).status).toBe(403);
     for (const path of ["password/request", "action/reset", "action/invite"]) {
       expect((await post(path, { email })).status).toBe(404);
     }
@@ -170,7 +197,7 @@ it("real D1: live resends bind recipient to the session and enforce account and 
       body: JSON.stringify(data)
     });
     expect(await (await off.request(url)).json()).toEqual({ error: "email_service_unavailable" });
-    expect((await post({}, undefined, undefined, off)).status).toBe(503);
+    expect((await post({}, undefined, undefined, off)).status).toBe(403);
     expect((await app.request(url)).status).toBe(401);
     expect((await post({})).status).toBe(401);
     expect((await post({}, undefined, "https://other.example.test")).status).toBe(400);
@@ -201,6 +228,15 @@ it("real D1: live resends bind recipient to the session and enforce account and 
     expect((await post({})).status).toBe(429);
     expect(fetcher).toHaveBeenCalledTimes(15);
     expect((await post({}, "192.0.2.2")).status).toBe(202);
+    const priorProviderCalls = fetcher.mock.calls.length;
+    const priorAlerts = await db.prepare("SELECT COUNT(*) AS n FROM transactional_email_alert").first("n");
+    // Isolated D1 only: remove the rate-attempt store, not a user, to model an unavailable dependency.
+    await db.prepare("DROP TABLE transactional_email_attempt").run();
+    const temporary = await post({}, "192.0.2.3");
+    expect(temporary.status).toBe(503);
+    expect(await temporary.json()).toEqual({ error: "temporarily_unavailable" });
+    expect(fetcher).toHaveBeenCalledTimes(priorProviderCalls);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM transactional_email_alert").first("n")).toBe(priorAlerts);
   } finally { await platform.dispose(); }
 }, 60_000);
 

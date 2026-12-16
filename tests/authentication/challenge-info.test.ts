@@ -3,6 +3,7 @@ import { mailFixture } from "../messaging/mail-policy-fixture";
 import { describe, expect, it, vi } from "vitest";
 import type { TransactionalEmailOptions } from "../../src/app/transactional-email";
 
+import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sender";
 import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
 import { MemoryUserSessionRepository } from "../../src/adapters/db/memory/memory-user-session-repository";
@@ -151,11 +152,13 @@ const makeApp = (
   challengeRepo: TestLoginChallengeRepository,
   policyRepo: MemoryClientAuthMethodPolicyRepository,
   transactionalEmail?: TransactionalEmailOptions,
-  adminRepository?: MemoryAdminRepository
+  adminRepository?: MemoryAdminRepository,
+  emailSender?: MemoryEmailSender
 ) =>
   createApp({
     transactionalEmail,
     adminRepository,
+    emailSender,
     authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
     browserSessionRepository: new MemoryUserSessionRepository(),
     adminBootstrapPasswordHash: "",
@@ -278,7 +281,7 @@ describe("GET /login/:tenant/challenge-info", () => {
       emailMagicLink: { enabled: true, allowRegistration: false },
       passkey: { enabled: true, allowRegistration: false }
     }));
-    const app = makeApp(challengeRepo, policyRepo);
+    const app = makeApp(challengeRepo, policyRepo, undefined, undefined, new MemoryEmailSender());
     const res = await app.request(
       `https://auth.example.test/login/acme/challenge-info?login_challenge=${token}`
     );
@@ -292,6 +295,11 @@ describe("GET /login/:tenant/challenge-info", () => {
     expect(methodNames).toContain("password");
     expect(methodNames).toContain("magic_link");
     expect(methodNames).toContain("passkey");
+    const withoutSender = await makeApp(challengeRepo, policyRepo)
+      .request("https://auth.example.test/login/acme/challenge-info?login_challenge=" + token);
+    expect(withoutSender.status).toBe(200);
+    const missingSenderBody = await withoutSender.json() as {methods: {method:string}[]};
+    expect(missingSenderBody.methods.map(method => method.method)).toEqual(["password","passkey"]);
   });
 
   it("returns only password method when only password is enabled", async () => {
@@ -366,9 +374,9 @@ it("D63 gates the new API and never makes a registration session before email co
   const send = vi.fn(async () => "sent" as const);
   const run = vi.fn(async () => false); // the same public response even for a throttled/unknown request
   const excluded = makeApp(repo, policies, {mode: "live", tenants: new Set(["ck"]),
-    db: {} as D1Database, transport: { allowRequest: run, send }});
+    db: {} as D1Database, transport: { allowRequest: run, checkRequest: async () => "limited", send }});
   expect(await (await excluded.request(challengeInfo)).json()).not.toHaveProperty("transactional_email_available");
-  const on = makeApp(repo, policies, {mode: "live", tenants: new Set(["acme"]), db: {} as D1Database, transport: { allowRequest: run, send }});
+  const on = makeApp(repo, policies, {mode: "live", tenants: new Set(["acme"]), db: {} as D1Database, transport: { allowRequest: run, checkRequest: async () => "limited", send }});
   expect(await (await on.request(challengeInfo)).json()).toHaveProperty("transactional_email_available", true);
   const response = await on.request(origin + "/t/acme/register", {
     method: "POST", headers: {"Content-Type":"application/json"},
