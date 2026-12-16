@@ -32,7 +32,8 @@ const messages = {
 export default function VerificationResendPage() {
   const { tenant = "" } = useParams();
   const [search] = useSearchParams();
-  const language = localeFromUiLocales(search.get("ui_locales")) ?? "zh";
+  const language = localeFromUiLocales(search.get("ui_locales"))
+    ?? localeFromUiLocales(globalThis.navigator?.languages?.join(" ") || globalThis.navigator?.language) ?? "zh";
   const copy = tenantLoginCopy[language];
   const localized = messages[language];
   const [availability, setAvailability] = useState<{ tenant: string; error: string | null }>();
@@ -56,7 +57,7 @@ export default function VerificationResendPage() {
         {status?.error === null ? <AccountEmailForm key={tenant} title={copy.resendVerification}
           copy={{ ...copy, emailAccepted: localized.accepted }} sessionOnly
           requestEmail={async () => {
-            const error = await accountVerificationResend(tenant, "POST");
+            const error = await accountVerificationResend(tenant, "POST", language);
             return error === null ? null : errorMessage(error);
           }} /> : <>
           <h1>{copy.resendVerification}</h1>

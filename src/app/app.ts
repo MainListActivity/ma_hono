@@ -1,7 +1,7 @@
 import type { IdentityMaterialExport } from "../domain/keys/identity-material-export";
 import { type OwnerPolicy, OwnerGrantDenied } from "../domain/tokens/owner-policy";
 import {
-  backgroundEmailWork, connectingIp, deliverAccountEmail, emailActionUrl,
+  backgroundEmailWork, connectingIp, deliverAccountEmail, deliverInvitation, requestMailLocale,
   mountTransactionalEmailRoutes, normalizeEmailInput, type TransactionalEmailOptions
 } from "./transactional-email";
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
@@ -4223,10 +4223,11 @@ export const createApp = (options: AppOptions) => {
       const username = typeof payload.username === "string" && payload.username.trim().length <= 64
         ? payload.username.trim() || null : null;
       const ip = connectingIp(context);
+      const locale = requestMailLocale(context);
       await backgroundEmailWork(context, async () => {
         if (!email || !(await transactionalEmail.transport.allowRequest(email, ip))) return;
         if (!await createAccountEmailSignup(transactionalEmail.db, { tenantId: issuerContext.tenant.id, email, username })) return;
-        await deliverAccountEmail(transactionalEmail, authDomain, issuerContext.tenant, email, "verify", true);
+        await deliverAccountEmail(transactionalEmail, authDomain, issuerContext.tenant, email, "verify", true, locale);
       });
       context.header("Cache-Control", "no-store");
       return context.json({ accepted: true }, 202);
@@ -4693,6 +4694,7 @@ export const createApp = (options: AppOptions) => {
       username?: string | null;
       cancellation_token_hash?: unknown;
       send_invitation?: unknown;
+      recipient_locale?: unknown;
     }>();
     const email = payload.email?.trim() ?? "";
     const displayName = payload.display_name?.trim() ?? "";
@@ -4786,12 +4788,8 @@ export const createApp = (options: AppOptions) => {
 
     if (sendInvitation && transactionalEmail && provisioned.invitationToken !== null) {
       const token = provisioned.invitationToken;
-      const delivery = await transactionalEmail.transport.send({
-        to: provisioned.user.email,
-        kind: "invite",
-        url: emailActionUrl(authDomain, tenant.slug, "invite", token, provisioned.user.id),
-        requestId: await sha256Base64Url(token)
-      });
+      const delivery = await deliverInvitation(transactionalEmail.transport, authDomain,
+        tenant.slug, provisioned.user, token, payload.recipient_locale);
       await recordAuditEventBestEffort({
         actorType: actor.actorType, actorId: actor.actorId, tenantId,
         eventType: "user.invitation.delivery", targetType: "user",
@@ -5020,7 +5018,7 @@ export const createApp = (options: AppOptions) => {
     const userId = context.req.param("userId");
 
     const body = context.req.header("content-type")?.startsWith("application/json")
-      ? await context.req.json<{ send_invitation?: unknown }>().catch(() => null)
+      ? await context.req.json<{ send_invitation?: unknown; recipient_locale?: unknown }>().catch(() => null)
       : {};
     if (!body || (body.send_invitation !== undefined && typeof body.send_invitation !== "boolean")) {
       return context.json({ error: "invalid_request" }, 400);
@@ -5068,11 +5066,8 @@ export const createApp = (options: AppOptions) => {
 
     if (sendInvitation && transactionalEmail) {
       const token = result.invitationToken;
-      const delivery = await transactionalEmail.transport.send({
-        to: result.user.email, kind: "invite",
-        url: emailActionUrl(authDomain, tenant.slug, "invite", token, result.user.id),
-        requestId: await sha256Base64Url(token)
-      });
+      const delivery = await deliverInvitation(transactionalEmail.transport, authDomain,
+        tenant.slug, result.user, token, body.recipient_locale);
       await recordAuditEventBestEffort({
         actorType: actor.actorType, actorId: actor.actorId, tenantId,
         eventType: "user.invitation.delivery", targetType: "user",

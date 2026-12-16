@@ -250,6 +250,10 @@ export const updateClientAuthMethodPolicy = async (
   return res.json() as Promise<{ auth_method_policy: AuthMethodPolicyWire }>;
 };
 
+// Keep language separate from account and recipient data, in particular the
+// session-bound resend POST must retain its strict, empty JSON body.
+const mailLocaleQuery = (locale?: UiLocale) => locale ? "?ui_locales=" + encodeURIComponent(locale) : "";
+
 export const registerUser = async (
   tenantSlug: string,
   payload: {
@@ -257,9 +261,10 @@ export const registerUser = async (
     email: string;
     username?: string;
     password?: string;
-  }
+  },
+  locale?: UiLocale
 ): Promise<Response> => {
-  return fetch(`${BASE_URL}/t/${tenantSlug}/register`, {
+  return fetch(`${BASE_URL}/t/${tenantSlug}/register${mailLocaleQuery(locale)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -384,8 +389,8 @@ export const getChallengeInfo = async (
   };
 };
 
-export const requestPasswordReset = async (tenantSlug: string, email: string): Promise<void> => {
-  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/password/request`, {
+export const requestPasswordReset = async (tenantSlug: string, email: string, locale?: UiLocale): Promise<void> => {
+  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/password/request${mailLocaleQuery(locale)}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     cache: "no-store",
@@ -396,8 +401,8 @@ export const requestPasswordReset = async (tenantSlug: string, email: string): P
   if (result?.accepted !== true) throw new Error("email_request_unavailable");
 };
 
-export async function accountVerificationResend(tenantSlug: string, method: "GET" | "POST"): Promise<string | null> {
-  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/verification/resend`, {
+export async function accountVerificationResend(tenantSlug: string, method: "GET" | "POST", locale?: UiLocale): Promise<string | null> {
+  const response = await fetch(`${BASE_URL}/t/${encodeURIComponent(tenantSlug)}/email/verification/resend${mailLocaleQuery(locale)}`, {
     method, cache: "no-store",
     ...(method === "POST" ? { headers: { "content-type": "application/json" }, body: "{}" } : {})
   });

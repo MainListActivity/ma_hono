@@ -106,6 +106,7 @@ it("real D1 and signed PKCE exchange: own email only, verified once without rese
     expect((await resend({ email: "another@example.test" })).status).toBe(400);
     expect((await resend({}, pilot)).status).toBe(403);
     expect((await resend({}, off)).status).toBe(403);
+    expect((await post("verification/resend?ui_locales=en", {}, off)).status).toBe(403);
     expect((await post("verification/resend", {}, app, web)).status).toBe(400);
     expect(send).not.toHaveBeenCalled();
 
@@ -145,12 +146,19 @@ it("real D1 and signed PKCE exchange: own email only, verified once without rese
       return (await jwtVerify(access_token, publicKey, { issuer, audience: "test-web" })).payload;
     }
     expect(await mint()).toMatchObject({ sub: owner.userId, email_verified: false });
-    expect((await resend()).status).toBe(202);
+    expect((await post("verification/resend?ui_locales=en-GB", {})).status).toBe(202);
     expect(send).toHaveBeenCalledTimes(1);
     const mail = (index: number) => JSON.parse(String(send.mock.calls[index]![1]?.body));
     const tokenOf = (index: number) => new URLSearchParams(new URL(mail(index).text.split("\n")[2]).hash.slice(1)).get("token")!;
     expect(mail(0).to).toEqual([recipient]);
     const token = tokenOf(0);
+    const link = new URL(mail(0).text.split("\n")[2]);
+    expect(mail(0).subject).toBe("Verify your Jiji email address");
+    expect(link.search).toBe("?ui_locales=en");
+    expect(link.hash).toBe("#token=" + token);
+    const english = await app.request(base + "action/verify" + link.search, { headers: { "Accept-Language": "zh-CN" } });
+    expect(english.headers.get("Content-Language")).toBe("en");
+    expect(await english.text()).toContain("Verify your sign-in email");
     const landing = await app.request(base + "action/verify");
     expect(landing.status).toBe(200);
     const html = await landing.text();

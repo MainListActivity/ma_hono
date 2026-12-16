@@ -88,7 +88,7 @@ it("explicit live shutdown leaves only a bounded redemption window, without send
   expect(await unavailable.json()).toEqual({ error: "email_service_unavailable" });
 });
 
-it("real D1: QA issues only for a pinned active subject and verifies once; signs the direct link", async () => {
+it.each(["zh", "en"] as const)("real D1: QA %s issues only for a pinned active subject and verifies once; signs the direct link", async locale => {
   const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
   const db = platform.env.DB;
   try {
@@ -112,7 +112,7 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     const post = (path: string, data: object, slug = "ck") => app.request(origin + "/t/" + slug + "/email/" + path, {
       method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(data)
     });
-    const resend = (data = {}) => post("verification/resend", data);
+    const resend = (data = {}) => post("verification/resend?ui_locales=" + locale, data);
     for (const forbidden of [null, { tenantId: "other", userId }]) {
       session = forbidden;
       expect((await resend()).status).toBe(401);
@@ -141,9 +141,9 @@ it("real D1: QA issues only for a pinned active subject and verifies once; signs
     expect(fetcher).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(fetcher.mock.calls[0]![1]?.body));
     expect(body.to).toEqual([email]);
-    expect(body.from).toBe("吉吉账户 <mail@example.test>");
-    expect(body.subject).toBe("验证你的吉吉账户邮箱");
-    expect(body.html).toContain(">验证邮箱</a>");
+    expect(body.from).toBe(locale === "zh" ? "吉吉账户 <mail@example.test>" : "Jiji Accounts <mail@example.test>");
+    expect(body.subject).toBe(locale === "zh" ? "验证你的吉吉账户邮箱" : "Verify your Jiji email address");
+    expect(body.html).toContain(locale === "zh" ? ">验证邮箱</a>" : ">Verify email</a>");
     expect(body.html).not.toContain("<img");
     expect(JSON.stringify(body)).not.toContain("List-Unsubscribe");
     const url = body.text.split("\n")[2];

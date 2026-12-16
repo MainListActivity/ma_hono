@@ -1,3 +1,4 @@
+import { accountMailCopy } from "../../src/domain/transactional-email/copy";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -17,13 +18,15 @@ const raw = (link=url, marker=proof(link), extras="") =>
   "Please verify:\r\n\r\n" + link.replace("token=", "token=3D=\r\n") + "\r\n";
 const htmlPart = (link=url, suffix="") =>
   "<!doctype html><html><body><p>你刚刚在吉吉请求验证此邮箱。</p><p><a href=\"" + link + "\">验证邮箱</a></p>" + suffix + "</body></html>";
-const multipartRaw = (link=url, htmlLink=link, marker=proof(link), extras="", htmlSuffix="") =>
+const multipartRaw = (link=url, htmlLink=link, marker=proof(link), extras="", htmlSuffix="",
+  localized?: { text: string; html?: string }) =>
   "From: fixture@example.test\r\nX-QA-Proof: " + marker + "\r\n" + extras +
   "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=qa-boundary\r\n\r\n" +
   "--qa-boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" +
-  "你刚刚在吉吉请求验证此邮箱。请在 30 分钟内完成验证，链接仅可使用一次。如果不是你发起的请求，可以忽略这封邮件。\r\n\r\n" + link + "\r\n" +
+  (localized?.text.replaceAll("\n", "\r\n") ??
+    "你刚刚在吉吉请求验证此邮箱。请在 30 分钟内完成验证，链接仅可使用一次。如果不是你发起的请求，可以忽略这封邮件。\r\n\r\n" + link) + "\r\n" +
   "--qa-boundary\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" +
-  htmlPart(htmlLink, htmlSuffix) + "\r\n--qa-boundary--\r\n";
+  (localized?.html ?? htmlPart(htmlLink, htmlSuffix)) + "\r\n--qa-boundary--\r\n";
 type Env = Parameters<typeof inbox.fetch>[1];
 let env: Env;
 let privateKey: CryptoKey;
@@ -86,6 +89,12 @@ it("stores only a sealed link; bearer service reads only; replay cannot renew; p
   const clock = vi.spyOn(Date,"now").mockReturnValue((second+3)*1000);
   try {
     expect(await receive(multipartRaw())).toEqual([]);
+    // Exercise the actual localized bodies and the same signed link, not just
+    // the legacy hard-coded Chinese MIME fixture.
+    for (const locale of ["zh", "en"] as const) {
+      const mail = accountMailCopy("verify", url, locale);
+      expect(await receive(multipartRaw(url, url, proof(), "", "", mail))).toEqual([]);
+    }
     const rows=await stored();
     expect(rows).toHaveLength(1);
     for (const input of [origin,recipient,url.split("#")[1],proof(),proofKey,readToken]) {
