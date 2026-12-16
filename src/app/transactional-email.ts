@@ -1,6 +1,9 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { consumeAccountEmailAction, issueAccountEmailAction, type PilotRecipient } from "../domain/messaging/account-email";
+import {
+  confirmSignedInEmailVerification, consumeAccountEmailAction, issueAccountEmailAction,
+  issueSignedInEmailVerification, type PilotRecipient
+} from "../domain/messaging/account-email";
 import type { createTransactionalMailTransport } from "../domain/transactional-email/transport";
 import { activateUser } from "../domain/users/activate-user";
 import type { UserRepository } from "../domain/users/repository";
@@ -12,6 +15,7 @@ type MailTransport = NonNullable<ReturnType<typeof createTransactionalMailTransp
 type TenantTarget = { id: string; slug: string };
 type Delivery =
   | { mode: "live"; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport }
+  | { mode: "verify_only"; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport; recipient?: PilotRecipient }
   | { mode: "qa"; db: D1Database; transport: MailTransport; recipient: PilotRecipient };
 export type TransactionalEmailOptions = Delivery | { mode: "off"; db: D1Database };
 type ResolveSession = (c: Context) => { tenantId: string; userId: string } | null
@@ -37,7 +41,7 @@ function sendAccountEmail(options: Delivery, authDomain: string, tenant: TenantT
   }));
 }
 
-export async function deliverAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset", pendingOnly = false): Promise<void> {
+export async function deliverAccountEmail(options: Exclude<Delivery, { mode: "verify_only" }>, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset", pendingOnly = false): Promise<void> {
   if (options.mode === "qa" && tenant.slug !== "ck") return;
   if (options.mode === "live" && !options.tenants.has(tenant.slug)) return;
   const action = await issueAccountEmailAction(options.db, {
@@ -110,6 +114,48 @@ function actionPage(c: Context, kind: Kind) {
   </script></body></html>`);
 }
 
+function signedInVerificationPage(c: Context) {
+  const nonce = crypto.randomUUID().replaceAll("-", "");
+  c.header("Cache-Control", "no-store, private");
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("X-Frame-Options", "DENY");
+  c.header("X-Robots-Tag", "noindex, nofollow");
+  c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
+  // A GET or a mailbox scanner never confirms. Strip the bearer proof from the address bar;
+  // browsers with a different session can sign in and reopen the original email link.
+  return c.html(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证登录邮箱</title></head><body>
+  <h1>验证登录邮箱</h1><p>请在已登录同一吉吉账户的浏览器中确认，不需要修改密码。</p>
+  <button type="button">确认验证邮箱</button><p role="status" aria-live="polite"></p>
+  <script nonce="${nonce}">const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+  history.replaceState(null, "", location.pathname);
+  const button = document.querySelector("button");
+  const status = document.querySelector("[role=status]");
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) { button.disabled = true; status.textContent = "链接无效或已过期。请重新获取。"; }
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    let result;
+    try {
+      result = await fetch(location.pathname, {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        credentials:"same-origin", cache:"no-store", redirect:"error", body:JSON.stringify({token})
+      });
+    } catch {}
+    if (result?.ok) {
+      status.textContent = "邮箱已验证。请关闭此标签页，回原工作区设置继续结账。";
+      button.hidden = true;
+    } else if (result?.status === 401) {
+      status.textContent = "尚未验证。请登录发起重发的同一账户，再从邮件重新打开原链接。";
+    } else if (result?.status === 400 || result?.status === 404) {
+      status.textContent = "此账号无法使用此链接，或链接已使用、过期。请确认已登录发起重发的账号，再打开邮件；需要时可重新发送。";
+    } else {
+      status.textContent = "暂时无法确认验证结果。可返回原工作区检查状态，或稍后重试。";
+      button.disabled = false;
+    }
+  });
+  </script></body></html>`);
+}
+
 export function mountTransactionalEmailRoutes(
   app: Hono, options: TransactionalEmailOptions | undefined, authDomain: string, users: UserRepository,
   findTenant: (slug: string) => Promise<TenantTarget | null>,
@@ -122,6 +168,24 @@ export function mountTransactionalEmailRoutes(
     && c.req.header("origin") === authOrigin
     && c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json";
   const limit = bodyLimit({ maxSize: 4096 });
+  const isDeliveryTenant = (mail: Delivery, slug: string) => {
+    if (mail.mode === "qa") return slug === "ck";
+    return (mail.mode !== "verify_only" || slug === "ck") && mail.tenants.has(slug);
+  };
+  // This unauthenticated, no-store hint is configuration only and never looks up a recipient.
+  // A QA-only window stays invisible to ordinary checkout users. The resend endpoint itself
+  // remains authoritative and requires an exact same-origin authenticated session.
+  app.get("/t/:tenant/email/verification/resend/availability", c => {
+    if (!isTrusted(c)) return c.notFound();
+    const origin = c.req.header("origin");
+    c.header("Vary", "Origin");
+    c.header("Cache-Control", "no-store");
+    if (authDomain.startsWith("auth.") && origin === `https://l.${authDomain.slice(5)}`) {
+      c.header("Access-Control-Allow-Origin", origin);
+    }
+    return c.json({ available: options?.mode === "verify_only" && !options.recipient
+      && isDeliveryTenant(options, c.req.param("tenant")) });
+  });
   const resend = async (c: Context) => {
     const post = c.req.method === "POST";
     if (!isTrusted(c)) return c.notFound();
@@ -134,8 +198,7 @@ export function mountTransactionalEmailRoutes(
       warnAuthAvailability("verification_resend", "initialize_mail");
       return c.json({ error: "temporarily_unavailable" }, 503);
     }
-    if (!options || options.mode === "off" ||
-        (options.mode === "qa" ? slug !== "ck" : !options.tenants.has(slug))) {
+    if (!options || options.mode === "off" || !isDeliveryTenant(options, slug)) {
       return unavailable();
     }
 
@@ -145,13 +208,14 @@ export function mountTransactionalEmailRoutes(
       if (!session || !tenant || session.tenantId !== tenant.id) {
         return c.json({ error: "sign_in_required" }, 401);
       }
-      if (options.mode === "qa" && session.userId !== options.recipient.userId) return unavailable();
+      const pinned = options.mode === "live" ? undefined : options.recipient;
+      if (pinned && session.userId !== pinned.userId) return unavailable();
       const user = await users.findUserById(tenant.id, session.userId);
       const email = normalizeEmailInput(user?.email);
       if (!user || !email || user.status !== "active" || user.kind === "agent") {
         return c.json({ error: "sign_in_required" }, 401);
       }
-      if (options.mode === "qa" && email !== options.recipient.email) return unavailable();
+      if (pinned && email !== pinned.email) return unavailable();
       if (user.emailVerified) return c.json({ error: "email_already_verified" }, 409);
       if (!post) return c.json({ available: true });
       const body = await c.req.json<unknown>().catch(() => null);
@@ -165,10 +229,10 @@ export function mountTransactionalEmailRoutes(
       }
       if (admission === "limited") return c.json({ error: "rate_limited" }, 429);
 
-      const action = await issueAccountEmailAction(options.db, {
-        tenantId: tenant.id, userId: session.userId, email, purpose: "verify",
-        pilot: options.mode === "qa" ? options.recipient : undefined
-      });
+      const bound = { tenantId: tenant.id, userId: session.userId, email };
+      const action = options.mode === "verify_only"
+        ? await issueSignedInEmailVerification(options.db, bound)
+        : await issueAccountEmailAction(options.db, { ...bound, purpose: "verify", pilot: pinned });
       if (!action) return c.json({ error: "email_resend_ineligible" }, 409);
       await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify"); });
       return c.json({ accepted: true }, 202);
@@ -202,11 +266,13 @@ export function mountTransactionalEmailRoutes(
     });
   }
   const path = "/t/:tenant/email/action/:kind";
-  const canLand = (slug: string, kind: string) => options.mode !== "qa" || (slug === "ck" && kind === "verify");
+  const canLand = (slug: string, kind: string) => options.mode === "qa" || options.mode === "verify_only"
+    ? kind === "verify" && isDeliveryTenant(options, slug)
+    : true;
   app.get(path, async (c) => {
     if (!isTrusted(c) || !canLand(c.req.param("tenant"), c.req.param("kind"))) return c.notFound();
     const kind = c.req.param("kind");
-    return allowedKind(kind) ? actionPage(c, kind) : c.notFound();
+    return allowedKind(kind) ? options.mode === "verify_only" ? signedInVerificationPage(c) : actionPage(c, kind) : c.notFound();
   });
   app.post(path, limit, async (c) => {
     if (!canLand(c.req.param("tenant"), c.req.param("kind"))) return c.notFound();
@@ -215,6 +281,29 @@ export function mountTransactionalEmailRoutes(
     if (!isSameOriginPost(c)) return c.json({ error: "invalid_request" }, 400);
     const kind = c.req.param("kind");
     const body = await c.req.json<{ token?: unknown; user?: unknown; email?: unknown; password?: unknown }>().catch(() => null);
+    if (options.mode === "verify_only") {
+      if (!body || !tokenShape(body.token) || Object.keys(body).length !== 1) {
+        return c.json({ error: "invalid_or_expired" }, 400);
+      }
+      try {
+        const [session, tenant] = await Promise.all([resolveSession(c), findTenant(c.req.param("tenant"))]);
+        if (!session || !tenant || session.tenantId !== tenant.id
+          || (options.recipient && options.recipient.userId !== session.userId)) {
+          return c.json({ error: "sign_in_required" }, 401);
+        }
+        const user = await users.findUserById(tenant.id, session.userId);
+        const email = normalizeEmailInput(user?.email);
+        if (!email || user?.status !== "active" || user.kind === "agent"
+          || (options.recipient && options.recipient.email !== email)) {
+          return c.json({ error: "sign_in_required" }, 401);
+        }
+        const completed = await confirmSignedInEmailVerification(options.db, { ...session, email, token: body.token });
+        return completed ? c.json({ completed: true }) : c.json({ error: "invalid_or_expired" }, 400);
+      } catch (error) {
+        warnAuthAvailability("verification_resend", "prepare_verification", error);
+        return c.json({ error: "temporarily_unavailable" }, 503);
+      }
+    }
     if (!allowedKind(kind) || !tokenShape(body?.token) || !passwordBounds(body?.password)) {
       return c.json({ error: "invalid_or_expired" }, 400);
     }

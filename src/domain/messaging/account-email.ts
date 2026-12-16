@@ -25,6 +25,50 @@ const purposeGuard = (purpose: Purpose) => purpose === "reset"
   ? `(u.status='active' AND ${passwordExists})`
   : `(u.email_verified=0 AND (${pending} OR ${legacy}))`;
 
+const signedInVerification = "signed-in-verify-v1:";
+const sessionVerificationDigest = async (token: string) => signedInVerification + await sha256Base64Url(token);
+const activeUnverified = `u.status='active' AND u.email_verified=0 AND ${eligible}`;
+
+/** This ticket proves the address for an existing account. It cannot authorize password setup/reset. */
+export async function issueSignedInEmailVerification(
+  db: D1Database, { tenantId, userId, email }: { tenantId: string; userId: string; email: string }
+) {
+  if (email !== email.trim().toLowerCase() || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email)) return null;
+  const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const [digest, addressDigest] = await Promise.all([sessionVerificationDigest(token), sha256Base64Url(email)]);
+  const [, written] = await db.batch([
+    db.prepare(`DELETE FROM account_email_actions WHERE token_hash IN (
+      SELECT token_hash FROM account_email_actions WHERE expires_at_ms <= ${currentMs} LIMIT 100)`),
+    db.prepare(`INSERT INTO account_email_actions
+      (token_hash,tenant_id,user_id,address_digest,purpose,expires_at_ms,credential_updated_at)
+      SELECT ?,u.tenant_id,u.id,?,'verify',${currentMs}+?,${credentialVersion}
+      FROM users u WHERE u.tenant_id=? AND u.id=? AND u.email=? AND ${activeUnverified}`)
+      .bind(digest,addressDigest,lifetimeMs.verify,tenantId,userId,email)
+  ]);
+  return written.meta.changes === 1 ? { email, token } : null;
+}
+
+export async function confirmSignedInEmailVerification(
+  db: D1Database, { tenantId, userId, email, token }: { tenantId: string; userId: string; email: string; token: string }
+): Promise<boolean> {
+  if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) return false;
+  const [digest, addressDigest] = await Promise.all([sessionVerificationDigest(token), sha256Base64Url(email)]);
+  // Claim and mark the matching active user atomically: once email_verified is 1 the same
+  // ticket (or any concurrent resend) cannot win. Remove this account's verification-only
+  // siblings in the same transaction; no password, sessions, factors or other users change.
+  const [updated] = await db.batch([
+    db.prepare(`UPDATE users AS u SET email_verified=1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE u.tenant_id=? AND u.id=? AND u.email=? AND ${activeUnverified}
+      AND EXISTS (SELECT 1 FROM account_email_actions a WHERE a.token_hash=? AND a.tenant_id=u.tenant_id
+        AND a.user_id=u.id AND a.address_digest=? AND a.purpose='verify' AND a.claim_id IS NULL
+        AND a.expires_at_ms>${currentMs} AND a.credential_updated_at IS ${credentialVersion})`)
+      .bind(tenantId,userId,email,digest,addressDigest),
+    db.prepare(`DELETE FROM account_email_actions WHERE tenant_id=? AND user_id=? AND purpose='verify'
+      AND token_hash LIKE ? AND changes()=1`).bind(tenantId,userId,signedInVerification + "%")
+  ]);
+  return updated.meta.changes === 1;
+}
+
 /** A conflicting existing email or username is a no-op and is never adopted. */
 export async function createAccountEmailSignup(
   db: D1Database, { tenantId, email, username }: { tenantId: string; email: string; username?: string | null }
