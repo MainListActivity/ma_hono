@@ -22,8 +22,6 @@ import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
 import { receiveDelivery } from "./domain/transactional-email/delivery";
 import { resolveMailOptions, unavailableMailSetupTenants } from "./app/mail-policy";
 import { runMailSmoke } from "./domain/transactional-email/smoke";
-import { deliveryPilotLanding, runDeliveryPilot } from "./domain/transactional-email/delivery-pilot";
-import { deliveryPilotCron, deliveryPilotUrl } from "./domain/transactional-email/delivery-pilot-config";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
@@ -81,8 +79,6 @@ const getCookieValue = (cookieHeader: string | null | undefined, name: string) =
 
 export default {
   async fetch(request: Request, env: RuntimeEnv, executionContext: ExecutionContext) {
-    const urlForDelivery = new URL(request.url);
-    if (urlForDelivery.pathname === deliveryPilotUrl.pathname) return deliveryPilotLanding(request, env);
     const timing = new RequestTiming();
     const runtimeConfig = readRuntimeConfig(env);
     requestMetricsRecorder ??= createRequestMetricsRecorder(runtimeConfig.db);
@@ -97,6 +93,7 @@ export default {
     const oidcHost = `o.${platformConfig.rootDomain}`;
     const authDomain = `auth.${platformConfig.rootDomain}`;
     const identityRecipient = readExportRecipient(env);
+    const urlForDelivery = new URL(request.url);
     if (urlForDelivery.hostname === authDomain && urlForDelivery.pathname === "/api/webhooks/resend") {
       return receiveDelivery(request, env, runtimeConfig.db, executionContext);
     }
@@ -302,12 +299,7 @@ export default {
   }
 ,
   async scheduled(_event: unknown, env: RuntimeEnv, _ctx: unknown) {
-    const cron = (_event as { cron?: string } | null)?.cron;
-    if (cron === deliveryPilotCron) {
-      await runDeliveryPilot(env);
-      return;
-    }
-    if (cron === "*/5 * * * *") {
+    if ((_event as {cron?: string} | null)?.cron === "*/5 * * * *") {
       await runMailSmoke(env);
       return;
     }
