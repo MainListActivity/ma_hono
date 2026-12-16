@@ -342,19 +342,25 @@ function PasswordForm({
       </div>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "7px" }}>
         <label htmlFor="tlf-password-login" style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)" }}>{copy.password}</label>
-        {transactionalEmailAvailable ? (
+        {transactionalEmailAvailable && (
           <button type="button" onClick={() => setShowReset(true)} style={linkStyle}>{copy.forgotPassword}</button>
-        ) : <a href="#" style={linkStyle as React.CSSProperties}>{copy.forgotPassword}</a>}
+        )}
       </div>
-      <div style={{ ...fieldWrapStyle, marginBottom: "24px" }}>
+      <div style={{ ...fieldWrapStyle, marginBottom: transactionalEmailAvailable ? "24px" : "8px" }}>
         <span style={iconSpanStyle}><LockIcon /></span>
         <input
           id="tlf-password-login"
+          aria-describedby={transactionalEmailAvailable ? undefined : "tlf-reset-help"}
           type={showPw ? "text" : "password"} value={password} onChange={e => setPassword(e.target.value)} required autoComplete="current-password"
           placeholder="••••••••••" style={{ ...inputStyle, paddingRight: "64px" }} onFocus={focusInput} onBlur={blurInput}
         />
         <button type="button" onClick={() => setShowPw(s => !s)} style={pwToggleStyle}>{showPw ? copy.hide : copy.show}</button>
       </div>
+      {!transactionalEmailAvailable && (
+        <p id="tlf-reset-help" style={{ margin: "0 0 16px", fontSize: "12.5px", lineHeight: 1.5, color: "var(--text-secondary)" }}>
+          {copy.passwordResetUnavailable}
+        </p>
+      )}
       <button type="submit" disabled={loading} style={primaryButtonStyle(loading)} onMouseEnter={hoverPrimary} onMouseLeave={unhoverPrimary}>
         {loading ? copy.signingIn : copy.signIn}
       </button>
@@ -992,7 +998,7 @@ export default function TenantLoginPage() {
 
             {!passwordAllowRegistration && (
               <div style={{ marginTop: "auto", paddingTop: "26px", textAlign: "center", fontSize: "12.5px", color: "var(--text-muted)" }}>
-                {copy.noAccount}<a href="#" style={{ color: "var(--accent-green)", fontWeight: 600, textDecoration: "none" }}>{copy.contactAdmin}</a>
+                {copy.noAccount}{" "}{copy.contactAdmin}
               </div>
             )}
           </>

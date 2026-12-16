@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { tenantBrandCopy } from "../../admin/src/pages/tenant-login-copy";
+import { tenantBrandCopy, tenantLoginCopy } from "../../admin/src/pages/tenant-login-copy";
 import { resolveUiLocale } from "../../src/lib/ui-locale";
 
 describe("tenant sign-in brand card", () => {
@@ -8,7 +9,7 @@ describe("tenant sign-in brand card", () => {
       productBrand: "Jiji",
       heading: "One sign-in.",
       subheading: "All your workspaces.",
-      description: "Sign in securely with your password, an email link, or a passkey.",
+      description: "Use a sign-in method available for this app.",
       identity: "Identity",
       continueTo: "Continue to",
       tenantName: "吉吉"
@@ -27,5 +28,22 @@ describe("tenant sign-in brand card", () => {
     // D57-B：对外品牌名只随界面语言，不出现内部代号。
     expect(tenantBrandCopy("en").productBrand).toBe("Jiji");
     expect(tenantBrandCopy("zh").productBrand).toBe("吉吉");
+  });
+
+  it("does not promise email sign-in before the client policy is known", () => {
+    const initialHtml = readFileSync(new URL("../../admin/index.html", import.meta.url), "utf8");
+    expect(initialHtml).toContain(tenantBrandCopy("zh").description);
+    for (const language of ["zh", "en"] as const) {
+      expect(tenantBrandCopy(language).description).not.toMatch(/邮箱链接|email link/i);
+    }
+  });
+
+  it("explains unavailable reset without presenting a dead link", () => {
+    expect(tenantLoginCopy.zh.passwordResetUnavailable).toContain("请联系管理员");
+    expect(tenantLoginCopy.en.passwordResetUnavailable).toContain("Contact your administrator");
+    const page = readFileSync(new URL("../../admin/src/pages/TenantLoginPage.tsx", import.meta.url), "utf8");
+    expect(page).not.toContain('href="#"');
+    expect(page).toMatch(/\{transactionalEmailAvailable && \(\s*<button[^\n]*copy\.forgotPassword/);
+    expect(page).toMatch(/\{!transactionalEmailAvailable && \(\s*<p id="tlf-reset-help"[^>]*>\s*\{copy\.passwordResetUnavailable\}/);
   });
 });
