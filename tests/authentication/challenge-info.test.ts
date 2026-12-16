@@ -1,3 +1,5 @@
+import { readFile, readdir } from "node:fs/promises";
+import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 import { resolveMailOptions } from "../../src/app/mail-policy";
 import { mailFixture } from "../messaging/mail-policy-fixture";
 import { describe, expect, it, vi } from "vitest";
@@ -360,6 +362,74 @@ describe("GET /login/:tenant/challenge-info", () => {
     expect(passwordMethod?.allow_registration).toBe(true);
   });
 });
+
+it("carries the signup UI language and negotiates reset without exposing whether the address exists", async () => {
+  const platform = await getPlatformProxy<{ DB: D1Database }>({ persist: false });
+  const db = platform.env.DB;
+  try {
+    for (const name of (await readdir("drizzle/migrations")).filter(n => n.endsWith(".sql")).sort()) {
+      const sql = await readFile("drizzle/migrations/" + name, "utf8");
+      await db.batch(unstable_splitSqlQuery(sql).map(s => db.prepare(s)));
+    }
+    await db.prepare("INSERT INTO tenants VALUES ('tenant_acme','acme','Fixture','active','0','0')").run();
+    const raw = "mail-locale-challenge";
+    const repo = new TestLoginChallengeRepository([await buildChallenge(raw)]);
+    const policies = new MemoryClientAuthMethodPolicyRepository();
+    await policies.create(makePolicy({ password: { enabled: true, allowRegistration: true } }));
+    const provider = vi.fn<typeof fetch>(async () => new Response());
+    const mail = resolveMailOptions({ ...mailFixture, EMAIL_MODE: "live", EMAIL_LIVE_TENANTS: "acme" },
+      db, "example.test", undefined, provider);
+    const app = makeApp(repo, policies, mail);
+    const origin = "https://auth.example.test";
+    const post = (route: string, body: object, language = "zh") => app.request(origin + "/t/acme/" + route, {
+      method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "Accept-Language": language },
+      body: JSON.stringify(body)
+    });
+    const email = "signup@example.test";
+    const signup = () => post("register?ui_locales=fr+en-GB+zh", { email, login_challenge: raw });
+    for (const response of [await signup(), await signup()]) {
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+    }
+    expect(provider).toHaveBeenCalledTimes(1);
+    const message = (index: number) => JSON.parse(String(provider.mock.calls[index]![1]?.body));
+    expect(message(0).subject).toBe("Verify your Jiji email address");
+    const url = new URL(message(0).text.split("\n")[2]);
+    expect(url.search).toBe("?ui_locales=en");
+    const landing = await app.request(origin + "/t/acme/email/action/verify" + url.search, { headers: { "Accept-Language": "zh" } });
+    expect(await landing.text()).toContain("Verify your email and set a password");
+    const token = new URLSearchParams(url.hash.slice(1)).get("token");
+    expect((await post("email/action/verify", { token, password: "fixture-secure-password" })).status).toBe(200);
+    for (const to of [email, "unknown@example.test"]) {
+      const response = await post("email/password/request?ui_locales=fr", { email: to }, "zh;q=0.3, en-US;q=0.9");
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual({ accepted: true });
+    }
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(message(1).subject).toBe("Reset your Jiji password");
+    expect(message(1).text).toContain("/reset?ui_locales=en#token=");
+    const invalid = encodeURIComponent("<script>unsafe()</script>");
+    expect((await post("email/password/request?ui_locales=" + invalid, { email }, "*")).status).toBe(202);
+    // A different locale cannot bypass the 3/hour address cap or change the public acknowledgement.
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect((await post("register?ui_locales=" + invalid,
+      { login_challenge: raw, email: "second@example.test" }, "*")).status).toBe(202);
+    expect(message(2).subject).toBe("验证你的吉吉账户邮箱");
+    expect(message(2).text).toContain("/verify?ui_locales=zh#token=");
+    expect(JSON.stringify(message(2))).not.toContain("unsafe");
+    for (const [action, title] of [["reset", "Reset your password"], ["invite", "Accept your invitation"]]) {
+      const page = await app.request(origin + "/t/acme/email/action/" + action + "?ui_locales=" + invalid,
+        { headers: { "Accept-Language": "en" } });
+      const html = await page.text();
+      expect(html).toContain("<h1>" + title + "</h1>");
+      expect(html).not.toContain("unsafe");
+      expect(html).not.toMatch(/\p{Script=Han}/u);
+    }
+  } finally {
+    await platform.dispose();
+  }
+}, 60_000);
 
 it("D63 gates the new API and never makes a registration session before email confirmation", async () => {
   const raw = "d63-signup-challenge";

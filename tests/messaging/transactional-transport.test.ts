@@ -74,6 +74,44 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
       expect(body.text).toContain("\n\n链接仅可使用一次，请勿转发。如非本人操作，请忽略本邮件。");
     }
   });
+  it.each([
+    ["zh", "verify", "验证你的吉吉账户邮箱", "30 分钟", "验证邮箱"],
+    ["en", "verify", "Verify your Jiji email address", "within 30 minutes", "Verify email"],
+    ["zh", "reset", "重设密码", "请打开以下链接以重设你的密码。", ""],
+    ["en", "reset", "Reset your Jiji password", "reset your password", ""],
+    ["zh", "invite", "接受邀请", "查看并接受邀请", ""],
+    ["en", "invite", "Accept your Jiji invitation", "review and accept your invitation", ""]
+  ] as const)("localizes %s %s without changing the address or adding links", async (locale, kind, title, body, button) => {
+    const f = fixture();
+    expect(await f.service.send({ ...f.mail, kind, locale })).toBe("sent");
+    const message = JSON.parse(String(f.fetcher.mock.calls[0]![1]?.body));
+    expect(message.from).toBe((locale === "en" ? "Jiji Accounts" : "吉吉账户") + " <mail@example.test>");
+    expect(message.to).toEqual([f.mail.to]);
+    expect(message.subject).toBe(title);
+    expect(message.text).toContain(body);
+    expect(message.text.match(/https?:\/\/\S+/g)).toEqual([f.mail.url]);
+    if (locale === "en") expect(JSON.stringify(message)).not.toMatch(/\p{Script=Han}/u);
+    if (kind === "verify") {
+      expect(message.html).toContain(`<html lang="${locale === "en" ? "en" : "zh-CN"}">`);
+      expect(message.html).toContain(`<title>${title}</title>`);
+      expect(message.html).toContain(`>${button}</a>`);
+      expect(message.html).toContain(body);
+      expect(message.html.match(/https?:\/\/[^"]+/g)).toEqual([f.mail.url]);
+    } else {
+      expect(message).not.toHaveProperty("html");
+      expect(message.text).toContain(locale === "en" ? "Don’t forward it" : "请勿转发");
+    }
+  });
+  it("sends one bilingual invitation when the recipient language is unknown", async () => {
+    const f = fixture();
+    expect(await f.service.send({ ...f.mail, kind: "invite" })).toBe("sent");
+    expect(f.fetcher).toHaveBeenCalledTimes(1);
+    const message = JSON.parse(String(f.fetcher.mock.calls[0]![1]?.body));
+    expect(message.subject).toBe("接受邀请 / Accept your Jiji invitation");
+    expect(message.text).toContain("请打开以下链接查看并接受邀请");
+    expect(message.text).toContain("review and accept your invitation");
+    expect(message.text.match(/https?:\/\/\S+/g)).toEqual([f.mail.url]);
+  });
   it("treats a provider redirect as failed without following it",async()=>{
     const f=fixture();
     f.fetcher.mockResolvedValueOnce(new Response(null,{status:302,headers:{Location:"https://example.invalid/"}}));

@@ -144,11 +144,13 @@ function MethodTabs({
 // ─── Sub-forms ─────────────────────────────────────────────────────────────────
 
 function RegisterForm({
+  language,
   tenantSlug,
   loginChallenge,
   onBackToSignIn,
   transactionalEmailAvailable
 }: {
+  language: UiLocale;
   tenantSlug: string;
   loginChallenge: string;
   onBackToSignIn: () => void;
@@ -181,7 +183,7 @@ function RegisterForm({
         email,
         ...(username.trim() ? { username: username.trim() } : {}),
         ...(transactionalEmailAvailable ? {} : { password })
-      });
+      }, transactionalEmailAvailable ? language : undefined);
       if (!res.ok) {
         const body = await res.json().catch(() => ({})) as { error?: string };
         setError(authErrorMessage(body.error, copy.registerErrors, copy.registrationFailed));
@@ -250,6 +252,7 @@ function RegisterForm({
 }
 
 function PasswordForm({
+  language,
   tenantSlug,
   loginChallenge,
   allowRegistration,
@@ -257,6 +260,7 @@ function PasswordForm({
   onMfaRequired,
   onPasskeyOffer
 }: {
+  language: UiLocale;
   tenantSlug: string;
   loginChallenge: string;
   allowRegistration: boolean;
@@ -314,12 +318,13 @@ function PasswordForm({
 
   if (transactionalEmailAvailable && showReset) {
     return <AccountEmailForm title={copy.resetPassword} copy={copy}
-      requestEmail={async email => { await requestPasswordReset(tenantSlug, email); return null; }}
+      requestEmail={async email => { await requestPasswordReset(tenantSlug, email, language); return null; }}
       footer={<button type="button" onClick={() => setShowReset(false)} style={linkStyle}>{copy.backToSignIn}</button>} />;
   }
   if (showRegister) {
     return (
       <RegisterForm
+        language={language}
         transactionalEmailAvailable={transactionalEmailAvailable}
         tenantSlug={tenantSlug}
         loginChallenge={loginChallenge}
@@ -979,6 +984,7 @@ export default function TenantLoginPage() {
               </p>
             ) : activeMethod === "password" ? (
               <PasswordForm
+                language={language}
                 tenantSlug={tenantSlug!}
                 loginChallenge={loginChallenge}
                 allowRegistration={passwordAllowRegistration}

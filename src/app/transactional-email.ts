@@ -1,3 +1,4 @@
+import { actionCopy } from "./account-email-copy";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import {
@@ -8,6 +9,7 @@ import type { createTransactionalMailTransport } from "../domain/transactional-e
 import { activateUser } from "../domain/users/activate-user";
 import type { UserRepository } from "../domain/users/repository";
 import { sha256Base64Url } from "../lib/hash";
+import { localeFromUiLocales, resolveUiLocale, type UiLocale } from "../lib/ui-locale";
 import { warnAuthAvailability } from "../lib/auth-availability";
 
 type Kind = "verify" | "reset" | "invite";
@@ -26,29 +28,66 @@ export const normalizeEmailInput = (value: unknown) => typeof value === "string"
   ? value.trim().toLowerCase() : null;
 export const connectingIp = (context: Context) => context.req.header("cf-connecting-ip") ?? "unknown";
 
-export function emailActionUrl(authDomain: string, slug: string, kind: Kind, token: string, userId?: string): string {
+// Reuse the sign-in negotiation contract. Neither value identifies, selects
+// or modifies an account. Limit work for malformed language lists.
+export function requestMailLocale(c: Context): UiLocale {
+  const requested = c.req.query("ui_locales");
+  const browser = c.req.header("accept-language");
+  return resolveUiLocale(requested && requested.length <= 256 ? requested : undefined,
+    browser && browser.length <= 512 ? browser : undefined);
+}
+
+export function emailActionUrl(
+  authDomain: string, slug: string, kind: Kind, token: string, userId?: string, locale?: UiLocale
+): string {
   const url = new URL(`/api/t/${encodeURIComponent(slug)}/email/action/${kind}`, `https://${authDomain}`);
+  if (locale) url.searchParams.set("ui_locales", locale);
   const fragment = new URLSearchParams({ token });
   if (userId !== undefined) fragment.set("user", userId);
   url.hash = fragment.toString();
   return url.toString();
 }
 
-function sendAccountEmail(options: Delivery, authDomain: string, tenant: TenantTarget, action: { email: string; token: string }, purpose: "verify" | "reset") {
-  return sha256Base64Url(action.token).then(requestId => options.transport.send({
-    to: action.email, kind: purpose, url: emailActionUrl(authDomain, tenant.slug, purpose, action.token),
-    requestId
-  }));
+export async function deliverInvitation(
+  transport: MailTransport, authDomain: string, slug: string, user: { id: string; email: string },
+  token: string, recipientLocale: unknown
+) {
+  // Only an explicit recipient preference may select a single invitation
+  // language. Do not inherit the admin's or the provisioning service's locale.
+  const locale = typeof recipientLocale === "string" && /^[a-zA-Z0-9-]{1,64}$/u.test(recipientLocale)
+    ? localeFromUiLocales(recipientLocale) : undefined;
+  return transport.send({
+    to: user.email, kind: "invite", locale,
+    url: emailActionUrl(authDomain, slug, "invite", token, user.id, locale),
+    requestId: await sha256Base64Url(token)
+  });
 }
 
-export async function deliverAccountEmail(options: Exclude<Delivery, { mode: "verify_only" }>, authDomain: string, tenant: TenantTarget, email: string, purpose: "verify" | "reset", pendingOnly = false): Promise<void> {
+async function sendAccountEmail(
+  options: Delivery, authDomain: string, tenant: TenantTarget, action: { email: string; token: string },
+  purpose: "verify" | "reset", locale?: UiLocale
+) {
+  // The private QA receiver signs and accepts only the canonical query-free
+  // link. Its message still uses the selected language.
+  const pinned = options.mode !== "live" && options.recipient;
+  return options.transport.send({
+    to: action.email, kind: purpose, locale,
+    url: emailActionUrl(authDomain, tenant.slug, purpose, action.token, undefined, pinned ? undefined : locale),
+    requestId: await sha256Base64Url(action.token)
+  });
+}
+
+export async function deliverAccountEmail(
+  options: Exclude<Delivery, { mode: "verify_only" }>, authDomain: string, tenant: TenantTarget,
+  email: string, purpose: "verify" | "reset", pendingOnly = false, locale?: UiLocale
+): Promise<void> {
   if (options.mode === "qa" && tenant.slug !== "ck") return;
   if (options.mode === "live" && !options.tenants.has(tenant.slug)) return;
   const action = await issueAccountEmailAction(options.db, {
     tenantId: tenant.id, email, purpose, pendingOnly, pilot: options.mode === "qa" ? options.recipient : undefined
   });
   if (action === null) return;
-  await sendAccountEmail(options, authDomain, tenant, action, purpose);
+  await sendAccountEmail(options, authDomain, tenant, action, purpose, locale);
 }
 
 /** Keep existence-dependent work out of the public request/response path in the Worker. */
@@ -68,13 +107,14 @@ const tokenShape = (v: unknown): v is string =>
 
 function actionPage(c: Context, kind: Kind) {
   const nonce = crypto.randomUUID().replaceAll("-", "");
-  const isVerification = kind === "verify";
-  const title = isVerification ? "验证邮箱并设置密码" : kind === "reset" ? "重新设置密码" : "接受邀请";
-  const success = isVerification ? "邮箱已验证。请返回应用退出并重新登录，再继续操作。"
-    : "操作完成。请返回应用重新登录。";
+  const locale = requestMailLocale(c);
+  const copy = actionCopy[locale];
+  const title = copy[kind];
+  const success = kind === "verify" ? copy.verified : copy.done;
   const emailField = kind === "invite"
-    ? '<label>被邀请的邮箱 <input name="email" type="email" autocomplete="email" required></label><br>'
+    ? `<label>${copy.email} <input name="email" type="email" autocomplete="email" required></label><br>`
     : "";
+  c.header("Content-Language", locale);
   c.header("Cache-Control", "no-store, private");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
@@ -83,8 +123,8 @@ function actionPage(c: Context, kind: Kind) {
   c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
   // Token is in the fragment, never included in navigation or server/access logs.
   // Opening the page (including by a mailbox scanner) does not consume it.
-  return c.html(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>
-  <h1>${title}</h1><form>${emailField}<label>密码 <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>再次输入密码 <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">确认</button></form><p role="status"></p>
+  return c.html(`<!doctype html><html lang="${copy.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>
+  <h1>${title}</h1><form>${emailField}<label>${copy.password} <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>${copy.repeat} <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">${copy.submit}</button></form><p role="status"></p>
   <script nonce="${nonce}">const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("token") || "";
   const user = params.get("user") || "";
@@ -92,12 +132,12 @@ function actionPage(c: Context, kind: Kind) {
   const form = document.querySelector("form");
   const status = document.querySelector("[role=status]");
   const button = form.querySelector("button");
-  if (!/^[A-Za-z0-9_-]{32,64}$/.test(token)) { button.disabled = true; status.textContent = "链接无效或已过期。"; }
+  if (!/^[A-Za-z0-9_-]{32,64}$/.test(token)) { button.disabled = true; status.textContent = ${JSON.stringify(copy.expired)}; }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const fields = new FormData(form);
     const password = fields.get("password");
-    if (password !== fields.get("confirm")) { status.textContent = "两次密码不一致。"; return; }
+    if (password !== fields.get("confirm")) { status.textContent = ${JSON.stringify(copy.mismatch)}; return; }
     button.disabled = true;
     let ok = false;
     try {
@@ -108,7 +148,7 @@ function actionPage(c: Context, kind: Kind) {
       });
       ok = response.ok;
     } catch {}
-    status.textContent = ok ? ${JSON.stringify(success)} : "未能完成操作。请重新获取链接或稍后再试。";
+    status.textContent = ok ? ${JSON.stringify(success)} : ${JSON.stringify(copy.failed)};
     if (ok) { form.reset(); form.hidden = true; } else button.disabled = false;
   });
   </script></body></html>`);
@@ -116,6 +156,9 @@ function actionPage(c: Context, kind: Kind) {
 
 function signedInVerificationPage(c: Context) {
   const nonce = crypto.randomUUID().replaceAll("-", "");
+  const locale = requestMailLocale(c);
+  const copy = actionCopy[locale];
+  c.header("Content-Language", locale);
   c.header("Cache-Control", "no-store, private");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
@@ -124,14 +167,14 @@ function signedInVerificationPage(c: Context) {
   c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
   // A GET or a mailbox scanner never confirms. Strip the bearer proof from the address bar;
   // browsers with a different session can sign in and reopen the original email link.
-  return c.html(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证登录邮箱</title></head><body>
-  <h1>验证登录邮箱</h1><p>请在已登录同一吉吉账户的浏览器中确认，不需要修改密码。</p>
-  <button type="button">确认验证邮箱</button><p role="status" aria-live="polite"></p>
+  return c.html(`<!doctype html><html lang="${copy.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${copy.signedInTitle}</title></head><body>
+  <h1>${copy.signedInTitle}</h1><p>${copy.instruction}</p>
+  <button type="button">${copy.confirm}</button><p role="status" aria-live="polite"></p>
   <script nonce="${nonce}">const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
   history.replaceState(null, "", location.pathname);
   const button = document.querySelector("button");
   const status = document.querySelector("[role=status]");
-  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) { button.disabled = true; status.textContent = "链接无效或已过期。请重新获取。"; }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) { button.disabled = true; status.textContent = ${JSON.stringify(copy.signedInExpired)}; }
   button.addEventListener("click", async () => {
     button.disabled = true;
     let result;
@@ -142,14 +185,14 @@ function signedInVerificationPage(c: Context) {
       });
     } catch {}
     if (result?.ok) {
-      status.textContent = "邮箱已验证。请关闭此标签页，回原工作区设置继续结账。";
+      status.textContent = ${JSON.stringify(copy.checkout)};
       button.hidden = true;
     } else if (result?.status === 401) {
-      status.textContent = "尚未验证。请登录发起重发的同一账户，再从邮件重新打开原链接。";
+      status.textContent = ${JSON.stringify(copy.signIn)};
     } else if (result?.status === 400 || result?.status === 404) {
-      status.textContent = "此账号无法使用此链接，或链接已使用、过期。请确认已登录发起重发的账号，再打开邮件；需要时可重新发送。";
+      status.textContent = ${JSON.stringify(copy.invalid)};
     } else {
-      status.textContent = "暂时无法确认验证结果。可返回原工作区检查状态，或稍后重试。";
+      status.textContent = ${JSON.stringify(copy.unknown)};
       button.disabled = false;
     }
   });
@@ -234,7 +277,8 @@ export function mountTransactionalEmailRoutes(
         ? await issueSignedInEmailVerification(options.db, bound)
         : await issueAccountEmailAction(options.db, { ...bound, purpose: "verify", pilot: pinned });
       if (!action) return c.json({ error: "email_resend_ineligible" }, 409);
-      await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify"); });
+      const locale = requestMailLocale(c);
+      await backgroundEmailWork(c, async () => { await sendAccountEmail(options, authDomain, tenant, action, "verify", locale); });
       return c.json({ accepted: true }, 202);
     } catch (error) {
       warnAuthAvailability("verification_resend", "prepare_verification", error);
@@ -256,11 +300,12 @@ export function mountTransactionalEmailRoutes(
       const body = await c.req.json<{ email?: unknown }>().catch(() => null);
       const email = normalizeEmailInput(body?.email);
       const ip = connectingIp(c);
+      const locale = requestMailLocale(c);
       await backgroundEmailWork(c, async () => {
         if (!email) return;
         if (!await options.transport.allowRequest(email, ip)) return;
         const tenant = await findTenant(slug);
-        if (tenant) await deliverAccountEmail(options, authDomain, tenant, email, "reset");
+        if (tenant) await deliverAccountEmail(options, authDomain, tenant, email, "reset", false, locale);
       });
       return c.json({ accepted: true }, 202);
     });

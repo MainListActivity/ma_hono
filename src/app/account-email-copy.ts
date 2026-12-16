@@ -1,0 +1,50 @@
+// Static strings only. These also appear in nonce-protected scripts via
+// JSON.stringify; no query parameter, email or user data belongs here.
+export const actionCopy = {
+  zh: {
+    lang: "zh-CN",
+    verify: "验证邮箱并设置密码",
+    reset: "重新设置密码",
+    invite: "接受邀请",
+    verified: "邮箱已验证。请返回应用退出并重新登录，再继续操作。",
+    done: "操作完成。请返回应用重新登录。",
+    email: "被邀请的邮箱",
+    password: "密码",
+    repeat: "再次输入密码",
+    submit: "确认",
+    expired: "链接无效或已过期。",
+    mismatch: "两次密码不一致。",
+    failed: "未能完成操作。请重新获取链接或稍后再试。",
+    signedInTitle: "验证登录邮箱",
+    instruction: "请在已登录同一吉吉账户的浏览器中确认，不需要修改密码。",
+    confirm: "确认验证邮箱",
+    signedInExpired: "链接无效或已过期。请重新获取。",
+    checkout: "邮箱已验证。请关闭此标签页，回原工作区设置继续结账。",
+    signIn: "尚未验证。请登录发起重发的同一账户，再从邮件重新打开原链接。",
+    invalid: "此账号无法使用此链接，或链接已使用、过期。请确认已登录发起重发的账号，再打开邮件；需要时可重新发送。",
+    unknown: "暂时无法确认验证结果。可返回原工作区检查状态，或稍后重试。"
+  },
+  en: {
+    lang: "en",
+    verify: "Verify your email and set a password",
+    reset: "Reset your password",
+    invite: "Accept your invitation",
+    verified: "Email verified. Return to the app, sign out and sign in again to continue.",
+    done: "You’re all set. Return to the app and sign in again.",
+    email: "Email address that received the invitation",
+    password: "Password",
+    repeat: "Repeat password",
+    submit: "Confirm",
+    expired: "This link is invalid or has expired.",
+    mismatch: "The passwords don’t match.",
+    failed: "We couldn’t complete this request. Request a new link or try again later.",
+    signedInTitle: "Verify your sign-in email",
+    instruction: "Use the browser where you’re signed in to the same Jiji account. You don’t need to change your password.",
+    confirm: "Verify email",
+    signedInExpired: "This link is invalid or has expired. Request a new link.",
+    checkout: "Email verified. Close this tab and return to your workspace settings to continue checkout.",
+    signIn: "Not verified yet. Sign in to the account that requested the email, then reopen the link.",
+    invalid: "This link may have expired, been used or belong to a different account. Check that you’re signed in to the right account or request a new link.",
+    unknown: "We couldn’t confirm verification. Check your workspace settings or try again later."
+  }
+} as const;

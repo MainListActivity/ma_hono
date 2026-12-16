@@ -205,7 +205,7 @@ describe("admin service principals", () => {
     const endpoint = "https://idp.example.test/admin/tenants/tenant_ck/users";
     const post = (path: string, body: object) => app.request(`${endpoint}${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json", "Accept-Language": "zh" },
       body: JSON.stringify(body)
     });
     const tokenFrom = (url: string) => {
@@ -243,12 +243,17 @@ describe("admin service principals", () => {
     expect(invitation).toBeDefined();
     expect(Date.parse(invitation?.expiresAt ?? "") - Date.parse(invitation?.createdAt ?? "")).toBe(24 * 60 * 60 * 1000);
     expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toHaveProperty("locale", undefined); // not the inviter's Chinese locale
     const mailedUrl = String(send.mock.calls[0]?.[0].url);
     expect(mailedUrl).toContain("https://auth.example.test/api/t/ck/email/action/invite#token=");
     expect(mailedUrl).toContain(`user=${provisionBody.user.id}`);
 
     const firstToken = tokenFrom(provisionBody.activation_url);
-    const reissued = await post(`/${provisionBody.user.id}/reissue-activation`, { send_invitation: true });
+    const reissued = await post(`/${provisionBody.user.id}/reissue-activation`, {
+      send_invitation: true, recipient_locale: "en-US"
+    });
+    expect(send.mock.calls[1]?.[0]).toHaveProperty("locale", "en");
+    expect(send.mock.calls[1]?.[0].url).toContain("/invite?ui_locales=en#token=");
     expect(reissued.status).toBe(200);
     expect(reissued.headers.get("cache-control")).toBe("no-store");
     const reissueBody = await reissued.json() as { email_delivery: string; activation_url: string; user: { id: string } };
