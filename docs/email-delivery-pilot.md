@@ -69,6 +69,13 @@ pnpm exec wrangler d1 execute "$PILOT_D1" --config "$PILOT_WRANGLER" --remote --
 
 ## 4. 撤闸后才解冻
 
+若需要中途止损，先在**独立试点 D1**把未完成单批标记为 stopped。已经领取某一封的旧执行可能仍在跑，不能召回；后续地址不能再领取。若 D1 不可用，直接撤到 off 并删临时 Cron，查清之前的受理结果，不补发。
+
+~~~bash
+pnpm exec wrangler d1 execute "$PILOT_D1" --config "$PILOT_WRANGLER" --remote --command \
+  "UPDATE email_delivery_pilot_run SET state='stopped',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1 AND state IN ('ready','claimed');"
+~~~
+
 1. 先用 `pnpm exec wrangler versions deploy <OFF_VERSION_ID>@100% --name ma-auth` 恢复含同版代码、未带这两个试点绑定的 off 版本。活动版本读回 100%，然后**只移除**临时 `*/2 * * * *`，确认原 Cron 仍在。到期不会再开始新发信；撤闸不是召回已经发起的供应商请求。
 2. 避免后续上传继承最新的试点 secret：若最新版本仍带 `EMAIL_DELIVERY_PILOT`，先仅移除这个临时绑定（不改 Resend、Webhook 或公司告警凭据），再从原始 `wrangler.jsonc` 上传一份干净版本，读回之后才切流量。关闭中的旧版本继续承载流量。
 

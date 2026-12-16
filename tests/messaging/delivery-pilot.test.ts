@@ -214,6 +214,19 @@ describe("operator-only D63 delivery pilot", () => {
     expect(f.receipt()).toHaveLength(0);
   });
 
+  it("honors an operator cancellation of a claimed window and does not admit the next address", async () => {
+    const f = await fixture();
+    f.network.mockImplementationOnce(async () => {
+      f.isolated.sql.exec("UPDATE email_delivery_pilot_run SET state='stopped' WHERE id=1 AND state='claimed'");
+      return new Response(null, { status: 200 });
+    });
+    await f.fire();
+    await f.fire();
+    expect(f.emails()).toHaveLength(1);
+    expect(f.receipt()).toEqual([{ provider: "qq", state: "provider_accepted" }]);
+    expect(f.run()).toBe("stopped");
+  });
+
   it("rechecks the real window before each recipient", async () => {
     const f = await fixture();
     f.network.mockImplementationOnce(async () => {

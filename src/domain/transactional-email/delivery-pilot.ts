@@ -65,8 +65,11 @@ export async function runDeliveryPilot(env: Record<string, unknown>, now = Date.
     let accepted = 0;
     for (const { provider, email } of cfg.addresses) {
       if (now() >= cfg.endMs) break;
+      // The operator can stop remaining sends via the private marker, even if a
+      // Worker invocation that was started before the deployment rollback is still running.
       const receipt = await db.prepare(`INSERT INTO email_delivery_pilot_receipt (provider,state,attempted_at)
-        VALUES (?,'attempting',?)`).bind(provider, stamp()).run();
+        SELECT ?,'attempting',? WHERE EXISTS (SELECT 1 FROM email_delivery_pilot_run WHERE id=1 AND state='claimed')`)
+        .bind(provider, stamp()).run();
       if (receipt.meta.changes !== 1) break;
       let state: "provider_accepted" | "blocked_or_throttled" | "failed_or_unknown" = "failed_or_unknown";
       if (now() < cfg.endMs) {
@@ -86,8 +89,10 @@ export async function runDeliveryPilot(env: Record<string, unknown>, now = Date.
       if (written.meta.changes !== 1 || state !== "provider_accepted") break;
       accepted++;
     }
-    const finished = await db.prepare(`UPDATE email_delivery_pilot_run SET state=?,finished_at=?
-      WHERE id=1 AND state='claimed'`).bind(accepted === cfg.addresses.length ? "completed" : "stopped", stamp()).run();
+    const finished = await db.prepare(`UPDATE email_delivery_pilot_run SET
+      state=CASE WHEN state='stopped' THEN state ELSE ? END,finished_at=COALESCE(finished_at,?)
+      WHERE id=1 AND state IN ('claimed','stopped')`)
+      .bind(accepted === cfg.addresses.length ? "completed" : "stopped", stamp()).run();
     if (finished.meta.changes !== 1) throw new Error("receipt_missing");
   } catch {
     throw new Error("email_delivery_pilot_failed");
