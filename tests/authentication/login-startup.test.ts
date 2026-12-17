@@ -9,12 +9,12 @@ const html = readFileSync(new URL("index.html", root), "utf8");
 const code = html.match(/<script id="login-challenge-start">([\s\S]*?)<\/script>/)?.[1];
 if (!code) throw new Error("missing challenge startup");
 const info = { tenant_display_name: "测试", methods: [{ method: "password", allow_registration: false }] };
-const documentContext = (path: string, query: string, answer: () => Promise<Response>) => {
+const documentContext = (path: string, query: string, answer: () => Promise<Response>, timer: Pick<Performance, "now"> = performance) => {
   const fetch = vi.fn(answer);
   const window = {};
   vi.stubGlobal("window", window);
   vi.stubGlobal("fetch", fetch);
-  runInNewContext(code, { window, location: { pathname: path, search: query }, URLSearchParams, fetch, performance });
+  runInNewContext(code, { window, location: { pathname: path, search: query }, URLSearchParams, fetch, performance: timer });
   return fetch;
 };
 const success = () => Promise.resolve(Response.json(info, { headers: { "Content-Language": "en" } }));
@@ -29,6 +29,14 @@ describe("租户登录的首屏读取", () => {
     await expect(getChallengeInfo("ck", "fixture", "en")).resolves.toEqual({ info, locale: "en" });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(window.__maTakeInitialChallenge).toBeUndefined();
+  });
+  it("文档挂起超过上限，只信重新读取的策略，不用先前的成功结果", async () => {
+    let time = 100;
+    const fetch = documentContext("/login/ck", "login_challenge=fixture", success, { now: () => time });
+    time += 10_001;
+    fetch.mockImplementationOnce(async () => new Response(null, { status: 400 }));
+    await expect(getChallengeInfo("ck", "fixture", null)).resolves.toEqual({ info: null, locale: undefined });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
   it.each([["other", "fixture", "en"], ["ck", "another", "en"], ["ck", "fixture", "zh"]])(
     "不跨租户、challenge 或语言复用响应", async (tenant, challenge, language) => {
