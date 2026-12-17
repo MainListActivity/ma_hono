@@ -26,6 +26,19 @@ describe("RequestTiming", () => {
     expect(timing.headerValue()).toContain("seg.fail;dur=");
   });
 
+  it("不把私有计时写进旧 Server-Timing 调试头", async () => {
+    const timing = new RequestTiming();
+    timing.record("public", 30);
+    timing.record("private.raw", 40, "private");
+    await timing.measure("private.measure", () => 3, "private");
+    const repo = wrapWithTiming({ async run() { return true; } }, "private.repo", timing, "private");
+    await repo.run();
+    expect(timing.headerValue()).toBe("public;dur=30.0");
+    expect(timing.totalFor(["private.raw", "private.measure", "private.repo.run"])).toEqual(
+      { ms: expect.any(Number), calls: 3 }
+    );
+  });
+
   it("空计时返回空头", () => {
     expect(new RequestTiming().headerValue()).toBe("");
   });
