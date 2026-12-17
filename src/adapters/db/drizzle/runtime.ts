@@ -287,18 +287,18 @@ class D1TenantRepository implements TenantRepository {
   }
 
   async findBySlug(slug: string): Promise<Tenant | null> {
-    const [tenantRow] = await this.db.select().from(tenants).where(eq(tenants.slug, slug)).limit(1);
+    // Resolve the same unique slug in both SELECTs, in one read-only D1 batch.
+    // The second SELECT cannot return issuers from another tenant or an
+    // absent slug. Keep the issuer list, caching and caller-side
+    // status/issuer/client/authorization checks as before.
+    const match = eq(tenants.slug, slug);
+    const tenantId = this.db.select({ id: tenants.id }).from(tenants).where(match).limit(1);
+    const [[tenantRow], issuerRows] = await this.db.batch([
+      this.db.select().from(tenants).where(match).limit(1),
+      this.db.select().from(tenantIssuers).where(eq(tenantIssuers.tenantId, sql`(${tenantId})`))
+    ]);
 
-    if (tenantRow === undefined) {
-      return null;
-    }
-
-    const issuerRows = await this.db
-      .select()
-      .from(tenantIssuers)
-      .where(eq(tenantIssuers.tenantId, tenantRow.id));
-
-    return toTenant(tenantRow, issuerRows);
+    return tenantRow === undefined ? null : toTenant(tenantRow, issuerRows);
   }
 
   async findByCustomDomain(domain: string): Promise<Tenant | null> {
