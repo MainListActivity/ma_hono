@@ -24,6 +24,7 @@ import { resolveMailOptions, unavailableMailSetupTenants } from "./app/mail-poli
 import { runMailSmoke } from "./domain/transactional-email/smoke";
 import { drainMailAlerts, readMailAlertConfig } from "./domain/transactional-email/company-alert";
 import { RequestTiming, wrapWithTiming } from "./lib/request-timing";
+import { classifyLoginFlowTiming, observeLoginFlow } from "./lib/login-flow-timing";
 import { cachedMetadataRead, invalidateCacheNamespace, wrapWithMetadataCache } from "./lib/metadata-cache";
 import { createRequestMetricsRecorder, type RequestMetricsRecorder } from "./lib/request-metrics";
 import { createD1AuthRateLimiter } from "./domain/security/auth-rate-limit";
@@ -33,20 +34,24 @@ type RuntimeEnv = Record<string, unknown>;
 const userSessionPrefix = "user_session:";
 let requestMetricsRecorder: RequestMetricsRecorder | undefined;
 
-const createKvBrowserSessionRepository = (kv: KVNamespace, db: D1Database): BrowserSessionRepository => ({
+const createKvBrowserSessionRepository = (
+  kv: KVNamespace,
+  db: D1Database,
+  loginTiming?: RequestTiming
+): BrowserSessionRepository => ({
   async create(session: BrowserSession): Promise<void> {
     const expirationTtl = Math.max(
       60,
       Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000)
     );
 
-    await kv.put(`${userSessionPrefix}${session.tokenHash}`, JSON.stringify(session), {
-      expirationTtl
-    });
+    const put = () => kv.put(`${userSessionPrefix}${session.tokenHash}`, JSON.stringify(session), { expirationTtl });
+    await (loginTiming ? loginTiming.measure("io.session.kv.write", put, "private") : put());
   },
 
   async findByTokenHash(tokenHash: string): Promise<BrowserSession | null> {
-    const storedSession = await kv.get(`${userSessionPrefix}${tokenHash}`);
+    const get = () => kv.get(`${userSessionPrefix}${tokenHash}`);
+    const storedSession = await (loginTiming ? loginTiming.measure("io.session.kv.read", get, "private") : get());
 
     if (storedSession === null) {
       return null;
@@ -54,7 +59,8 @@ const createKvBrowserSessionRepository = (kv: KVNamespace, db: D1Database): Brow
 
     try {
       const parsed = JSON.parse(storedSession) as BrowserSession;
-      return await isAccountEmailSessionCurrent(db, parsed) ? parsed : null;
+      const check = () => isAccountEmailSessionCurrent(db, parsed);
+      return await (loginTiming ? loginTiming.measure("io.session.d1.check", check, "private") : check()) ? parsed : null;
     } catch {
       return null;
     }
@@ -77,13 +83,18 @@ const getCookieValue = (cookieHeader: string | null | undefined, name: string) =
   return null;
 };
 
-export default {
-  async fetch(request: Request, env: RuntimeEnv, executionContext: ExecutionContext) {
-    const timing = new RequestTiming();
+const runtime = {
+  async fetch(
+    request: Request, env: RuntimeEnv, executionContext: ExecutionContext,
+    timing: RequestTiming, traceLogin: boolean
+  ) {
     const runtimeConfig = readRuntimeConfig(env);
     requestMetricsRecorder ??= createRequestMetricsRecorder(runtimeConfig.db);
+    const loadPlatform = () => loadPlatformConfig(runtimeConfig.db);
     const platformConfig = await timing.measure("cfg.platform", () =>
-      cachedMetadataRead("platform-config", "singleton", () => loadPlatformConfig(runtimeConfig.db), runtimeConfig.db)
+      cachedMetadataRead("platform-config", "singleton",
+        traceLogin ? () => timing.measure("cfg.platform-d1", loadPlatform, "private") : loadPlatform,
+        runtimeConfig.db)
     );
 
     if (platformConfig === null) {
@@ -111,35 +122,38 @@ export default {
     ) as typeof rawRepositories;
     // 公开非用户元数据缓存（护栏 3）：租户/客户端/认证策略元数据，30s TTL +
     // isolate 内写后即失效；用户/会话/授权码相关仓储一律不经过此层。
+    const timedMetadataCache = <T extends object>(repo: T, ns: string, reads: readonly string[]): T => {
+      const cached = wrapWithMetadataCache(repo, ns, reads, runtimeConfig.db);
+      // Includes a coalesced cache miss started by a different request. Do not
+      // interpret "no D1 call by this invocation" as "no wait for D1".
+      return traceLogin ? wrapWithTiming(cached, `wait.${ns}`, timing, "private") : cached;
+    };
     if (typeof repositories.tenantRepository === "object" && repositories.tenantRepository !== null) {
-      repositories.tenantRepository = wrapWithMetadataCache(
+      repositories.tenantRepository = timedMetadataCache(
         repositories.tenantRepository,
         "tenant-meta",
-        ["findById", "findBySlug", "findByCustomDomain", "list"],
-        runtimeConfig.db
+        ["findById", "findBySlug", "findByCustomDomain", "list"]
       );
     }
     if (typeof repositories.clientRepository === "object" && repositories.clientRepository !== null) {
-      repositories.clientRepository = wrapWithMetadataCache(
+      repositories.clientRepository = timedMetadataCache(
         repositories.clientRepository,
         "client-meta",
-        ["findByClientId", "findDbClientByTenantId", "listByTenantId"],
-        runtimeConfig.db
+        ["findByClientId", "findDbClientByTenantId", "listByTenantId"]
       );
     }
     if (
       typeof repositories.clientAuthMethodPolicyRepository === "object" &&
       repositories.clientAuthMethodPolicyRepository !== null
     ) {
-      repositories.clientAuthMethodPolicyRepository = wrapWithMetadataCache(
+      repositories.clientAuthMethodPolicyRepository = timedMetadataCache(
         repositories.clientAuthMethodPolicyRepository,
         "client-policy-meta",
-        ["findByClientId"],
-        runtimeConfig.db
+        ["findByClientId"]
       );
     }
     const browserSessionRepository = wrapWithTiming(
-      createKvBrowserSessionRepository(runtimeConfig.userSessionsKv, runtimeConfig.db),
+      createKvBrowserSessionRepository(runtimeConfig.userSessionsKv, runtimeConfig.db, traceLogin ? timing : undefined),
       "kv.session",
       timing
     );
@@ -321,5 +335,23 @@ export default {
       signer: repositories.signer,
       tenantRepository: repositories.tenantRepository
     });
+  }
+};
+
+let firstFetchInIsolate = true;
+
+export default {
+  ...runtime,
+  async fetch(request: Request, env: RuntimeEnv, executionContext: ExecutionContext) {
+    // Mark the first actual fetch even if it is not a measured route. This is
+    // not a timer for isolate boot, which happens before this entry point.
+    const firstFetch = firstFetchInIsolate;
+    firstFetchInIsolate = false;
+    const route = request.method === "GET"
+      ? classifyLoginFlowTiming(request.method, new URL(request.url).pathname)
+      : null;
+    const timing = new RequestTiming();
+    const respond = () => runtime.fetch(request, env, executionContext, timing, route !== null);
+    return route === null ? respond() : observeLoginFlow(route, firstFetch, timing, respond);
   }
 };

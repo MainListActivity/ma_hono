@@ -1,30 +1,42 @@
 /**
  * 请求级分段计时：测量用，不改变任何行为。
- * 以 Server-Timing 响应头暴露各分段耗时（仅时间值，不含任何数据）。
+ * 既可记录内部日志的分段，也保留原先仅在排障开关开启时使用的 Server-Timing。
  */
 
 const MAX_SEGMENTS = 60;
+type Visibility = "detail" | "private";
 
 export class RequestTiming {
-  private readonly segments: { name: string; dur: number }[] = [];
+  private readonly segments: { name: string; dur: number; visibility: Visibility }[] = [];
 
-  record(name: string, dur: number): void {
+  record(name: string, dur: number, visibility: Visibility = "detail"): void {
     if (this.segments.length < MAX_SEGMENTS) {
-      this.segments.push({ name, dur });
+      this.segments.push({ name, dur, visibility });
     }
   }
 
-  async measure<T>(name: string, fn: () => Promise<T> | T): Promise<T> {
+  async measure<T>(name: string, fn: () => Promise<T> | T, visibility: Visibility = "detail"): Promise<T> {
     const start = performance.now();
     try {
       return await fn();
     } finally {
-      this.record(name, performance.now() - start);
+      this.record(name, performance.now() - start, visibility);
     }
   }
 
+  totalFor(names: readonly string[]): { ms: number; calls: number } {
+    let ms = 0, calls = 0;
+    for (const segment of this.segments) {
+      if (names.includes(segment.name)) {
+        ms += segment.dur;
+        calls++;
+      }
+    }
+    return { ms, calls };
+  }
+
   headerValue(): string {
-    return this.segments.map((s) => `${s.name};dur=${s.dur.toFixed(1)}`).join(", ");
+    return this.segments.filter((s) => s.visibility === "detail").map((s) => `${s.name};dur=${s.dur.toFixed(1)}`).join(", ");
   }
 }
 
@@ -35,7 +47,8 @@ export class RequestTiming {
 export const wrapWithTiming = <T extends object>(
   target: T,
   prefix: string,
-  timing: RequestTiming
+  timing: RequestTiming,
+  visibility: Visibility = "detail"
 ): T =>
   new Proxy(target, {
     get(obj, prop, receiver) {
@@ -46,7 +59,7 @@ export const wrapWithTiming = <T extends object>(
       const name = `${prefix}.${prop}`;
       return function timedMethod(this: unknown, ...args: unknown[]) {
         const start = performance.now();
-        const finish = () => timing.record(name, performance.now() - start);
+        const finish = () => timing.record(name, performance.now() - start, visibility);
         try {
           const result = (value as (...a: unknown[]) => unknown).apply(obj, args);
           if (result instanceof Promise) {
