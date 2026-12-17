@@ -1,6 +1,5 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { useParams, useSearchParams } from "react-router";
 import {
   type ChallengeInfo,
   requestPasswordReset,
@@ -827,9 +826,10 @@ function MagicLinkConsuming({
 
 // ─── Page shell ───────────────────────────────────────────────────────────────
 
-export default function TenantLoginPage() {
-  const { tenant: tenantSlug } = useParams<{ tenant: string }>();
-  const [searchParams] = useSearchParams();
+export default function TenantLoginPage({ tenantSlug, searchParams }: {
+  tenantSlug: string | undefined;
+  searchParams: URLSearchParams;
+}) {
   const loginChallenge = searchParams.get("login_challenge") ?? "";
   const magicLinkToken = searchParams.get("token");
   const uiLocales = searchParams.get("ui_locales");

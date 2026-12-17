@@ -3,6 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 与 UI 分包并行读取服务端允许的登录方式。没有有效 challenge 的页面不预读。
+         一次性的响应只在当前 document 内消费；不建 cookie、存储、HTTP 缓存或新权限。 -->
+    <script id="login-challenge-start">
+      (() => {
+        const match = /^\/login\/([A-Za-z0-9_-]+)\/?$/.exec(location.pathname);
+        if (!match) return;
+        const incoming = new URLSearchParams(location.search);
+        const challenge = incoming.get("login_challenge");
+        if (!challenge) return;
+        const query = new URLSearchParams({ login_challenge: challenge });
+        if (incoming.has("ui_locales")) query.set("ui_locales", incoming.get("ui_locales"));
+        const path = "/api/login/" + match[1] + "/challenge-info?" + query;
+        const startedAt = performance.now();
+        const pending = fetch(path, {
+          cache: "no-store", credentials: "same-origin", referrerPolicy: "no-referrer", priority: "high"
+        }).catch(() => null);
+        window.__maTakeInitialChallenge = (candidate) => {
+          if (candidate !== path) return undefined;
+          delete window.__maTakeInitialChallenge;
+          // 标签页曾长时间挂起时不复用早先的结果，回到正常服务端读取。
+          return performance.now() - startedAt <= 10000 ? pending : undefined;
+        };
+      })();
+    </script>
     <title>MA 登录</title>
   </head>
   <body>

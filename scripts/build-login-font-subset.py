@@ -76,6 +76,8 @@ def main() -> None:
     SIZE_LIMIT_KIB = 90
     if size_kib > SIZE_LIMIT_KIB:
         sys.exit(f"subset size {size_kib:.1f} KiB exceeds limit {SIZE_LIMIT_KIB} KiB")
+    # 两个切片来自同一个已审核的源字体；主字体更新时首屏子集同步生成。
+    subprocess.run([sys.executable, str(ROOT / "scripts/build-login-first-font.py")], check=True)
 
 
 if __name__ == "__main__":
