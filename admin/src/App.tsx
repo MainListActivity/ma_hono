@@ -3,7 +3,9 @@ import {
   BrowserRouter,
   Navigate,
   Route,
-  Routes
+  Routes,
+  useParams,
+  useSearchParams
 } from "react-router";
 import TenantLoginPage from "./pages/TenantLoginPage";
 import AuthGuard from "./components/AuthGuard";
@@ -27,6 +29,13 @@ export const AuthContext = createContext<AuthContextValue>({
 
 export const useAuth = () => useContext(AuthContext);
 
+// 管理 SPA 内的普通路由仍使用原 Router（含全部旧 URL 兼容逻辑）。
+function RoutedTenantLogin() {
+  const { tenant } = useParams<{ tenant: string }>();
+  const [searchParams] = useSearchParams();
+  return <TenantLoginPage tenantSlug={tenant} searchParams={searchParams} />;
+}
+
 export default function App() {
   const [token, setTokenState] = useState<string | null>(
     () => sessionStorage.getItem("admin_session_token")
@@ -46,7 +55,7 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<Suspense fallback={null}><LoginPage /></Suspense>} />
-          <Route path="/login/:tenant" element={<TenantLoginPage />} />
+          <Route path="/login/:tenant" element={<RoutedTenantLogin />} />
           <Route path="/email/verification/resend/:tenant" element={<Suspense fallback={null}><VerificationResendPage /></Suspense>} />
           <Route element={<AuthGuard />}>
             <Route path="/tenants" element={<Suspense fallback={null}><TenantsPage /></Suspense>} />

@@ -373,6 +373,11 @@ export interface ChallengeInfo {
   methods: { method: string; allow_registration: boolean }[];
 }
 
+declare global {
+  interface Window {
+    __maTakeInitialChallenge?: (path: string) => Promise<Response | null> | undefined;
+  }
+}
 export const getChallengeInfo = async (
   tenantSlug: string,
   loginChallenge: string,
@@ -381,7 +386,12 @@ export const getChallengeInfo = async (
   const query = new URLSearchParams({ login_challenge: loginChallenge });
   if (uiLocales !== null) query.set("ui_locales", uiLocales);
   const url = `${BASE_URL}/login/${tenantSlug}/challenge-info?${query}`;
-  const res = await fetch(url);
+  // 仅复用本 document 启动时对 *完全相同* 的 GET 的进行中结果。客户端不推定可用方法。
+  const preload = window.__maTakeInitialChallenge?.(url);
+  const res = await (preload ?? fetch(url, {
+    cache: "no-store", credentials: "same-origin", referrerPolicy: "no-referrer"
+  }));
+  if (!res) return { info: null, locale: undefined };
   const language = res.headers.get("Content-Language");
   return {
     info: res.ok ? await res.json() as ChallengeInfo : null,
