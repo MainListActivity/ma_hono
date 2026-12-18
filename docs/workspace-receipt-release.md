@@ -9,9 +9,14 @@
 将 Worker 发布权限和直接访问 D1 的权限分开；
 [创建新 D1 需要 D1 Write](https://developers.cloudflare.com/api/d1/methods/create/)。
 
-正式自动发布生成的配置不包含 Cron（包括不传空列表），不覆盖 owner 已设置的单条
-定时器，并在部署前后只读比对当前值。现役每日 19:17 UTC 的班次保留；
-准备 W5 时由 owner 以既有单槽切换到五分钟表达式，特殊邮件演练期间不要合并或手工派发。
+正式自动发布管理唯一的 Cron 槽，以 `wrangler.jsonc` 的五分钟表达式替换旧的
+每日表达式。只在 Cloudflare 读回仍是旧单条时才将新表达式交给 Wrangler 整组替换；
+已是新单条就不发 schedules PUT。未知配置（如邮件演练）或发布准备期间变更均停止，不覆盖。
+发布后必须精确读回新单条；本地生成的非生产配置不传 Cron，也不传空列表。
+每日任务仍按事件的计划时间在 19:17 UTC 执行一次，不跟随每次清扫；初次换槽避开 18:57–19:21 UTC。
+特殊邮件演练期间不要合并或手工派发。Cloudflare
+[调度传播](https://developers.cloudflare.com/workers/configuration/cron-triggers/#2-update-configuration)
+可能需要 15 分钟，控制面读回不代表运行已传播。
 Cloudflare Workers Builds 的原始生产/预览路径不会生成绑定配置，其本地构建守卫会在上传前拒绝；
 不修改 Cloudflare 构建设置。其他 Worker/Pages 不受此配置影响。
 
@@ -42,12 +47,27 @@ W5 密封钥放在 **`WORKSPACE_SCOPE_RECEIPT_KEK`** 普通 Worker secret 中：
    自动发布读回活动版本绑定的目标。普通登录、旧 `/scope`、邮件、JWKS 等照旧。参见 Cloudflare
    [HTTP service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/http/)
    和[同区全局 fetch 的兼容性](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#global-fetch-strictly-public)。
-2. 只替换现有一条 Cron 为 `2,7,12,17,22,27,32,37,42,47,52,57 * * * *`。
-   每天 19:17 UTC 仍执行原有维护。状态页要先显示 `prepared/true`，且等到连续两个真实
-   五分钟清扫回执（`result=ok`）。没有票据或工作区重发，不把空表当签发证据。
+2. 不另建 Cron，核对自动发布读回唯一表达式 `2,7,12,17,22,27,32,37,42,47,52,57 * * * *`。
+   状态页要先显示 `prepared/true`，且等到连续两个真实五分钟清扫回执
+   （`result=ok`、`oldestExpiredAgeMs=null`、`scheduledTime` 相差 300000 毫秒）。
+   没有票据或工作区重发，不把空表当签发证据。
 3. 只有明确开闸窗口才将模式设为 `enabled`。可读/可重发窗口最长 60 秒，
    也不得超过原 access token 的原始有效期。只密封 access token，不写 refresh token
    或明文，不记票据、地址或客户端证明。实际过期行清理不是硬时限。
+
+## 核对两轮生产清扫
+
+保持 `prepared`，仅用现有的 Workers Tail 只读权限，在下一次 `:02 / :07 / :12 / … / :57` 前打开：
+
+```sh
+pnpm exec wrangler tail ma-auth --format json --search workspace_scope_receipt_cleanup \
+  | jq --unbuffered -c -f scripts/read-w5-cleanup.jq
+```
+
+不加 HTTP 方法过滤、不手工触发 Cron，不保存未筛选的 Tail。过滤器只接受新 Cron 的
+真实 scheduled envelope，分享 `scheduledTime`、`result`、`oldestExpiredAgeMs`。
+失败时不伪造 backlog 数字；任何非 ok、非空积压、跳过一档或重复时间不能算两轮通过。
+若没有输出，等调度传播并排除 Tail 抽样或文本搜索限制，可去掉 `--search`，保留 jq 过滤。
 
 ## 就绪仍为 false：短时只读定位
 

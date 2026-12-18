@@ -47,6 +47,23 @@ describe("ma-auth single Cron slot", () => {
     expect(hooks.daily).not.toHaveBeenCalled();
   });
 
+  it("replays all 288 UTC slots for one day: each sweeps once, only 19:17 runs daily jobs, none dispatch a drill", async () => {
+    const hooks = tasks();
+    const start = Date.parse("2026-12-18T00:02:00.000Z");
+    for (let n = 0; n < 288; n++) {
+      await dispatchIdentitySchedule({
+        cron: WORKSPACE_RECEIPT_SWEEP_CRON, scheduledTime: start + n * 300_000,
+      }, hooks);
+    }
+    expect(hooks.workspaceReceipts).toHaveBeenCalledTimes(288);
+    expect(hooks.daily).toHaveBeenCalledTimes(1);
+    expect(hooks.emailDrill).not.toHaveBeenCalled();
+    const daily = hooks.seen.indexOf("daily-start");
+    expect(hooks.seen.slice(daily - 1, daily + 3)).toEqual([
+      ["receipts", scheduledTime], "daily-start", "daily-end", ["receipts", scheduledTime + 300_000],
+    ]);
+  });
+
   it("a known five-minute email drill is unaffected; unknown, missing and off-minute events do nothing", async () => {
     const hooks = tasks();
     await dispatchIdentitySchedule({ cron: "*/5 * * * *", scheduledTime }, hooks);

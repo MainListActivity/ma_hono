@@ -40,6 +40,8 @@ D1_NAME="ma-hono"
 W5_NAME="ma-auth-w5-receipts"
 W5_BINDING="WORKSPACE_SCOPE_RECEIPT_DB"
 CF_API="https://api.cloudflare.com/client/v4"
+LEGACY_CRONS='["17 19 * * *"]'
+export MA_AUTH_SYNC_W5_CRON=0
 KV_NAMES=("ADMIN_SESSIONS_KV" "USER_SESSIONS_KV" "REGISTRATION_TOKENS_KV")
 node "$SCRIPT_DIR/ma-auth-deploy-plan.mjs" validate-template "$TEMPLATE"
 
@@ -65,20 +67,24 @@ snapshot_cron() {
     jq -r '.errors[]? | .code | select(type == "number") | "cloudflare_error_code=\(.)"' "$STATE/cron-api.json" >&2 || true
     return 1
   fi
-  if ! jq -ce '
+  if ! jq -ce --argjson legacy "$LEGACY_CRONS" --argjson desired "$APPROVED_CRONS" '
     select(.success == true) | .result.schedules | select(type == "array")
     | map(.cron)
-    | select(. == ["17 19 * * *"] or . == ["2,7,12,17,22,27,32,37,42,47,52,57 * * * *"])
+    | select(. == $legacy or . == $desired)
   ' "$STATE/cron-api.json" > "$out"; then
     printf 'ma_auth_deploy stage=%s status=refused reason=unrecognized_cron_or_active_drill\n' "$stage" >&2
     return 1
   fi
 }
 
-# The GitHub release is for the existing Worker; its Cron is owner-managed.
-# A different Cron can be a temporary email drill. Stop before provisioning.
+# Only the authorized single-slot migration is allowed; an unknown scheduler
+# can be a temporary drill. Refuse before provisioning, and recheck at upload.
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  APPROVED_CRONS=$(node "$SCRIPT_DIR/ma-auth-deploy-plan.mjs" approved-crons "$TEMPLATE")
   snapshot_cron cron_before "$STATE/cron-before"
+  if [ "$(cat "$STATE/cron-before")" = "$LEGACY_CRONS" ]; then
+    export MA_AUTH_SYNC_W5_CRON=1
+  fi
 fi
 
 # --- 解析 ROOT_DOMAIN ---
@@ -223,6 +229,21 @@ jq -e '.[0].success == true and .[0].results == [{schema_version:1}]' "$STATE/w5
 echo "ma_auth_deploy stage=w5_d1_schema_readback status=verified version=1"
 
 # --- Deploy Worker only after both independent binding/migration checks ---
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  snapshot_cron cron_before_upload "$STATE/cron-before-upload"
+  if ! cmp -s "$STATE/cron-before" "$STATE/cron-before-upload"; then
+    echo "ma_auth_deploy stage=cron_before_upload status=refused reason=cron_changed_during_release_preparation" >&2
+    exit 1
+  fi
+  if [ "$MA_AUTH_SYNC_W5_CRON" = 1 ]; then
+    # Cloudflare propagates schedule changes globally; cut over away from 19:17.
+    case "$(date -u +%H%M)" in
+      185[7-9]|19[01][0-9]|192[01])
+        echo "ma_auth_deploy stage=cron_before_upload status=refused reason=near_daily_maintenance" >&2
+        exit 1 ;;
+    esac
+  fi
+fi
 if ! pnpm exec wrangler deploy --config "$BOUND_CONFIG" > "$STATE/worker-upload" 2>&1; then
   report_provider_failure worker_deploy "$STATE/worker-upload"
   exit 1
@@ -252,11 +273,13 @@ jq -ec --arg version "$version" --arg identity "$DATABASE_ID" --arg receipt "$RE
 ' "$STATE/version"
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   snapshot_cron cron_after "$STATE/cron-after"
-  if ! cmp -s "$STATE/cron-before" "$STATE/cron-after"; then
-    echo "ma_auth_deploy stage=cron_after status=refused reason=cron_changed_during_deployment" >&2
+  observed_crons=$(cat "$STATE/cron-after")
+  if [ "$observed_crons" != "$APPROVED_CRONS" ]; then
+    echo "ma_auth_deploy stage=cron_after status=unconfirmed reason=approved_schedule_not_live" >&2
     exit 1
   fi
-  printf 'ma_auth_deploy stage=cron_after status=unchanged schedules=%s\n' "$(cat "$STATE/cron-after")"
+  if [ "$MA_AUTH_SYNC_W5_CRON" = 1 ]; then action=replaced; else action=kept; fi
+  printf 'ma_auth_deploy stage=cron_after status=verified action=%s schedules=%s\n' "$action" "$observed_crons"
 fi
 
 # --- 配置 Worker 路由 ---

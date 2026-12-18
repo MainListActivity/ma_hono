@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const workerName = "ma-auth";
+const approvedCron = "2,7,12,17,22,27,32,37,42,47,52,57 * * * *";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const identity = {
   binding: "DB", database_name: "ma-hono", database_id: "replace-with-identity-d1-id", migrations_dir: "drizzle/migrations",
@@ -47,34 +48,45 @@ function checkAuthorityService(config) {
     list[0].service === "surreal-ck-hono-edge", "unexpected_w5_authority_service");
 }
 
+function checkApprovedCron(config) {
+  check(JSON.stringify(config.triggers) === JSON.stringify({ crons: [approvedCron] }),
+    "expected_exactly_one_approved_w5_cron");
+}
+
+function cronWriteRequested(environment) {
+  return environment.GITHUB_ACTIONS === "true" && environment.MA_AUTH_SYNC_W5_CRON === "1";
+}
+
 export function checkTemplate(config) {
   const db = d1Map(config);
   checkAuthorityService(config);
+  checkApprovedCron(config);
   for (const [given, expected] of [[db.identity, identity], [db.receipt, receipt]]) {
     check(given.database_id === expected.database_id && given.migrations_dir === expected.migrations_dir,
       "unexpected_d1_placeholder_or_migration_path");
   }
   check(config.main === "src/index.ts" && config.build?.command === "node scripts/ma-auth-deploy-plan.mjs" &&
     !("routes" in config) && !("route" in config) && !("env" in config), "unexpected_worker_entry_or_trigger_layout");
-  check(JSON.stringify(config.triggers) === JSON.stringify({ crons: ["17 19 * * *"] }), "unexpected_template_cron");
   check(!requiredBindingNames.some(key => key in (config.vars ?? {})) && !config.secrets_store_secrets?.length,
     "receipt_credentials_must_not_come_from_the_template");
 }
 
-export function checkResolved(config) {
+export function checkResolved(config, { syncCron = false } = {}) {
   const db = d1Map(config);
   checkAuthorityService(config);
   check(uuid.test(db.identity.database_id) && uuid.test(db.receipt.database_id) &&
     db.identity.database_id.toLowerCase() !== db.receipt.database_id.toLowerCase(),
   "unresolved_or_aliased_d1_bindings");
-  check(!("triggers" in config) && !("routes" in config) && !("route" in config) && !("env" in config),
-    "automatic_deploy_cannot_write_the_owner_cron_or_routes_from_wrangler");
+  check(!("routes" in config) && !("route" in config) && !("env" in config),
+    "automatic_deploy_cannot_write_owner_routes_from_wrangler");
+  if (syncCron) checkApprovedCron(config);
+  else check(!("triggers" in config), "unexpected_cron_write_without_approved_transition");
   check(!requiredBindingNames.some(key => key in (config.vars ?? {})) && !config.secrets_store_secrets?.length &&
     config.keep_vars !== true, "automatic_deploy_cannot_override_receipt_credentials");
   return db;
 }
 
-export function renderDeployment(config, { root, identityId, receiptId, kvIds = {} }) {
+export function renderDeployment(config, { root, identityId, receiptId, kvIds = {}, syncCron = false }) {
   checkTemplate(config);
   const output = structuredClone(config);
   output.main = resolve(root, config.main);
@@ -94,10 +106,10 @@ export function renderDeployment(config, { root, identityId, receiptId, kvIds = 
       }
     }
   }
-  // Omission differs from crons: []: Wrangler skips the schedules PUT only
-  // when the value is undefined. The authenticated deployment compares GETs.
-  delete output.triggers;
-  checkResolved(output);
+  // Wrangler skips the schedules PUT only when the field is omitted.
+  // Leave it unchanged on already-correct production releases and local setup.
+  if (!syncCron) delete output.triggers;
+  checkResolved(output, { syncCron });
   return output;
 }
 
@@ -108,16 +120,21 @@ export function guardBuild(environment) {
   check(typeof environment.MA_AUTH_BOUND_CONFIG === "string" && environment.MA_AUTH_BOUND_CONFIG.length > 0,
     "missing_verified_ma-auth_deploy_plan");
   const supplied = JSON.parse(readFileSync(environment.MA_AUTH_BOUND_CONFIG, "utf8"));
-  checkResolved(supplied);
+  checkResolved(supplied, { syncCron: cronWriteRequested(environment) });
 }
 
 function main(args) {
   if (args[0] === "validate-template" && args.length === 2) {
     checkTemplate(parseJsonc(readFileSync(args[1], "utf8")));
+  } else if (args[0] === "approved-crons" && args.length === 2) {
+    const config = parseJsonc(readFileSync(args[1], "utf8"));
+    checkTemplate(config);
+    process.stdout.write(JSON.stringify(config.triggers.crons) + "\n");
   } else if (args[0] === "render" && args.length === 3) {
     const config = parseJsonc(readFileSync(args[1], "utf8"));
     const rendered = renderDeployment(config, {
       root: dirname(resolve(args[1])),
+      syncCron: cronWriteRequested(process.env),
       identityId: process.env.MA_AUTH_IDENTITY_D1_ID,
       receiptId: process.env.MA_AUTH_RECEIPT_D1_ID,
       kvIds: {
