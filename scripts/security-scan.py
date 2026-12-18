@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,10 +22,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 API = "https://api.github.com"
-STATE_BRANCH = "security-scan-state"
 STATE_PATH = "security-scan-state.json"
+# Last verified state-branch checkpoint before Git writes were removed.
+# Only read this immutable blob. Never write to a Worker-connected Git ref.
+LEGACY_STATE_COMMIT = "9cfcae3143c8a8981e7d61f501007f6e3e34fc2b"
+LEGACY_STATE_BLOB = "f02bd4f2bd565aa9ce5b812c64014d510885377b"
+STATE_WORKFLOW = ".github/workflows/security-scan.yml"
+STATE_ARTIFACT = "ma-hono-security-scan-checkpoint-v1"
+STATE_BYTES_MAX = 512 * 1024
 BASELINE_PATH = ".github/security-scan-baseline.json"
 USER_AGENT = "repo-security-scan/1.0"
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -71,8 +79,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
-def request(token: str, url: str, method: str = "GET", body: dict | None = None,
-            timeout: int = 45) -> tuple[int, dict[str, str], bytes]:
+def request(token: str, url: str, timeout: int = 45) -> tuple[int, dict[str, str], bytes]:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": USER_AGENT,
@@ -80,11 +87,7 @@ def request(token: str, url: str, method: str = "GET", body: dict | None = None,
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    data = None
-    if body is not None:
-        data = json.dumps(body, ensure_ascii=False).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    req = urllib.request.Request(url, method="GET", headers=headers)
     try:
         with OPENER.open(req, timeout=timeout) as resp:
             return resp.status, dict(resp.headers), resp.read()
@@ -132,75 +135,163 @@ def download_zip(token: str, api_url: str, dest: Path) -> None:
 def load_baseline(root: Path) -> dict:
     path = root / BASELINE_PATH
     if not path.exists():
-        return {"version": 1, "git": {}, "runs": {}, "artifacts": {}}
-    return json.loads(path.read_text(encoding="utf-8"))
+        raise ScanError("checkpoint-baseline-missing")
+    return checkpoint_from_bytes(path.read_bytes())
 
 
-def state_api_url(repo: str) -> str:
-    return f"{API}/repos/{repo}/contents/{STATE_PATH}"
+def compact_checkpoint(state: dict) -> dict:
+    """Allow only progress fields in the public checkpoint, never scan data."""
+    def number(value: object) -> int:
+        if type(value) is not int or not 0 <= value < 2**63:
+            raise ScanError("checkpoint-unsafe-number")
+        return value
 
-
-def load_state(token: str, repo: str, root: Path, state_file: Path | None) -> tuple[dict, str | None]:
-    baseline = load_baseline(root)
-    baseline.setdefault("version", 1)
-    baseline.setdefault("git", {})
-    baseline.setdefault("runs", {})
-    baseline.setdefault("artifacts", {})
-    if state_file is not None:
-        if state_file.exists():
-            return json.loads(state_file.read_text(encoding="utf-8")), None
-        return baseline, None
-    status, _headers, payload = request(token, state_api_url(repo) + "?" + urllib.parse.urlencode({"ref": STATE_BRANCH}))
-    if status == 404:
-        return baseline, None
-    if status != 200:
-        raise ScanError(f"state-read-http-{status}")
     try:
-        body = json.loads(payload.decode())
-        content = base64.b64decode(body["content"]).decode()
-        return json.loads(content), body.get("sha")
-    except (KeyError, ValueError, json.JSONDecodeError) as error:
-        raise ScanError("state-read-invalid") from error
+        sha = state["git"]["head_sha"]
+        if number(state["version"]) != 1 or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ScanError("checkpoint-schema-invalid")
+        saved = {"version": 1, "git": {"head_sha": sha}}
+        for kind in ("runs", "artifacts"):
+            section = state[kind]
+            saved[kind] = {"cursor_id": number(section["cursor_id"])}
+            for key in ("retry_ids", "permanent_gap_ids"):
+                if not isinstance(section[key], list):
+                    raise ScanError("checkpoint-schema-invalid")
+                saved[kind][key] = sorted({number(item) for item in section[key]})
+        return saved
+    except (TypeError, KeyError) as error:
+        raise ScanError("checkpoint-schema-invalid") from error
 
 
-def save_state(token: str, repo: str, root: Path, state: dict, state_file: Path | None) -> None:
-    state = dict(state)
-    state["updated_at"] = iso_now()
-    encoded = base64.b64encode((json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()).decode()
-    if state_file is not None:
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(base64.b64decode(encoded).decode(), encoding="utf-8")
-        return
-    # state 分支从默认分支建，不从当前 workflow ref 建：否则在临时分支演练假 token 时，
-    # 未合并的演练提交会进入 state 分支祖先，删除临时分支也无法切除。
-    repo_info = api_json(token, f"{API}/repos/{repo}")
-    default_branch = str(repo_info.get("default_branch") or "main")
-    default_ref = api_json(token, f"{API}/repos/{repo}/git/refs/heads/{urllib.parse.quote(default_branch, safe='')}")
-    default_sha = str((default_ref.get("object") or {}).get("sha") or "")
-    if not re.fullmatch(r"[0-9a-f]{40}", default_sha):
-        raise ScanError("state-default-ref-invalid")
-    status, _h, _p = request(token, f"{API}/repos/{repo}/git/refs/heads/{STATE_BRANCH}")
-    if status == 404:
-        status, _h, payload = request(token, f"{API}/repos/{repo}/git/refs", method="POST", body={
-            "ref": f"refs/heads/{STATE_BRANCH}", "sha": default_sha,
-        })
-        if status not in (201, 422):
-            raise ScanError(f"state-branch-http-{status}")
-    elif status != 200:
-        raise ScanError(f"state-branch-read-http-{status}")
-    status, _h, payload = request(token, state_api_url(repo) + "?" + urllib.parse.urlencode({"ref": STATE_BRANCH}))
-    existing_sha = None
-    if status == 200:
-        try:
-            existing_sha = json.loads(payload.decode()).get("sha")
-        except json.JSONDecodeError:
-            pass
-    body = {"message": "Update security scan state", "content": encoded, "branch": STATE_BRANCH}
-    if existing_sha:
-        body["sha"] = existing_sha
-    status, _h, _p = request(token, state_api_url(repo), method="PUT", body=body)
-    if status not in (200, 201):
-        raise ScanError(f"state-write-http-{status}")
+def checkpoint_from_bytes(content: bytes) -> dict:
+    if len(content) > STATE_BYTES_MAX:
+        raise ScanError("checkpoint-size-invalid")
+    try:
+        return compact_checkpoint(json.loads(content))
+    except (ValueError, UnicodeError) as error:
+        raise ScanError("checkpoint-json-invalid") from error
+
+
+def check_checkpoint_ancestor(root: Path, state: dict) -> dict:
+    if run_quiet(["git", "merge-base", "--is-ancestor", state["git"]["head_sha"], "HEAD"], cwd=root).returncode:
+        raise ScanError("checkpoint-head-not-ancestor")
+    return state
+
+
+def read_legacy_checkpoint(token: str, repo: str) -> dict:
+    item = api_json(token, f"{API}/repos/{repo}/contents/{STATE_PATH}?ref={LEGACY_STATE_COMMIT}")
+    try:
+        if not isinstance(item["content"], str):
+            raise ScanError("checkpoint-legacy-invalid")
+        raw = base64.b64decode("".join(item["content"].split()), validate=True)
+        blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
+        if item["encoding"] != "base64" or item["sha"] != LEGACY_STATE_BLOB or hashlib.sha1(blob).hexdigest() != LEGACY_STATE_BLOB:
+            raise ScanError("checkpoint-legacy-blob-mismatch")
+    except (KeyError, TypeError, ValueError) as error:
+        raise ScanError("checkpoint-legacy-invalid") from error
+    return checkpoint_from_bytes(raw)
+
+
+def read_checkpoint_artifact(token: str, repo: str, current_run: int) -> dict | None:
+    path = f"{API}/repos/{repo}/actions"
+    payload = api_json(token, f"{path}/workflows/security-scan.yml/runs?branch=main&status=completed&per_page=12")
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list) or any(not isinstance(run, dict) or type(run.get("id")) is not int for run in runs):
+        raise ScanError("checkpoint-runs-invalid")
+    for run in sorted(runs, key=lambda row: row["id"], reverse=True):
+        rid = run["id"]
+        owner = run.get("head_repository") or {}
+        owner_name = owner.get("full_name") if isinstance(owner, dict) else None
+        if (rid <= 0 or rid == current_run or run.get("status") != "completed"
+                or run.get("head_branch") != "main" or run.get("event") not in {"schedule", "workflow_dispatch", "push"}
+                or not isinstance(owner_name, str) or owner_name.lower() != repo.lower()
+                or run.get("path", STATE_WORKFLOW) not in {STATE_WORKFLOW, STATE_WORKFLOW + "@refs/heads/main"}):
+            continue
+        attempt = run.get("run_attempt")
+        if type(attempt) is not int or attempt <= 0:
+            raise ScanError("checkpoint-run-attempt-invalid")
+        name = f"{STATE_ARTIFACT}-{attempt}"
+        result = api_json(token, f"{path}/runs/{rid}/artifacts?name={name}&per_page=10")
+        artifacts = result.get("artifacts")
+        if not isinstance(artifacts, list) or any(not isinstance(item, dict) for item in artifacts):
+            raise ScanError("checkpoint-artifacts-invalid")
+        matches = [item for item in artifacts if item.get("name") == name]
+        if not matches:
+            continue
+        if len(matches) != 1:
+            raise ScanError("checkpoint-artifact-ambiguous")
+        item = matches[0]
+        aid, size = item.get("id"), item.get("size_in_bytes")
+        # A permanently gone checkpoint is not an empty scan. Try an earlier
+        # trusted checkpoint or scan conservatively from the audited Git base.
+        if item.get("expired") is True:
+            continue
+        if (item.get("expired") is not False or type(aid) is not int or aid <= 0
+                or type(size) is not int or not 0 < size <= STATE_BYTES_MAX):
+            raise ScanError("checkpoint-artifact-metadata-invalid")
+        with tempfile.TemporaryDirectory(prefix="security-checkpoint-") as tmp:
+            packed = Path(tmp) / "state.zip"
+            try:
+                download_zip(token, f"{path}/artifacts/{aid}/zip", packed)
+            except DownloadGone:
+                continue
+            if not 0 < packed.stat().st_size <= STATE_BYTES_MAX:
+                raise ScanError("checkpoint-size-invalid")
+            check_digest = item.get("digest")
+            if check_digest and check_digest != "sha256:" + hashlib.sha256(packed.read_bytes()).hexdigest():
+                raise ScanError("checkpoint-artifact-digest-mismatch")
+            try:
+                with zipfile.ZipFile(packed) as archive:
+                    members = archive.infolist()
+                    if len(members) != 1 or members[0].filename != STATE_PATH or not 0 < members[0].file_size <= STATE_BYTES_MAX:
+                        raise ScanError("checkpoint-archive-layout-invalid")
+                    return checkpoint_from_bytes(archive.read(members[0]))
+            except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+                if isinstance(error, ScanError):
+                    raise
+                raise ScanError("checkpoint-archive-read-failed") from error
+    return None
+
+
+def load_actions_checkpoint(token: str, repo: str, root: Path, current_run: int) -> tuple[dict, str, str | None]:
+    problem = None
+    try:
+        state = read_checkpoint_artifact(token, repo, current_run)
+        if state is not None:
+            return check_checkpoint_ancestor(root, state), "artifact", None
+    except ScanError as error:
+        problem = str(error)
+    try:
+        return check_checkpoint_ancestor(root, read_legacy_checkpoint(token, repo)), "legacy", problem
+    except ScanError as error:
+        return check_checkpoint_ancestor(root, load_baseline(root)), "baseline", problem or str(error)
+
+
+def save_local_checkpoint(state: dict, state_file: Path) -> None:
+    encoded = (json.dumps(compact_checkpoint(state), sort_keys=True) + "\n").encode()
+    if len(encoded) > STATE_BYTES_MAX:
+        raise ScanError("checkpoint-size-invalid")
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    # A successful save leaves one complete file for the workflow to publish.
+    with tempfile.NamedTemporaryFile(dir=state_file.parent, delete=False) as tmp:
+        tmp.write(encoded)
+    os.replace(tmp.name, state_file)
+
+
+def save_actions_checkpoint(token: str, repo: str, root: Path, previous: dict, state: dict, output: Path) -> bool:
+    normalized = compact_checkpoint(state)
+    for scope in ("runs", "artifacts"):
+        if (normalized[scope]["cursor_id"] < previous[scope]["cursor_id"]
+                or not set(previous[scope]["permanent_gap_ids"]).issubset(normalized[scope]["permanent_gap_ids"])):
+            raise ScanError("checkpoint-cursor-regression")
+    head = git_output(root, "rev-parse", "HEAD")
+    # A queued/re-run workflow for an older main must never take ownership
+    # of the production checkpoint. Keep the newer artifact untouched.
+    live = api_json(token, f"{API}/repos/{repo}/git/ref/heads/main")["object"]["sha"]
+    if head != live or normalized["git"]["head_sha"] != head:
+        return False
+    save_local_checkpoint(normalized, output)
+    return True
 
 
 def run_gitleaks(gitleaks: str, argv: list[str], report: Path, timeout: int = 1800) -> list[dict]:
@@ -529,7 +620,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--gitleaks", default=os.environ.get("GITLEAKS_BIN", "gitleaks"))
     parser.add_argument("--dependency-command", default="")
-    parser.add_argument("--state-file", type=Path)
+    state = parser.add_mutually_exclusive_group()
+    state.add_argument("--state-file", type=Path, help="read and save a local checkpoint")
+    state.add_argument("--actions-checkpoint", type=Path, help="restore from trusted Actions artifacts; write only this local publication file")
     parser.add_argument("--ref-name", default=os.environ.get("GITHUB_REF_NAME", "main"))
     parser.add_argument("--no-save", action="store_true")
     return parser.parse_args()
@@ -545,14 +638,33 @@ def main_inner() -> int:
     if not token and args.state_file is None:
         print("security-scan: missing GITHUB_TOKEN", file=sys.stderr)
         return 2
+    if args.actions_checkpoint is not None and not re.fullmatch(r"[1-9][0-9]*", os.environ.get("GITHUB_RUN_ID", "")):
+        print("security-scan: missing Actions run id", file=sys.stderr)
+        return 2
+    if args.actions_checkpoint is None and args.state_file is None and not args.no_save:
+        print("security-scan: choose --actions-checkpoint, --state-file, or --no-save", file=sys.stderr)
+        return 2
     if not os.environ.get("OPS_ALERT_COMPANY_URL", "").strip() or not os.environ.get("OPS_ALERT_COMPANY_KEY", "").strip():
         # 只在有 finding 时才要求告警配置会静默失配：配置缺失本身就是 fail-closed 扫描失败。
         print("security-scan: missing OPS_ALERT_COMPANY_URL/OPS_ALERT_COMPANY_KEY", file=sys.stderr)
         return 2
     errors: list[str] = []
     findings: list[dict] = []
+    checkpoint_problem = None
     try:
-        state, _sha = load_state(token, args.repo, root, args.state_file)
+        if args.actions_checkpoint is not None:
+            state, source, checkpoint_problem = load_actions_checkpoint(
+                token, args.repo, root, int(os.environ["GITHUB_RUN_ID"]))
+            print(f"security-scan checkpoint source={source}")
+            if checkpoint_problem:
+                # Rescan conservatively but don't replace a newer cursor that
+                # may exist and is temporarily inaccessible.
+                errors.append("checkpoint-fallback:" + checkpoint_problem)
+        elif args.state_file is not None and args.state_file.exists():
+            state = checkpoint_from_bytes(args.state_file.read_bytes())
+        else:
+            state = load_baseline(root)
+        previous = compact_checkpoint(state)
     except ScanError as error:
         print(f"security-scan: state read failed {error}")
         # 状态不可读时不能用空 cursor 重扫/覆写；直接 fail-closed 并告警。
@@ -604,7 +716,17 @@ def main_inner() -> int:
     state_write_error = None
     if not args.no_save:
         try:
-            save_state(token, args.repo, root, state, args.state_file)
+            if args.actions_checkpoint is not None:
+                if args.ref_name != "main" or os.environ.get("GITHUB_REF") != "refs/heads/main":
+                    print("security-scan checkpoint withheld=non-main")
+                elif checkpoint_problem:
+                    print("security-scan checkpoint withheld=conservative-fallback")
+                elif save_actions_checkpoint(token, args.repo, root, previous, state, args.actions_checkpoint):
+                    print("security-scan checkpoint ready")
+                else:
+                    print("security-scan checkpoint withheld=stale-or-unscanned-main")
+            elif args.state_file is not None:
+                save_local_checkpoint(state, args.state_file)
         except ScanError as error:
             state_write_error = error
             print(f"security-scan state write failed {error}", file=sys.stderr)

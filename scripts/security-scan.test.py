@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """security-scan.py 离线单元测试；不触网、不输出任何测试 secret。"""
 import importlib.util
+import base64
+import hashlib
 import os
 from pathlib import Path
 import unittest
@@ -8,6 +10,7 @@ from unittest import mock
 import json
 import threading
 import tempfile
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = Path(__file__).resolve().parent
@@ -15,6 +18,148 @@ SPEC = importlib.util.spec_from_file_location("security_scan", HERE / "security-
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
+
+REPO = "MainListActivity/ma_hono"
+HEAD = "a" * 40
+OLD = "b" * 40
+
+
+def checkpoint(head=HEAD, cursor=30):
+    return {"version": 1, "git": {"head_sha": head},
+            "runs": {"cursor_id": cursor, "retry_ids": [12, 16], "permanent_gap_ids": [8]},
+            "artifacts": {"cursor_id": cursor + 1, "retry_ids": [9], "permanent_gap_ids": [5]}}
+
+
+def flow(run_id, **patch):
+    return {"id": run_id, "status": "completed", "head_branch": "main",
+            "head_repository": {"full_name": REPO}, "path": MODULE.STATE_WORKFLOW, "event": "schedule",
+            "run_attempt": 2, "conclusion": "failure", **patch}
+
+
+class CheckpointTest(unittest.TestCase):
+    def test_local_file_only_allowlisted_progress_no_git_write(self):
+        baseline = checkpoint()
+        rich = {**baseline, "report": "fixture-value", "git": {**baseline["git"], "commits": 8}}
+        rich["runs"] = {**baseline["runs"], "finding_body": "fixture-value"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(MODULE, "request", side_effect=AssertionError("no API for saving")):
+            output = Path(tmp) / MODULE.STATE_PATH
+            MODULE.save_local_checkpoint(rich, output)
+            self.assertEqual(json.loads(output.read_text()), baseline)
+
+    def test_legacy_migration_verifies_the_pinned_blob_and_state_schema(self):
+        raw = json.dumps(checkpoint()).encode()
+        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        response = {"content": base64.b64encode(raw).decode(), "encoding": "base64", "sha": sha}
+        with mock.patch.object(MODULE, "LEGACY_STATE_BLOB", sha), mock.patch.object(MODULE, "api_json", return_value=response) as api:
+            self.assertEqual(MODULE.read_legacy_checkpoint("fixture", REPO), checkpoint())
+            self.assertTrue(api.call_args.args[1].endswith("?ref=" + MODULE.LEGACY_STATE_COMMIT))
+            response["content"] = base64.b64encode(raw + b" ").decode()
+            with self.assertRaisesRegex(MODULE.ScanError, "blob-mismatch"):
+                MODULE.read_legacy_checkpoint("fixture", REPO)
+        for bad in [{}, {**checkpoint(), "version": "1"}, checkpoint("invalid-sha"), checkpoint(cursor=-1)]:
+            with self.assertRaises(MODULE.ScanError):
+                MODULE.checkpoint_from_bytes(json.dumps(bad).encode())
+
+    def test_trusted_artifact_can_come_from_a_failed_scan_but_not_a_fork_or_current_run(self):
+        calls = []
+        runs = [flow(100), flow(99, head_branch="test-branch"), flow(98, head_repository={"full_name": "elsewhere/fork"}),
+                flow(97, status="in_progress"), flow(96, path=".github/workflows/invalid.yml"), flow(95)]
+        name = MODULE.STATE_ARTIFACT + "-2"
+        item = {"name": name, "id": 12345, "size_in_bytes": 400, "expired": False}
+
+        def api(_token, url):
+            calls.append(url)
+            if "workflows/security-scan.yml/runs" in url:
+                return {"workflow_runs": runs}
+            self.assertIn("/runs/95/artifacts?name=" + name, url)
+            return {"artifacts": [item, {"name": "unexpected"}]}
+
+        def download(_token, url, dest):
+            self.assertTrue(url.endswith("/actions/artifacts/12345/zip"))
+            with zipfile.ZipFile(dest, "w") as archive:
+                archive.writestr(MODULE.STATE_PATH, json.dumps(checkpoint()))
+
+        with mock.patch.object(MODULE, "api_json", side_effect=api), mock.patch.object(MODULE, "download_zip", side_effect=download):
+            self.assertEqual(MODULE.read_checkpoint_artifact("fixture", REPO, 100), checkpoint())
+            self.assertEqual(len(calls), 2)
+
+    def test_expired_then_missing_artifact_restarts_at_the_verified_legacy_cursor(self):
+        def api(_token, url):
+            if "workflows/security-scan.yml/runs" in url:
+                return {"workflow_runs": [flow(90)]}
+            return {"artifacts": [{"name": MODULE.STATE_ARTIFACT + "-2", "expired": True}]}
+        last = checkpoint(OLD, 18)
+        with mock.patch.object(MODULE, "api_json", side_effect=api), \
+             mock.patch.object(MODULE, "download_zip", side_effect=AssertionError("expired")), \
+             mock.patch.object(MODULE, "read_legacy_checkpoint", return_value=last), \
+             mock.patch.object(MODULE, "check_checkpoint_ancestor", side_effect=lambda _root, value: value):
+            result, source, warning = MODULE.load_actions_checkpoint("fixture", REPO, Path("."), 100)
+        self.assertEqual(result, last)
+        self.assertEqual((source, warning), ("legacy", None))
+
+    def test_artifact_digest_and_layout_are_verified_before_restore(self):
+        item = {"name": MODULE.STATE_ARTIFACT + "-2", "id": 44, "size_in_bytes": 250, "expired": False}
+
+        def download(_token, _url, dest):
+            with zipfile.ZipFile(dest, "w") as archive:
+                archive.writestr("../unexpected.json", json.dumps(checkpoint()))
+
+        with mock.patch.object(MODULE, "api_json",
+                side_effect=lambda _token, url: {"workflow_runs": [flow(90)]} if "/workflows/" in url else {"artifacts": [item]}), \
+             mock.patch.object(MODULE, "download_zip", side_effect=download):
+            item["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(MODULE.ScanError, "artifact-digest-mismatch"):
+                MODULE.read_checkpoint_artifact("fixture", REPO, 100)
+            del item["digest"]
+            with self.assertRaisesRegex(MODULE.ScanError, "archive-layout-invalid"):
+                MODULE.read_checkpoint_artifact("fixture", REPO, 100)
+
+    def test_corrupt_or_inaccessible_artifact_never_turns_into_an_empty_checkpoint(self):
+        base = checkpoint(OLD, 7)
+        with mock.patch.object(MODULE, "read_checkpoint_artifact", side_effect=MODULE.ScanError("github-api-http-403")), \
+             mock.patch.object(MODULE, "read_legacy_checkpoint", side_effect=MODULE.ScanError("checkpoint-legacy-blob-mismatch")), \
+             mock.patch.object(MODULE, "check_checkpoint_ancestor", side_effect=lambda _root, value: value), \
+             mock.patch.object(MODULE, "load_baseline", return_value=base):
+            result, source, warning = MODULE.load_actions_checkpoint("fixture", REPO, Path("."), 100)
+        self.assertEqual(result, base)
+        self.assertEqual((source, warning), ("baseline", "github-api-http-403"))
+
+    def test_stale_main_and_cursor_regression_cannot_publish(self):
+        prev = checkpoint(OLD, 30)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(MODULE, "git_output", return_value=HEAD), \
+             mock.patch.object(MODULE, "api_json", return_value={"object": {"sha": OLD}}) as api:
+            output = Path(tmp) / MODULE.STATE_PATH
+            with self.assertRaisesRegex(MODULE.ScanError, "cursor-regression"):
+                MODULE.save_actions_checkpoint("fixture", REPO, Path("."), prev, checkpoint(HEAD, 28), output)
+            self.assertFalse(MODULE.save_actions_checkpoint("fixture", REPO, Path("."), prev, checkpoint(HEAD, 33), output))
+            self.assertFalse(output.exists())
+            api.return_value = {"object": {"sha": HEAD}}
+            self.assertTrue(MODULE.save_actions_checkpoint("fixture", REPO, Path("."), prev, checkpoint(HEAD, 33), output))
+            self.assertEqual(json.loads(output.read_text()), checkpoint(HEAD, 33))
+
+    def test_failed_checkpoint_restore_keeps_all_real_scan_stages_and_blocks_publication(self):
+        original = checkpoint(OLD, 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / MODULE.STATE_PATH
+            options = mock.Mock(root=Path(tmp), repo=REPO, state_file=None, actions_checkpoint=output, no_save=False,
+                                ref_name="main", gitleaks="offline-synthetic", dependency_command="defined")
+            with mock.patch.dict(os.environ, {"OPS_ALERT_COMPANY_URL": "https://fixture.invalid",
+                     "OPS_ALERT_COMPANY_KEY": "fixture-only", "GITHUB_RUN_ID": "77", "GITHUB_TOKEN": "fixture-token",
+                     "GITHUB_REF": "refs/heads/main"}), \
+                 mock.patch.object(MODULE, "parse_args", return_value=options), \
+                 mock.patch.object(MODULE, "load_actions_checkpoint", return_value=(original, "legacy", "github-api-http-403")), \
+                 mock.patch.object(MODULE, "run_dependency_gate", return_value=None) as dependencies, \
+                 mock.patch.object(MODULE, "scan_git", return_value=([], {"head_sha": HEAD})) as git, \
+                 mock.patch.object(MODULE, "process_runs", return_value=([], [], original["runs"])) as logs, \
+                 mock.patch.object(MODULE, "process_artifacts", return_value=([], [], original["artifacts"])) as archives, \
+                 mock.patch.object(MODULE, "send_ops_alert") as alert, \
+                 mock.patch.object(MODULE, "save_actions_checkpoint") as save:
+                self.assertEqual(MODULE.main_inner(), 1)
+                for method in (dependencies, git, logs, archives, alert):
+                    method.assert_called_once()
+                save.assert_not_called()
+                self.assertFalse(output.exists())
 
 
 class SecurityScanTest(unittest.TestCase):

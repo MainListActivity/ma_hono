@@ -4,18 +4,41 @@ on:
   schedule:
     # 每 12 小时一次，而不是只信单次每日 cron：覆盖短 retention artifact，并降低 schedule 抖动影响。
     - cron: '23 0,12 * * *'
+  pull_request:
+    paths:
+      - .github/workflows/security-scan.yml
+      - .github/security-scan-baseline.json
+      - scripts/security-scan.py
+      - scripts/security-scan.test.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/security-scan.yml
+      - .github/security-scan-baseline.json
+      - scripts/security-scan.py
+      - scripts/security-scan.test.py
   workflow_dispatch:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 concurrency:
   group: security-scan-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
+  checkpoint-contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/security-scan.test.py
+
   scan:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -47,12 +70,30 @@ jobs:
         run: python3 scripts/security-scan.test.py
 
       - name: Run dependency, git, Actions log and artifact scan
+        id: scan
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
           OPS_ALERT_COMPANY_URL: ${{ secrets.OPS_ALERT_COMPANY_URL }}
           OPS_ALERT_COMPANY_KEY: ${{ secrets.OPS_ALERT_COMPANY_KEY }}
           SECURITY_SCAN_MAX_SECONDS: "2400"
-        run: >-
-          python3 scripts/security-scan.py
-          --dependency-command 'bash scripts/audit-dependencies.sh'
+        run: |
+          set -uo pipefail
+          checkpoint="$RUNNER_TEMP/ma-hono-scan-checkpoint/security-scan-state.json"
+          result=0
+          python3 scripts/security-scan.py \
+            --actions-checkpoint "$checkpoint" \
+            --dependency-command 'bash scripts/audit-dependencies.sh' || result=$?
+          if [[ -s "$checkpoint" ]]; then printf 'checkpoint_ready=true\n' >> "$GITHUB_OUTPUT"; fi
+          exit "$result"
+
+      # Findings still fail the security scan, but a state saved after the
+      # alert is sent can carry valid progress and retry entries.
+      - name: Retain the scan checkpoint without a Git ref update
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.scan.outputs.checkpoint_ready == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ma-hono-security-scan-checkpoint-v1-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ma-hono-scan-checkpoint/security-scan-state.json
+          if-no-files-found: error
+          retention-days: 30
