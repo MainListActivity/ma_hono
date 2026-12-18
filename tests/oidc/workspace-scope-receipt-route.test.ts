@@ -10,6 +10,7 @@ import {
 import type { Client } from "../../src/domain/clients/types";
 import { importScopeReceiptSeal } from "../../src/domain/tokens/workspace-scope-receipt";
 import { sha256Base64Url } from "../../src/lib/hash";
+import { createW5ReadinessObserver } from "../../src/app/workspace-receipt-readiness-log";
 
 const require = createRequire(import.meta.url);
 const requireWrangler = createRequire(require.resolve("wrangler/package.json"));
@@ -277,6 +278,84 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
         expect(transport.mock.calls[0]![0].href).toBe(authority);
         expect(transport.mock.calls[0]![1].redirect).toBe("manual");
       }
+    } finally { await h.close(); }
+  });
+
+  it("explains each pre-dispatch rejection, worker call and cached outcome without changing the status response", async () => {
+    const h = await localDb();
+    try {
+      const privateMarker = "never-log-fixture-env-or-response";
+      const clientRepo = new MemoryClientRepository([goodClient]);
+      const env = envFor("prepared", h.db);
+      const transport = vi.fn(async (_u: URL, _i: RequestInit) => new Response(privateMarker, { status: 404 }));
+      const config = {
+        env, platformRoot: "maplayer.top", identityDb: h.identityDb,
+        clients: clientRepo, revocations: { isRevoked: async () => false }, transport,
+      };
+      const output: string[] = [];
+      const begin = createW5ReadinessObserver(line => output.push(line));
+      const inspect = async (
+        overrides: Omit<Partial<typeof config>, "env"> & { env?: Record<string, unknown> }, wanted: string,
+        transportPath: "not_dispatched" | "fresh" | "cached" = "not_dispatched",
+        tenant: () => Promise<string | null> = async () => "ck-test",
+        expectedReady = false,
+      ) => {
+        const lines: string[] = [];
+        const app = new Hono();
+        const request = new Request(root + path + "/status");
+        const trace = createW5ReadinessObserver(line => lines.push(line))(request, "prepared");
+        const runtime = createWorkspaceScopeReceiptRuntime({ ...config, ...overrides });
+        mountWorkspaceScopeReceiptRoutes(app, {
+          runtime, oidcHost, resolveTenant: tenant, issue: async () => { throw Error(privateMarker); },
+          record: () => {}, trace,
+        });
+        const response = await app.fetch(request);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(await response.json()).toEqual({ protocol: WORKSPACE_RECEIPT_PROTOCOL, mode: "prepared", bindingsReady: expectedReady });
+        const actual = lines.map(line => JSON.parse(line));
+        expect(actual.map(row => row.stage)).toEqual(transportPath === "fresh" ? ["received", "dispatch", "result"] : ["received", "result"]);
+        expect(actual.at(-1)).toMatchObject({ stage: "result", category: wanted, probe: transportPath });
+        expect(lines.join("\n")).not.toContain(privateMarker);
+      };
+      await inspect({ env: { ...env, WORKSPACE_SCOPE_RECEIPT_DB: h.identityDb } }, "db_binding_aliased");
+      await inspect({ env: { ...env, WORKSPACE_SCOPE_RECEIPT_KEK: privateMarker } }, "seal_config_rejected");
+      await inspect({ env: { ...env, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: undefined } }, "authority_credential_missing");
+      await inspect({ env: { ...env, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: privateMarker + "\n" } }, "authority_credential_rejected");
+      await inspect({}, "tenant_read_failed", "not_dispatched", async () => { throw Error(privateMarker); });
+      await inspect({}, "tenant_unresolved", "not_dispatched", async () => null);
+      await inspect({ clients: new MemoryClientRepository([]) }, "client_missing");
+      await inspect({ clients: new MemoryClientRepository([{ ...goodClient, trustLevel: "third_party" }]) }, "client_rejected");
+      const lookup = vi.spyOn(clientRepo, "findByClientId").mockRejectedValueOnce(new Error(privateMarker));
+      await inspect({}, "client_read_failed");
+      lookup.mockRestore();
+      await h.db.prepare("CREATE TABLE users (id TEXT)").run();
+      await inspect({}, "receipt_schema_rejected");
+      await h.db.prepare("DROP TABLE users").run();
+      await inspect({ env: { ...env, WORKSPACE_SCOPE_RECEIPT_DB: {
+        withSession() { throw Error(privateMarker); },
+      } } }, "receipt_schema_read_failed");
+      const key = vi.spyOn(crypto.subtle, "importKey").mockRejectedValueOnce(new Error(privateMarker));
+      await inspect({}, "seal_import_failed");
+      key.mockRestore();
+      expect(transport).not.toHaveBeenCalled();
+
+      await inspect({}, "probe_not_found", "fresh");
+      await inspect({}, "probe_not_found", "cached");
+      expect(transport).toHaveBeenCalledTimes(1);
+      await inspect({ transport: vi.fn(async (_u, _i) => { throw Error(privateMarker); }) }, "probe_transport_failed", "fresh");
+      await inspect({
+        transport: vi.fn(async (_u, i) => new Promise((_resolve, reject) => {
+          i.signal!.addEventListener("abort", () => reject(new Error(privateMarker)), { once: true });
+        })),
+      }, "probe_timeout", "fresh");
+      await inspect({ transport: vi.fn(async (_u, _i) => new Response(null, { status: 204 })) }, "probe_protocol_rejected", "fresh");
+      await inspect({ transport: vi.fn(async (_u, _i) => new Response(null, { status: 302, headers: { Location: "https://fixture.invalid" } })) }, "probe_redirect_rejected", "fresh");
+      await inspect({ transport: vi.fn(async (_u, _i) => new Response(privateMarker, { status: 401 })) }, "probe_unauthorized", "fresh");
+      await inspect({ transport: vi.fn(async (_u, _i) => new Response(privateMarker, { status: 530 })) }, "probe_upstream_error", "fresh");
+      await inspect({ transport: vi.fn(async (_u, _i) => accepted()) }, "probe_verified", "fresh", undefined, true);
+      expect(begin(new Request(root + path, { method: "POST" }), "prepared")).toBeUndefined();
+      expect(output).toEqual([]);
     } finally { await h.close(); }
   });
 
