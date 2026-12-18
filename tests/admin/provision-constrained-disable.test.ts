@@ -165,6 +165,25 @@ const provisionViaApi = async (
 };
 
 describe("user.provision 受限停用（最小能力）", () => {
+  it("expiry 预览只读，只允许精确来源；即使跨 agent，不能跨 IdP provision principal", async () => {
+    const { app, userRepository } = createFixture();
+    const sessionToken = await loginAsAdmin(app);
+    const owner = await mintPrincipal(app, sessionToken, ["user.provision"]);
+    const other = await mintPrincipal(app, sessionToken, ["user.provision"]);
+    const created = await provisionViaApi(app, owner.token, "tenant_ck", { email:"qa-expiry@qa.maplayer.top", display_name:"Expiry" });
+    const ordinary = await provisionViaApi(app, owner.token, "tenant_ck", { email:"qa-not-expiry@qa.maplayer.top", display_name:"Ordinary" }, "users");
+    const req = (id: string, token: string, method: string) => app.request(`https://idp.example.test/admin/tenants/tenant_ck/users/${id}/test-kit-expiry`,
+      { method, headers:{ authorization:`Bearer ${token}` } });
+    expect(await (await req(created.id,owner.token,"GET")).json()).toEqual({eligible:true});
+    expect(await (await req(ordinary.id,owner.token,"GET")).json()).toEqual({eligible:false});
+    expect((await req(created.id,other.token,"POST")).status).toBe(403);
+    expect((await req(created.id,sessionToken,"POST")).status).toBe(403);
+    expect((await req(ordinary.id,owner.token,"POST")).status).toBe(403);
+    expect((await userRepository.findUserById("tenant_ck", created.id))?.status).toBe("provisioned");
+    expect(await (await req(created.id,owner.token,"POST")).json()).toEqual({disabled:true});
+    expect(await (await req(created.id,owner.token,"POST")).json()).toEqual({disabled:true});
+    expect((await userRepository.findUserById("tenant_ck", ordinary.id))?.status).toBe("provisioned");
+  });
   it("允许停用本主体创建+测试标记+邮箱命中规则的账号并写审计", async () => {
     const { app, auditRepository, userRepository } = createFixture();
     const sessionToken = await loginAsAdmin(app);

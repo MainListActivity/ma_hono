@@ -314,6 +314,14 @@ export class MemoryUserRepository implements UserRepository {
     };
   }
 
+  async disableMatchingTestKitUser(tenantId: string, id: string, creator: string, email: string): Promise<boolean> {
+    const i = this.users.findIndex(u => u.tenantId === tenantId && u.id === id && u.kind !== "agent"
+      && u.testOrigin === "test-kit" && u.createdByPrincipal === creator && u.email === email);
+    if (i < 0) return false;
+    if (this.users[i].status !== "disabled") this.users[i] = { ...this.users[i], status: "disabled", updatedAt: new Date().toISOString() };
+    return true;
+  }
+
   async updateUser(user: User): Promise<void> {
     const index = this.users.findIndex(
       (storedUser) => storedUser.tenantId === user.tenantId && storedUser.id === user.id

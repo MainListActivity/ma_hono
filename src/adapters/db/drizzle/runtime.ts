@@ -1555,6 +1555,16 @@ export class D1UserRepository implements UserRepository {
     };
   }
 
+  async disableMatchingTestKitUser(tenantId: string, id: string, creator: string, email: string): Promise<boolean> {
+    const guard = and(eq(users.tenantId, tenantId), eq(users.id, id), eq(users.createdByPrincipal, creator),
+      eq(users.testOrigin, "test-kit"), eq(users.kind, "human"), eq(users.email, email));
+    const changed = await this.db.update(users).set({ status: "disabled", updatedAt: new Date().toISOString() })
+      .where(and(guard, inArray(users.status, ["active", "provisioned"]))).returning({ id: users.id });
+    if (changed.length === 1) return true;
+    const same = await this.db.select({ id: users.id }).from(users).where(and(guard, eq(users.status, "disabled"))).limit(1);
+    return same.length === 1;
+  }
+
   async updateUser(user: User): Promise<void> {
     await this.db
       .update(users)

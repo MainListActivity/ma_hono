@@ -128,6 +128,24 @@ const patch = async (app: Awaited<ReturnType<typeof buildAppAsync>>["app"], user
   });
 
 describe("受限停用 D1 真实迁移回归", () => {
+  it("expiry 实际 D1：预览无写入、非 test-kit 标记不匹配、幂等禁用", async () => {
+    const { platform,db,orm } = await setupD1();
+    try {
+      const {app} = await buildAppAsync(orm,db);
+      const target = await provision(app,"qa-d1-expiry@qa.maplayer.top");
+      const url=`https://idp.example.test/admin/tenants/${CK_TENANT}/users/${target.id}/test-kit-expiry`;
+      const call=(method:string)=>app.request(url,{method,headers:{authorization:`Bearer ${provisionerBearer}`}});
+      const status=()=>db.prepare("SELECT status,updated_at FROM users WHERE id=? AND tenant_id=?").bind(target.id,CK_TENANT).first();
+      const before=await status();
+      expect(await (await call("GET")).json()).toEqual({eligible:true});expect(await status()).toEqual(before);
+      await db.prepare("UPDATE users SET test_origin='other_fixture' WHERE id=?").bind(target.id).run();
+      expect((await call("POST")).status).toBe(403);expect(await status()).toEqual(before);
+      await db.prepare("UPDATE users SET test_origin='test-kit' WHERE id=?").bind(target.id).run();
+      expect((await call("POST")).status).toBe(200);
+      const after=await status();expect(after?.status).toBe("disabled");
+      expect((await call("POST")).status).toBe(200);expect(await status()).toEqual(after);
+    } finally {await platform.dispose();}
+  });
   it("迁移后经专用入口开户：服务端固定标记+来源落库，受限 PATCH 放行", async () => {
     const { platform, db, orm } = await setupD1();
     try {
