@@ -228,16 +228,39 @@ export function mountWorkspaceScopeReceiptRoutes(
   });
 }
 
-export async function sweepWorkspaceScopeReceipts(env: Record<string, unknown>, identityDb: D1Database) {
+export async function sweepWorkspaceScopeReceipts(env: Record<string, unknown>) {
+  const mode = chooseMode(env.WORKSPACE_SCOPE_RECEIPT_MODE);
+  if (mode === "off") return { result: "off" } as const;
   const db = env.WORKSPACE_SCOPE_RECEIPT_DB;
-  if (chooseMode(env.WORKSPACE_SCOPE_RECEIPT_MODE) === "off" || db === identityDb || !isDedicatedD1(db)) return 0;
-  const store = createD1WorkspaceScopeReceiptStore(db);
-  if (!await store.ready()) return 0;
-  let count = 0;
-  for (let batch = 0; batch < 4; batch++) {
-    const removed = await store.collectExpired(512);
-    count += removed;
-    if (removed < 512) break;
+  const identityDb = env.DB;
+  if (!isDedicatedD1(identityDb) || db === identityDb || !isDedicatedD1(db)) {
+    return { result: "binding_unavailable" } as const;
   }
-  return count;
+  const store = createD1WorkspaceScopeReceiptStore(db);
+  if (!await store.ready().catch(() => false)) return { result: "binding_unavailable" } as const;
+  let removed = 0;
+  for (let batch = 0; batch < 4; batch++) {
+    const count = await store.collectExpired(512);
+    removed += count;
+    if (count < 512) break;
+  }
+  return { result: "ok", removed, oldestExpiredAgeMs: await store.oldestExpiredAgeMs() } as const;
+}
+
+export async function observeScheduledWorkspaceScopeReceiptSweep(
+  env: Record<string, unknown>,
+  scheduledTime: number | null,
+) {
+  const event = "workspace_scope_receipt_cleanup";
+  try {
+    const outcome = await sweepWorkspaceScopeReceipts(env);
+    if (outcome.result === "off") return;
+    const line = JSON.stringify({ event, scheduledTime, ...outcome });
+    // Log aggregate backlog, never a receipt fingerprint, time of issuance,
+    // ciphertext, or raw failure. A successful batch is not a proof of SLA.
+    if (outcome.result !== "ok" || outcome.oldestExpiredAgeMs !== null) console.warn(line);
+    else console.info(line);
+  } catch {
+    console.warn(JSON.stringify({ event, scheduledTime, result: "unavailable" }));
+  }
 }

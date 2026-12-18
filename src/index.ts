@@ -1,4 +1,5 @@
-import { createWorkspaceScopeReceiptRuntime, isWorkspaceScopeReceiptRequest, mountWorkspaceScopeReceiptRoutes, sweepWorkspaceScopeReceipts } from "./app/workspace-scope-receipts";
+import { createWorkspaceScopeReceiptRuntime, isWorkspaceScopeReceiptRequest, mountWorkspaceScopeReceiptRoutes, observeScheduledWorkspaceScopeReceiptSweep } from "./app/workspace-scope-receipts";
+import { dispatchIdentitySchedule } from "./app/identity-schedule";
 import { issueScopeToken } from "./domain/tokens/token-service";
 import { OwnerGrantDenied } from "./domain/tokens/owner-policy";
 import { resolveIssuerContext } from "./domain/tenants/issuer-resolution";
@@ -362,31 +363,30 @@ const runtime = {
     }
   }
 ,
-  async scheduled(_event: unknown, env: RuntimeEnv, _ctx: unknown) {
-    if ((_event as {cron?: string} | null)?.cron === "*/5 * * * *") {
-      await runMailSmoke(env);
-      return;
-    }
-    const runtimeConfig = readRuntimeConfig(env);
-    await runtimeConfig.db.prepare("DELETE FROM request_metrics_minute WHERE minute_ts < ?")
-      .bind(Date.now() - 7 * 24 * 3600 * 1000)
-      .run();
-    await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
-    await sweepWorkspaceScopeReceipts(env, runtimeConfig.db).catch(() => {
-      console.warn(JSON.stringify({ event: "workspace_scope_receipt_cleanup", result: "unavailable" }));
-    });
-    const repositories = await createRuntimeRepositories(runtimeConfig);
-    const { purgeExpiredTestUsers } = await import("./domain/users/expired-user-purge");
-    await purgeExpiredTestUsers({
-      auditRepository: repositories.auditRepository,
-      purger: repositories.expiredUserPurger
-    });
-    // 签名密钥巡检挪到 cron：稳态下是空转，只为极端情况（如密钥材料丢失）兜底。
-    // 正常路径由租户创建时引导 + 签名时按需 ensure 覆盖。
-    const { ensureTenantSigningKeys } = await import("./adapters/db/drizzle/runtime");
-    await ensureTenantSigningKeys({
-      signer: repositories.signer,
-      tenantRepository: repositories.tenantRepository
+  async scheduled(event: unknown, env: RuntimeEnv, _ctx: unknown) {
+    return dispatchIdentitySchedule(event, {
+      emailDrill: async () => { await runMailSmoke(env); },
+      workspaceReceipts: scheduledTime => observeScheduledWorkspaceScopeReceiptSweep(env, scheduledTime),
+      async daily(beforeUserPurge) {
+        const runtimeConfig = readRuntimeConfig(env);
+        await runtimeConfig.db.prepare("DELETE FROM request_metrics_minute WHERE minute_ts < ?")
+          .bind(Date.now() - 7 * 24 * 3600 * 1000)
+          .run();
+        await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
+        await beforeUserPurge();
+        const repositories = await createRuntimeRepositories(runtimeConfig);
+        const { purgeExpiredTestUsers } = await import("./domain/users/expired-user-purge");
+        await purgeExpiredTestUsers({
+          auditRepository: repositories.auditRepository,
+          purger: repositories.expiredUserPurger
+        });
+        // 稳态下空转，只为极端情况（如签名密钥材料丢失）兜底。
+        const { ensureTenantSigningKeys } = await import("./adapters/db/drizzle/runtime");
+        await ensureTenantSigningKeys({
+          signer: repositories.signer,
+          tenantRepository: repositories.tenantRepository
+        });
+      },
     });
   }
 };
