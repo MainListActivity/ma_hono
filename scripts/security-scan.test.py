@@ -232,7 +232,10 @@ class SecurityScanTest(unittest.TestCase):
         deploy = {"path": ".github/workflows/deploy.yml", "head_branch": "main",
                   "event": "push", "head_repository": {"full_name": repo}}
         self.assertTrue(MODULE.is_main_deploy_log(deploy, repo))
+        for suffix in ("@main", "@refs/heads/main"):
+            self.assertTrue(MODULE.is_main_deploy_log({**deploy, "path": deploy["path"] + suffix}, repo))
         for amendment in (
+            {"path": ".github/workflows/deploy.yml@feature"},
             {"path": ".github/workflows/security-scan.yml"},
             {"head_branch": "unreviewed"},
             {"event": "pull_request"},

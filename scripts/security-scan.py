@@ -412,7 +412,8 @@ def finite_deploy_log_allowlist(archive: Path, rows: list[dict]) -> set[int]:
 
 def is_main_deploy_log(run: dict, repo: str) -> bool:
     return (
-        run.get("path") == ".github/workflows/deploy.yml"
+        run.get("path") in {".github/workflows/deploy.yml", ".github/workflows/deploy.yml@main",
+                            ".github/workflows/deploy.yml@refs/heads/main"}
         and run.get("head_branch") == "main"
         and run.get("event") in {"push", "workflow_dispatch"}
         and (run.get("head_repository") or {}).get("full_name") == repo
