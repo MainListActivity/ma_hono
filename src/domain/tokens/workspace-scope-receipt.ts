@@ -1,5 +1,5 @@
-// Prototype: no HTTP endpoint accepts this envelope. Origin must assign creation
-// time from its durable operation, not from a browser clock or request field.
+// Trusted Origin assigns creation time from its durable operation,
+// not from the browser clock or a client-supplied timestamp.
 export const SCOPE_RECEIPT_WINDOW_MS = 60_000;
 export const SCOPE_RECEIPT_FUTURE_SKEW_MS = 2_000;
 const LOOKUP_VERSION = "workspace-scope-receipt/v1";
@@ -12,6 +12,7 @@ const utf8 = new TextEncoder();
 export interface ScopeReceiptEnvelope {
   operationId: string;
   proof: string; // 32 random bytes; volatile per-operation material, never a D1 field.
+  recoveryOnly?: true; // The Origin has already committed this ID. A missing capsule must not create a signing slot.
 }
 
 type ScopeReceiptKey = { key: string; binding: string };
@@ -203,7 +204,10 @@ export async function runWorkspaceScopeReceipt({
     const { key, binding, sealingKey, additionalData } = handles;
     let accessToken: string;
     let observedAtMs: number;
-    const owner = await store.reserve({ key, binding, ...window });
+    // On Origin replay do not even try the insert. In particular, Origin may
+    // have died after committing its membership/index updates before reaching
+    // the IdP at all. Recovery from that ACK gap must not create a first mint.
+    const owner = envelope.recoveryOnly !== true && await store.reserve({ key, binding, ...window });
     if (owner) {
       accessToken = await mint();
       // No transfer if the insert or commit acknowledgement is lost. A

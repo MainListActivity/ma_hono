@@ -173,6 +173,41 @@ async function count(db: D1Database): Promise<number> {
 }
 
 describe("dormant workspace scope receipts on real local D1, with genuine synthetic signing", () => {
+  it("Origin replay goes to primary read only: missing and incomplete receipt don't claim or sign", async () => {
+    const h = await localD1();
+    const finish = latch(), started = latch();
+    try {
+      const f = await fixture();
+      const op = envelope();
+      const recovery = { ...op, recoveryOnly: true } as const;
+      const source = await f.original();
+      const withoutWrite = {
+        read: h.store.read,
+        reserve: async () => { throw new Error("unexpected signing reservation"); },
+        complete: async () => { throw new Error("unexpected publication"); },
+      };
+      expect(verdict(await f.call(withoutWrite, recovery, source))).toMatchObject({ kind: "error", status: 503 });
+      expect(await count(h.db)).toBe(0);
+      expect(f.mintCount()).toBe(0);
+
+      f.setSigningHook(async () => { started.resolve(); await finish.promise; });
+      const pending = f.call(h.store, op, source);
+      await started.promise;
+      expect(verdict(await f.call(withoutWrite, recovery, source))).toMatchObject({ kind: "error", status: 503 });
+      expect(await count(h.db)).toBe(1);
+      expect(f.mintCount()).toBe(1);
+      finish.resolve();
+      const first = success(await pending);
+      const recovered = success(await f.call(withoutWrite, recovery, source));
+      expect(recovered.receiptSource).toBe("replayed");
+      expect(recovered.response.access_token === first.response.access_token).toBe(true);
+      expect(f.mintCount()).toBe(1);
+      f.setRevision("removed");
+      expect(verdict(await f.call(withoutWrite, recovery, source))).toMatchObject({ kind: "error", status: 400 });
+      expect(f.mintCount()).toBe(1);
+    } finally { finish.resolve(); await h.close(); }
+  }, 15_000);
+
   it("claims once under concurrency, rejects in-progress, then recovers the same token after Workerd restart", async () => {
     const persist = await mkdtemp(join(tmpdir(), "w5-receipt-d1-"));
     let first: Awaited<ReturnType<typeof localD1>> | undefined;
