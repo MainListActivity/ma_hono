@@ -7,7 +7,6 @@ file/commit/rule_id 和计数，不输出命中值、secret、URL 或 ops_alert 
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import hashlib
 import json
@@ -23,13 +22,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 API = "https://api.github.com"
 STATE_PATH = "security-scan-state.json"
-# Last verified state-branch checkpoint before Git writes were removed.
-# Only read this immutable blob. Never write to a Worker-connected Git ref.
-LEGACY_STATE_COMMIT = "9cfcae3143c8a8981e7d61f501007f6e3e34fc2b"
-LEGACY_STATE_BLOB = "f02bd4f2bd565aa9ce5b812c64014d510885377b"
+# Durable offline copy of the reviewed final state-branch checkpoint. Only its
+# validated progress fields were copied from Git blob f02bd4f2bd565aa9ce5b812c64014d510885377b
+# at 9cfcae3143c8a8981e7d61f501007f6e3e34fc2b. Neither ref nor API lookup is needed.
+DURABLE_CHECKPOINT_PATH = ".github/security-scan-fallback.json"
+DURABLE_CHECKPOINT_DIGEST = "6c268cdf1cb162034d33e9b8675ac3b7465cdb86c2f6e057a5ec1fd67f81f28f"
 STATE_WORKFLOW = ".github/workflows/security-scan.yml"
 STATE_ARTIFACT = "ma-hono-security-scan-checkpoint-v1"
 STATE_BYTES_MAX = 512 * 1024
@@ -47,6 +48,10 @@ class ScanError(RuntimeError):
 
 class DownloadGone(ScanError):
     pass
+
+
+class CorruptCheckpoint(ScanError):
+    """A downloaded checkpoint is provably unusable; recovery must rescan."""
 
 
 def utcnow() -> dt.datetime:
@@ -178,18 +183,15 @@ def check_checkpoint_ancestor(root: Path, state: dict) -> dict:
     return state
 
 
-def read_legacy_checkpoint(token: str, repo: str) -> dict:
-    item = api_json(token, f"{API}/repos/{repo}/contents/{STATE_PATH}?ref={LEGACY_STATE_COMMIT}")
+def read_durable_checkpoint(root: Path) -> dict:
     try:
-        if not isinstance(item["content"], str):
-            raise ScanError("checkpoint-legacy-invalid")
-        raw = base64.b64decode("".join(item["content"].split()), validate=True)
-        blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
-        if item["encoding"] != "base64" or item["sha"] != LEGACY_STATE_BLOB or hashlib.sha1(blob).hexdigest() != LEGACY_STATE_BLOB:
-            raise ScanError("checkpoint-legacy-blob-mismatch")
-    except (KeyError, TypeError, ValueError) as error:
-        raise ScanError("checkpoint-legacy-invalid") from error
-    return checkpoint_from_bytes(raw)
+        with (root / DURABLE_CHECKPOINT_PATH).open("rb") as checkpoint:
+            raw = checkpoint.read(STATE_BYTES_MAX + 1)
+    except OSError as error:
+        raise ScanError("checkpoint-durable-unreadable") from error
+    if len(raw) > STATE_BYTES_MAX or hashlib.sha256(raw).hexdigest() != DURABLE_CHECKPOINT_DIGEST:
+        raise ScanError("checkpoint-durable-digest-mismatch")
+    return check_checkpoint_ancestor(root, checkpoint_from_bytes(raw))
 
 
 def read_checkpoint_artifact(token: str, repo: str, current_run: int) -> dict | None:
@@ -205,7 +207,8 @@ def read_checkpoint_artifact(token: str, repo: str, current_run: int) -> dict | 
         if (rid <= 0 or rid == current_run or run.get("status") != "completed"
                 or run.get("head_branch") != "main" or run.get("event") not in {"schedule", "workflow_dispatch", "push"}
                 or not isinstance(owner_name, str) or owner_name.lower() != repo.lower()
-                or run.get("path", STATE_WORKFLOW) not in {STATE_WORKFLOW, STATE_WORKFLOW + "@refs/heads/main"}):
+                or run.get("path") not in {STATE_WORKFLOW, STATE_WORKFLOW + "@main",
+                                           STATE_WORKFLOW + "@refs/heads/main"}):
             continue
         attempt = run.get("run_attempt")
         if type(attempt) is not int or attempt <= 0:
@@ -236,35 +239,50 @@ def read_checkpoint_artifact(token: str, repo: str, current_run: int) -> dict | 
             except DownloadGone:
                 continue
             if not 0 < packed.stat().st_size <= STATE_BYTES_MAX:
-                raise ScanError("checkpoint-size-invalid")
+                raise CorruptCheckpoint("checkpoint-size-invalid")
             check_digest = item.get("digest")
+            if check_digest is not None and (not isinstance(check_digest, str)
+                                             or not re.fullmatch(r"sha256:[0-9a-f]{64}", check_digest)):
+                raise ScanError("checkpoint-artifact-digest-metadata-invalid")
             if check_digest and check_digest != "sha256:" + hashlib.sha256(packed.read_bytes()).hexdigest():
-                raise ScanError("checkpoint-artifact-digest-mismatch")
+                raise CorruptCheckpoint("checkpoint-artifact-digest-mismatch")
             try:
                 with zipfile.ZipFile(packed) as archive:
                     members = archive.infolist()
                     if len(members) != 1 or members[0].filename != STATE_PATH or not 0 < members[0].file_size <= STATE_BYTES_MAX:
-                        raise ScanError("checkpoint-archive-layout-invalid")
-                    return checkpoint_from_bytes(archive.read(members[0]))
-            except (OSError, RuntimeError, zipfile.BadZipFile) as error:
-                if isinstance(error, ScanError):
-                    raise
-                raise ScanError("checkpoint-archive-read-failed") from error
+                        raise CorruptCheckpoint("checkpoint-archive-layout-invalid")
+                    raw_state = archive.read(members[0])
+                    try:
+                        return checkpoint_from_bytes(raw_state)
+                    except ScanError as error:
+                        raise CorruptCheckpoint(str(error)) from error
+            except CorruptCheckpoint:
+                raise
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, zlib.error) as error:
+                raise CorruptCheckpoint("checkpoint-archive-read-failed") from error
+            except OSError as error:
+                raise ScanError("checkpoint-archive-unreadable") from error
     return None
 
 
 def load_actions_checkpoint(token: str, repo: str, root: Path, current_run: int) -> tuple[dict, str, str | None]:
+    # Verify the checked-in recovery point even when the rolling artifact wins.
+    durable = read_durable_checkpoint(root)
+    print("security-scan durable checkpoint verified")
     problem = None
     try:
         state = read_checkpoint_artifact(token, repo, current_run)
         if state is not None:
+            for scope in ("runs", "artifacts"):
+                if (state[scope]["cursor_id"] < durable[scope]["cursor_id"]
+                        or not set(durable[scope]["permanent_gap_ids"]).issubset(state[scope]["permanent_gap_ids"])):
+                    raise ScanError("checkpoint-artifact-precedes-durable")
             return check_checkpoint_ancestor(root, state), "artifact", None
+    except CorruptCheckpoint as error:
+        problem = f"verified-corrupt:{error}"
     except ScanError as error:
         problem = str(error)
-    try:
-        return check_checkpoint_ancestor(root, read_legacy_checkpoint(token, repo)), "legacy", problem
-    except ScanError as error:
-        return check_checkpoint_ancestor(root, load_baseline(root)), "baseline", problem or str(error)
+    return durable, "durable", problem
 
 
 def save_local_checkpoint(state: dict, state_file: Path) -> None:
@@ -747,15 +765,16 @@ def main_inner() -> int:
     errors: list[str] = []
     findings: list[dict] = []
     checkpoint_problem = None
+    recovery_notice = None
+    state_source = None
     try:
         if args.actions_checkpoint is not None:
-            state, source, checkpoint_problem = load_actions_checkpoint(
+            state, state_source, checkpoint_problem = load_actions_checkpoint(
                 token, args.repo, root, int(os.environ["GITHUB_RUN_ID"]))
-            print(f"security-scan checkpoint source={source}")
+            print(f"security-scan checkpoint source={state_source}")
             if checkpoint_problem:
-                # Rescan conservatively but don't replace a newer cursor that
-                # may exist and is temporarily inaccessible.
-                errors.append("checkpoint-fallback:" + checkpoint_problem)
+                recovery_notice = "checkpoint-fallback:" + checkpoint_problem
+                errors.append(recovery_notice)
         elif args.state_file is not None and args.state_file.exists():
             state = checkpoint_from_bytes(args.state_file.read_bytes())
         else:
@@ -815,8 +834,12 @@ def main_inner() -> int:
             if args.actions_checkpoint is not None:
                 if args.ref_name != "main" or os.environ.get("GITHUB_REF") != "refs/heads/main":
                     print("security-scan checkpoint withheld=non-main")
-                elif checkpoint_problem:
+                elif checkpoint_problem and not checkpoint_problem.startswith("verified-corrupt:"):
+                    # A newer valid checkpoint may just be temporarily inaccessible.
                     print("security-scan checkpoint withheld=conservative-fallback")
+                elif state_source == "durable" and any(error != recovery_notice for error in errors):
+                    # Publish a recovered checkpoint only without unresolved scan errors.
+                    print("security-scan checkpoint withheld=recovery-incomplete")
                 elif save_actions_checkpoint(token, args.repo, root, previous, state, args.actions_checkpoint):
                     print("security-scan checkpoint ready")
                 else:

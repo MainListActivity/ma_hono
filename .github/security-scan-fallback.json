@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "git": {
+    "head_sha": "f068df8e4d18c8c8d889e6da79ec762e849ffa6b"
+  },
+  "runs": {
+    "cursor_id": 50351084404,
+    "retry_ids": [
+      50353068340
+    ],
+    "permanent_gap_ids": []
+  },
+  "artifacts": {
+    "cursor_id": 0,
+    "retry_ids": [],
+    "permanent_gap_ids": []
+  }
+}
