@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/security-scan.yml
       - .github/security-scan-baseline.json
+      - .github/security-scan-fallback.json
       - scripts/security-scan.py
       - scripts/security-scan.test.py
   push:
@@ -15,6 +16,7 @@ on:
     paths:
       - .github/workflows/security-scan.yml
       - .github/security-scan-baseline.json
+      - .github/security-scan-fallback.json
       - scripts/security-scan.py
       - scripts/security-scan.test.py
   workflow_dispatch:
