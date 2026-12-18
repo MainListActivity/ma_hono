@@ -1,5 +1,5 @@
-// The existing production slot remains daily until an operator replaces it.
-// A distinct expression keeps the email drill dispatch completely separate.
+// Accept the legacy daily slot on old deliveries; CI replaces it with the
+// W5 slot. The distinct email-drill expression remains completely separate.
 export const IDENTITY_DAILY_CRON = "17 19 * * *";
 export const WORKSPACE_RECEIPT_SWEEP_CRON = "2,7,12,17,22,27,32,37,42,47,52,57 * * * *";
 const MAIL_SMOKE_CRON = "*/5 * * * *";

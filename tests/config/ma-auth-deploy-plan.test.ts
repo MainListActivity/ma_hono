@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { WORKSPACE_RECEIPT_SWEEP_CRON } from "../../src/app/identity-schedule";
 import {
   checkResolved, checkTemplate, guardBuild, parseJsonc, renderDeployment,
 } from "../../scripts/ma-auth-deploy-plan.mjs";
@@ -12,7 +13,7 @@ const W5 = "22222222-2222-4222-8222-222222222222";
 const input = { root: resolve("."), identityId: DB, receiptId: W5 };
 
 describe("ma-auth automatic release binding plan", () => {
-  it("only resolves the two exact references, keeps the existing bindings, and leaves the owner Cron and mode alone", () => {
+  it("resolves the exact references and does not write triggers outside the approved migration", () => {
     const base = fixture();
     const got = renderDeployment(base, input);
     expect(got.d1_databases.map((entry: { binding: string; database_id: string }) =>
@@ -30,6 +31,25 @@ describe("ma-auth automatic release binding plan", () => {
     expect(got.keep_vars).not.toBe(true);
     expect(base.d1_databases[0].database_id).toBe("replace-with-identity-d1-id");
     expect(base.d1_databases[1].database_id).toBe("replace-with-w5-receipts-d1-id");
+  });
+
+  it("permits one approved Cron replacement, rejects extra slots and preserves all other bindings", () => {
+    const raw = fixture();
+    const expected = { crons: [WORKSPACE_RECEIPT_SWEEP_CRON] };
+    const evolved = renderDeployment(raw, { ...input, syncCron: true });
+    expect(evolved.triggers).toEqual(expected);
+    expect(evolved.vars).toEqual(raw.vars);
+    expect(evolved.services).toEqual(raw.services);
+    expect(() => checkResolved(evolved, { syncCron: true })).not.toThrow();
+    expect(() => checkResolved(evolved)).toThrow("unexpected_cron_write_without_approved_transition");
+    for (const triggers of [
+      undefined, { crons: [] }, { crons: ["17 19 * * *"] },
+      { crons: [WORKSPACE_RECEIPT_SWEEP_CRON, "17 19 * * *"] },
+      { ...expected, events: [] },
+    ]) {
+      expect(() => checkTemplate({ ...raw, triggers })).toThrow("expected_exactly_one_approved_w5_cron");
+      expect(() => checkResolved({ ...evolved, triggers }, { syncCron: true })).toThrow("expected_exactly_one_approved_w5_cron");
+    }
   });
 
   it("rejects an absent, replaceable or broader authority target before upload", () => {
@@ -57,7 +77,7 @@ describe("ma-auth automatic release binding plan", () => {
     extra.d1_databases.push({ ...extra.d1_databases[0] });
     expect(() => checkTemplate(extra)).toThrow("unexpected_worker_or_number_of_d1_bindings");
     const resolved = renderDeployment(fixture(), input);
-    expect(() => checkResolved({ ...resolved, triggers: { crons: [] } })).toThrow("owner_cron");
+    expect(() => checkResolved({ ...resolved, triggers: { crons: [] } })).toThrow("unexpected_cron_write");
     expect(() => checkResolved({ ...resolved, vars: { WORKSPACE_SCOPE_RECEIPT_MODE: "enabled" } })).toThrow("override_receipt_credentials");
   });
 
@@ -71,6 +91,12 @@ describe("ma-auth automatic release binding plan", () => {
       expect(() => guardBuild({ CI: "true", MA_AUTH_LOCAL_DEV: "1" })).toThrow("missing_verified");
       expect(() => guardBuild({ MA_AUTH_LOCAL_DEV: "1" })).not.toThrow();
       expect(() => guardBuild({ GITHUB_ACTIONS: "true", MA_AUTH_BOUND_CONFIG: output })).not.toThrow();
+      const authorized = { GITHUB_ACTIONS: "true", MA_AUTH_SYNC_W5_CRON: "1", MA_AUTH_BOUND_CONFIG: output };
+      expect(() => guardBuild(authorized)).toThrow("expected_exactly_one_approved_w5_cron");
+      writeFileSync(output, JSON.stringify(renderDeployment(fixture(), { ...input, syncCron: true })));
+      expect(() => guardBuild(authorized)).not.toThrow();
+      expect(() => guardBuild({ ...authorized, GITHUB_ACTIONS: "" })).toThrow("unexpected_cron_write");
+      expect(() => guardBuild({ ...authorized, MA_AUTH_SYNC_W5_CRON: "0" })).toThrow("unexpected_cron_write");
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }
