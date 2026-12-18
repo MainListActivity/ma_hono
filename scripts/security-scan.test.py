@@ -71,8 +71,10 @@ class CheckpointTest(unittest.TestCase):
             with self.assertRaises(MODULE.ScanError):
                 MODULE.checkpoint_from_bytes(json.dumps(bad).encode())
 
-    @unittest.skipUnless((HERE.parent / ".git").exists(), "needs full Git checkout")
     def test_checked_in_fallback_verifies_without_any_network(self):
+        history = MODULE.run_quiet(["git", "rev-parse", "--is-shallow-repository"], cwd=HERE)
+        if history.returncode != 0 or history.stdout.strip() != b"false":
+            self.skipTest("full Git checkout verified by Security scan workflow")
         with mock.patch.object(MODULE, "request", side_effect=AssertionError("no API")):
             state = MODULE.read_durable_checkpoint(HERE.parent)
         self.assertEqual(state["git"]["head_sha"], "f068df8e4d18c8c8d889e6da79ec762e849ffa6b")
