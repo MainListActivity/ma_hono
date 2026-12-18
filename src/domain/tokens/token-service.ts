@@ -41,6 +41,7 @@ import {
   type ScopeReceiptEnvelope,
   type WorkspaceScopeReceiptStore
 } from "./workspace-scope-receipt";
+import { isWorkspaceScopeReceiptClient } from "./workspace-scope-receipt-client";
 import {
   computeContentReaderTtlSeconds,
   isContentReaderIdentity,
@@ -1063,10 +1064,8 @@ export const issueScopeToken = async ({
     return {kind:"error", clientId:authenticatedClient.client.clientId, error:"invalid_scope", mode:scopeMode, status:400, tenantId:issuerContext.tenant.id, userId:null};
   }
 
-  if (workspaceReceipt !== undefined && (
-    authenticatedClient.client.clientId !== workspaceReceipt.expectedClientId
-      || authenticatedClient.client.tokenEndpointAuthMethod !== "client_secret_basic"
-      || authenticatedClient.client.trustLevel !== "first_party_trusted"
+  if (workspaceReceipt !== undefined && !isWorkspaceScopeReceiptClient(
+    authenticatedClient.client, issuerContext.tenant.id, workspaceReceipt.expectedClientId,
   )) {
     return { kind: "error", clientId: null, error: "invalid_client", mode: scopeMode, status: 401,
       tenantId: issuerContext.tenant.id, userId: null };

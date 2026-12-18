@@ -3,10 +3,10 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { createD1WorkspaceScopeReceiptStore } from "../adapters/db/drizzle/workspace-scope-receipt-store";
 import type { ClientRepository } from "../domain/clients/repository";
-import type { ClaimHookConfig, ClaimHookContext, ClaimHookFetcher } from "../domain/clients/claim-hook-client";
 import type { AccessTokenRevocationRepository } from "../domain/tokens/access-token-revocation-repository";
 import type { ScopeTokenRequest, ScopeTokenResult, WorkspaceScopeReceiptOptions } from "../domain/tokens/token-service";
 import { importScopeReceiptSeal } from "../domain/tokens/workspace-scope-receipt";
+import { isWorkspaceScopeReceiptClient } from "../domain/tokens/workspace-scope-receipt-client";
 import { sha256Base64Url } from "../lib/hash";
 
 export const WORKSPACE_RECEIPT_PROTOCOL = "workspace-scope-receipt/v1";
@@ -18,8 +18,12 @@ const issuePath = `/t/${tenantSlug}/scope-receipt`;
 export function isWorkspaceScopeReceiptRequest(url: URL, oidcHost: string) {
   return url.origin === `https://${oidcHost}` && (url.pathname === statusPath || url.pathname === issuePath);
 }
-const defaultHook = "/api/internal/idp/default-scope";
-const authorityHook = "/api/internal/idp/workspace-receipt-authority";
+// This hosted-only callback is never taken from a request, client registration,
+// IdP setting, Origin response, or environment variable.
+const authorityUrl = "https://l.maplayer.top/api/internal/idp/workspace-receipt-authority";
+const authorityProtocolHeader = "x-workspace-scope-receipt-protocol";
+const authorityProbeTimeoutMs = 1_200;
+const authorityProbeHoldMs = 5_000;
 const body = z.strictObject({
   subject_token: z.string().min(1).max(16384),
   claims: z.strictObject({
@@ -38,12 +42,41 @@ export type WorkspaceScopeReceiptRuntime = {
   status(tenantId?: string): Promise<boolean>;
   clientId?: string;
   options(tenantId: string, wire: z.infer<typeof body>): WorkspaceScopeReceiptOptions | null;
-  claimHookFetcher?: ClaimHookFetcher;
   sweep?: () => Promise<number>;
 };
 
 type Fetcher = (input: URL, init: RequestInit) => Promise<Response>;
 type DedicatedD1 = D1Database;
+const fetchAuthority: Fetcher = (url, init) => fetch(url, init);
+type ReadinessProbe = { fingerprint: string; startedAt: number; result: Promise<boolean> };
+// Cache/coalesce only the empty GET and only within this isolate. The raw
+// credential is not the cache key. Actual receipt authorization never uses it.
+const readinessByTransport = new WeakMap<Fetcher, ReadinessProbe>();
+
+async function checkOriginCredential(authorization: string, transport: Fetcher): Promise<boolean> {
+  const fingerprint = await sha256Base64Url(authorization);
+  const now = Date.now();
+  const prior = readinessByTransport.get(transport);
+  if (prior?.fingerprint === fingerprint && now >= prior.startedAt && now - prior.startedAt < authorityProbeHoldMs) {
+    return prior.result;
+  }
+  const result = (async () => {
+    try {
+      const reply = await transport(new URL(authorityUrl), {
+        method: "GET", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(authorityProbeTimeoutMs),
+        headers: { Authorization: authorization },
+      });
+      const ready = reply.status === 204 && !reply.redirected && !reply.headers.has("Location")
+        && reply.headers.get(authorityProtocolHeader) === WORKSPACE_RECEIPT_PROTOCOL;
+      if (!ready) void reply.body?.cancel().catch(() => {});
+      return ready;
+    } catch {
+      return false;
+    }
+  })();
+  readinessByTransport.set(transport, { fingerprint, startedAt: now, result });
+  return result;
+}
 
 function isDedicatedD1(value: unknown): value is DedicatedD1 {
   return typeof value === "object" && value !== null && "withSession" in value && typeof value.withSession === "function";
@@ -54,7 +87,7 @@ function chooseMode(value: unknown): ListenerMode {
 
 // Treat a readiness probe as binding/schema/registered client validation, not an issuance test.
 export function createWorkspaceScopeReceiptRuntime({
-  env, platformRoot, identityDb, clients, revocations, transport = (url, init) => fetch(url, init),
+  env, platformRoot, identityDb, clients, revocations, transport = fetchAuthority,
 }: {
   env: Record<string, unknown>; platformRoot: string; identityDb: D1Database;
   clients: ClientRepository; revocations: Pick<AccessTokenRevocationRepository, "isRevoked">;
@@ -64,59 +97,36 @@ export function createWorkspaceScopeReceiptRuntime({
   const db = env.WORKSPACE_SCOPE_RECEIPT_DB;
   const secret = env.WORKSPACE_SCOPE_RECEIPT_KEK;
   const clientId = env.WORKSPACE_SCOPE_RECEIPT_CLIENT_ID;
-  if (mode === "off" || db === identityDb || !isDedicatedD1(db) || typeof secret !== "string" || !/^[a-fA-F0-9]{64}$/u.test(secret)
-    || typeof clientId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(clientId)) {
+  const originSecret = env.WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET;
+  if (mode === "off" || platformRoot !== "maplayer.top" || db === identityDb || !isDedicatedD1(db)
+    || typeof secret !== "string" || !/^[a-fA-F0-9]{64}$/u.test(secret)
+    || typeof clientId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(clientId)
+    || typeof originSecret !== "string" || originSecret === secret || originSecret.length < 8 || originSecret.length > 1024
+    || !/^[!-~]+$/u.test(originSecret)) {
     return { mode, status: async () => false, options: () => null };
   }
   const store = createD1WorkspaceScopeReceiptStore(db);
-  const expectedOrigin = `https://l.${platformRoot}`;
+  const authorization = `Bearer ${originSecret}`;
   const linked = async (tenantId: string) => {
     const client = await clients.findByClientId(clientId);
-    if (client === null || client.tenantId !== tenantId || client.clientId !== clientId
-      || client.applicationType !== "web" || client.trustLevel !== "first_party_trusted"
-      || client.tokenEndpointAuthMethod !== "client_secret_basic" || client.clientSecretHash === null) return null;
-    const header = client.claimHookAuthHeaderValue;
-    if (client.claimHookUrl !== expectedOrigin + defaultHook
-      || client.claimHookAuthHeaderName?.toLowerCase() !== "authorization"
-      || typeof header !== "string" || header.length > 1024 || !/^Bearer [^\s]+$/u.test(header)) return null;
-    return { auth: header, url: new URL(authorityHook, expectedOrigin) };
+    return client !== null && isWorkspaceScopeReceiptClient(client, tenantId, clientId);
   };
-  // Cloudflare injects the independent Worker secret into this version.
-  // Do not fetch a value from D1, or try a previous version's key.
+  // The current version alone provides the encryption key, never D1 or a
+  // previous version. It is independent from the reverse authority credential.
   const resolveSeal = () => importScopeReceiptSeal(secret);
 
   async function checkedConfiguration(tenantId?: string) {
     if (!tenantId) return false;
     try {
-      return (await linked(tenantId)) !== null && await store.ready() && (await resolveSeal()) !== null;
+      return await linked(tenantId) && await store.ready() && (await resolveSeal()) !== null
+        && await checkOriginCredential(authorization, transport);
     } catch {
       return false;
     }
   }
 
-  const claimHookFetcher: ClaimHookFetcher = async (config: ClaimHookConfig, input: ClaimHookContext) => {
-    // The older application endpoint and claim semantics stay unchanged; only
-    // the new protocol disables redirect-following and fails closed on a bad response.
-    if (config.url !== expectedOrigin + defaultHook
-      || config.authHeaderName?.toLowerCase() !== "authorization"
-      || typeof config.authHeaderValue !== "string" || !/^Bearer [^\s]+$/u.test(config.authHeaderValue)) {
-      throw new Error("workspace-delegation-config-invalid");
-    }
-    const url = new URL(config.url);
-    url.searchParams.set("subject", input.subject);
-    if (input.email) url.searchParams.set("email", input.email);
-    const response = await transport(url, {
-      headers: { Accept: "application/json", Authorization: config.authHeaderValue },
-      redirect: "manual", signal: AbortSignal.timeout(2500), cache: "no-store",
-    });
-    if (!response.ok) throw new Error("workspace-delegation-unavailable");
-    const value: unknown = await response.json();
-    if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("workspace-delegation-invalid");
-    return value as Record<string, unknown>;
-  };
-
   return {
-    mode, status: checkedConfiguration, clientId, claimHookFetcher,
+    mode, status: checkedConfiguration, clientId,
     sweep: () => store.collectExpiredIfDue(),
     options(tenantId, wire) {
       if (mode !== "enabled") return null;
@@ -131,17 +141,24 @@ export function createWorkspaceScopeReceiptRuntime({
           // from an HTTP caller cannot substitute for a current Origin proof.
           if (input.tenant !== tenantId) return null;
           try {
-            const link = await linked(tenantId);
-            if (link === null) return null;
-            const response = await transport(link.url, {
+            if (!await linked(tenantId)) return null;
+            // Do not rely on the readiness GET or its cache. Every real proof
+            // has its own exact credential, operation and current checks.
+            const response = await transport(new URL(authorityUrl), {
               method: "POST", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(2500),
-              headers: { Authorization: link.auth, "Content-Type": "application/json", Accept: "application/json" },
+              headers: { Authorization: authorization, "Content-Type": "application/json", Accept: "application/json" },
               body: JSON.stringify({
                 operationId: wire.operation_id, subject: input.subject, database: input.db, role: input.access,
                 sourceDigest: await sha256Base64Url(wire.subject_token),
               }),
             });
-            if (!response.ok) return null;
+            // A live rejection proves the local readiness snapshot is stale
+            // (for example Origin rotated the credential without draining).
+            if (response.status === 401) readinessByTransport.delete(transport);
+            if (response.status !== 200 || response.redirected || response.headers.has("Location")) {
+              void response.body?.cancel().catch(() => {});
+              return null;
+            }
             const verdict = z.strictObject({
               protocol: z.literal(WORKSPACE_RECEIPT_PROTOCOL),
               revision: z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/u),
@@ -163,7 +180,7 @@ export function mountWorkspaceScopeReceiptRoutes(
   }: {
     runtime?: WorkspaceScopeReceiptRuntime; oidcHost: string;
     resolveTenant(url: string): Promise<string | null>;
-    issue(context: Context, request: ScopeTokenRequest, options: WorkspaceScopeReceiptOptions, hook?: ClaimHookFetcher): Promise<ScopeTokenResult | null>;
+    issue(context: Context, request: ScopeTokenRequest, options: WorkspaceScopeReceiptOptions): Promise<ScopeTokenResult | null>;
     record(outcome: "minted" | "replayed" | "rejected", status: number): void;
   },
 ) {
@@ -201,7 +218,7 @@ export function mountWorkspaceScopeReceiptRoutes(
       const result = await issue(c, {
         authorizationHeader: auth, claims: parsed.data.claims, subjectToken: parsed.data.subject_token,
         requestedClientId: null, requestedClientSecret: null,
-      }, options, runtime!.claimHookFetcher);
+      }, options);
       if (result === null || result.kind !== "success") {
         const status = result?.status ?? 400;
         record("rejected", status);

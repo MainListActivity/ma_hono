@@ -202,13 +202,13 @@ const runtime = {
           const issuer = await resolveOne(url);
           return issuer?.tenant.slug === "ck" ? issuer.tenant.id : null;
         },
-        async issue(context, request, workspaceReceipt, hook) {
+        async issue(context, request, workspaceReceipt) {
           const issuerContext = await resolveOne(context.req.url);
           if (issuerContext === null || issuerContext.tenant.slug !== "ck") return null;
           return issueScopeToken({
             ownerPolicy: readOwnerPolicy(env), accessTokenClaimsRepository: rawRepositories.accessTokenClaimsRepository,
             clientRepository: rawRepositories.clientRepository, issuerContext, request, signer: repositories.signer,
-            userRepository: rawRepositories.userRepository, workspaceReceipt, claimHookFetcher: hook,
+            userRepository: rawRepositories.userRepository, workspaceReceipt,
           }).catch((error: unknown) => {
             if (error instanceof OwnerGrantDenied) return null;
             throw error;
