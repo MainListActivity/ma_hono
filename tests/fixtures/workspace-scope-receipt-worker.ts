@@ -12,6 +12,9 @@ import { sha256Base64Url } from "../../src/lib/hash";
 type SyntheticEnv = {
   DB: D1Database;
   W5_FIXTURE_KEYS: string;
+  // Optional cross-repo loopback-only synthetic harness; absent in regular Worker tests.
+  W5_CROSS_FIXTURE?: string;
+  ORIGIN_PROOF?: Fetcher;
 };
 
 let signingCalls = 0;
@@ -26,6 +29,9 @@ export default {
   async fetch(request: Request, env: SyntheticEnv): Promise<Response> {
     const [source, current] = JSON.parse(env.W5_FIXTURE_KEYS) as [SigningKeyMaterial, SigningKeyMaterial];
     const { envelope, subjectToken } = await request.json() as { envelope: ScopeReceiptEnvelope; subjectToken: string };
+    const cross = env.W5_CROSS_FIXTURE ? JSON.parse(env.W5_CROSS_FIXTURE) as {
+      user: string; email: string; database: string; role: "admin" | "participant";
+    } : null;
     const client: Client = {
       id: "test-client-row", tenantId: tenant, clientId, clientName: "Fixture",
       applicationType: "web", grantTypes: ["authorization_code"], redirectUris: [`${audience}/callback`],
@@ -41,7 +47,7 @@ export default {
       accessTokenClaimsRepository: new MemoryAccessTokenClaimsRepository(),
       clientRepository: new MemoryClientRepository([client]),
       userRepository: new MemoryUserRepository({ users: [{
-        id: "one", tenantId: tenant, email: "one@example.test", emailVerified: true, username: null,
+        id: cross?.user ?? "one", tenantId: tenant, email: cross?.email ?? "one@example.test", emailVerified: true, username: null,
         displayName: "Fixture", kind: "human", status: "active", createdAt: accountRevision, updatedAt: accountRevision,
       }] }),
       signer: {
@@ -50,13 +56,29 @@ export default {
         async listVerificationKeys() { return [source.key, current.key]; },
       },
       request: {
-        authorizationHeader: `Basic ${btoa(`${clientId}:${secret}`)}`,
-        claims: { db: "ws_fixture", ac: "participant", RL: ["Editor"] },
+        authorizationHeader: cross ? request.headers.get("authorization") ?? undefined : `Basic ${btoa(`${clientId}:${secret}`)}`,
+        claims: {
+          db: cross?.database ?? "ws_fixture", ac: cross?.role ?? "participant",
+          RL: [cross?.role === "admin" ? "Owner" : "Editor"],
+        },
         requestedClientId: null, requestedClientSecret: null, subjectToken,
       },
       workspaceReceipt: {
         envelope, store: createD1WorkspaceScopeReceiptStore(env.DB),
-        readCurrentWorkspaceRevision: async () => "fixture-rev",
+        readCurrentWorkspaceRevision: async () => {
+          if (!cross) return "fixture-rev";
+          if (!env.ORIGIN_PROOF) return null;
+          const result = await env.ORIGIN_PROOF.fetch("https://local-fixture.invalid/current", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              operationId: envelope.operationId, subject: cross.user, database: cross.database,
+              role: cross.role, sourceDigest: await sha256Base64Url(subjectToken),
+            }),
+          });
+          if (!result.ok) return null;
+          const { revision } = await result.json<{ revision?: unknown }>();
+          return typeof revision === "string" ? revision : null;
+        },
         revocations: { isRevoked: async () => false },
       },
     });

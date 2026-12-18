@@ -19,7 +19,7 @@ export function createD1WorkspaceScopeReceiptStore(db: D1Database): WorkspaceSco
       const result = await onPrimary().prepare(`
         INSERT INTO workspace_scope_receipt (receipt_key, binding, expires_at_ms, capsule)
         SELECT ?1, ?2, ?4, NULL
-        WHERE ?4 = ?3 + ${SCOPE_RECEIPT_WINDOW_MS}
+        WHERE ?4 > ?3 AND ?4 <= ?3 + ${SCOPE_RECEIPT_WINDOW_MS}
           AND ?3 <= ${primaryNow} + ${SCOPE_RECEIPT_FUTURE_SKEW_MS}
           AND ?4 > ${primaryNow}
         ON CONFLICT (receipt_key) DO NOTHING
@@ -32,12 +32,13 @@ export function createD1WorkspaceScopeReceiptStore(db: D1Database): WorkspaceSco
         WHERE receipt_key = ? AND expires_at_ms > ${primaryNow}
       `).bind(key).first<{ binding: string; capsule: string | null; observedAtMs: number }>();
     },
-    async complete({ key, binding, capsule }) {
+    async complete({ key, binding, capsule, expiresAtMs }) {
       return await onPrimary().prepare(`
-        UPDATE workspace_scope_receipt SET capsule = ?
-        WHERE receipt_key = ? AND binding = ? AND capsule IS NULL AND expires_at_ms > ${primaryNow}
+        UPDATE workspace_scope_receipt SET capsule = ?1, expires_at_ms = min(expires_at_ms, ?4)
+        WHERE receipt_key = ?2 AND binding = ?3 AND capsule IS NULL
+          AND expires_at_ms > ${primaryNow} AND ?4 > ${primaryNow}
         RETURNING ${primaryNow} AS observedAtMs
-      `).bind(capsule, key, binding).first<{ observedAtMs: number }>();
+      `).bind(capsule, key, binding, expiresAtMs).first<{ observedAtMs: number }>();
     },
     async collectExpired(limit = 128) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 512) throw new Error("Invalid receipt cleanup limit");

@@ -20,7 +20,7 @@ export type ScopeReceiptClaim = ScopeReceiptKey & {
 export interface WorkspaceScopeReceiptStore {
   reserve(claim: ScopeReceiptClaim): Promise<boolean>;
   read(key: string): Promise<{ binding: string; capsule: string | null; observedAtMs: number } | null>;
-  complete(receipt: ScopeReceiptKey & { capsule: string }): Promise<{ observedAtMs: number } | null>;
+  complete(receipt: ScopeReceiptKey & { capsule: string; expiresAtMs: number }): Promise<{ observedAtMs: number } | null>;
 }
 
 export interface ScopeReceiptAuthority {
@@ -142,10 +142,18 @@ export async function runWorkspaceScopeReceipt({
   verify(token: string): Promise<number | null>;
   now?: () => number;
 }): Promise<ReceiptResult> {
-  const window = typeof envelope?.operationId === "string" ? parseWindow(envelope.operationId, now()) : null;
-  if (window === null || typeof envelope.proof !== "string" || envelope.proof.length !== 43
+  const proposed = typeof envelope?.operationId === "string" ? parseWindow(envelope.operationId, now()) : null;
+  if (proposed === null || typeof envelope.proof !== "string" || envelope.proof.length !== 43
       || !Number.isSafeInteger(authority.sourceExpiresAtSeconds)
       || authority.sourceExpiresAtSeconds <= Math.floor(now() / 1000)) return { kind: "denied" };
+
+  // An originally short-lived user session also shortens the durable record;
+  // updating a later "remaining time" response cannot extend either limit.
+  const window = {
+    createdAtMs: proposed.createdAtMs,
+    expiresAtMs: Math.min(proposed.expiresAtMs, authority.sourceExpiresAtSeconds * 1000),
+  };
+  if (window.expiresAtMs <= Math.max(now(), window.createdAtMs)) return { kind: "denied" };
 
   let handles: Awaited<ReturnType<typeof material>>;
   try {
@@ -164,8 +172,12 @@ export async function runWorkspaceScopeReceipt({
       accessToken = await mint();
       // No transfer if the insert or commit acknowledgement is lost. A
       // duplicate may read the published capsule, but may not re-sign.
+      const signedExp = await verify(accessToken);
+      if (signedExp === null || !Number.isSafeInteger(signedExp) || signedExp > authority.sourceExpiresAtSeconds) {
+        return { kind: "denied" };
+      }
       const capsule = await seal(accessToken, sealingKey, additionalData);
-      const stored = await store.complete({ key, binding, capsule });
+      const stored = await store.complete({ key, binding, capsule, expiresAtMs: signedExp * 1000 });
       if (stored === null) return { kind: "unavailable" };
       observedAtMs = stored.observedAtMs;
     } else {

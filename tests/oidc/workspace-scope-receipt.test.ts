@@ -125,11 +125,11 @@ async function fixture() {
     accessTokenClaimsRepository: new MemoryAccessTokenClaimsRepository(),
     clientRepository: new MemoryClientRepository([client]),
   };
-  const original = async (subject = "one") => {
+  const original = async (subject = "one", lifetime = 120) => {
     const now = Math.floor(Date.now() / 1000);
     return new SignJWT({ client_id: clientId, scope: "openid", jti: crypto.randomUUID() })
       .setProtectedHeader({ kid: sourceKey.material.key.kid, alg: "RS256" })
-      .setIssuer(issuer).setAudience(audience).setSubject(subject).setIssuedAt(now).setExpirationTime(now + 120)
+      .setIssuer(issuer).setAudience(audience).setSubject(subject).setIssuedAt(now).setExpirationTime(now + lifetime)
       .sign(sourceKey.privateKey);
   };
   return {
@@ -354,6 +354,23 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
     } finally { await h.close(); }
   }, 10_000);
 
+  it("does not recover an Owner ticket after live authority falls back to a participant", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture();
+      const op = envelope(), source = await f.original();
+      const admin = { claims: { db: "ws_fixture", ac: "admin", RL: ["Owner"] } };
+      f.setRevision("active-admin-revision");
+      const issued = success(await f.call(h.store, op, source, admin));
+      expect(decodeJwt(issued.response.access_token).ac).toBe("admin");
+      f.setRevision("downgraded-participant-revision");
+      expect(await f.call(h.store, op, source, admin).then(verdict)).toMatchObject({ kind: "error" });
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error" });
+      expect(f.mintCount()).toBe(1);
+      expect(await count(h.db)).toBe(1);
+    } finally { await h.close(); }
+  }, 10_000);
+
   it("revalidates current permissions after issuance if they change before delivery", async () => {
     const h = await localD1();
     try {
@@ -382,6 +399,28 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
         .bind(first.receipt_key).run();
       expect(await f.call(h.store, op1, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
       expect(f.mintCount()).toBe(2);
+    } finally { await h.close(); }
+  }, 10_000);
+
+  it("stores the earlier original JWT expiry, refuses recovery after it, and doesn't re-sign", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture();
+      const source = await f.original("one", 15);
+      const op = envelope();
+      const issued = success(await f.call(h.store, op, source));
+      const originalExpiry = decodeJwt(source).exp!;
+      expect(decodeJwt(issued.response.access_token).exp).toBe(originalExpiry);
+      expect(await h.db.prepare("SELECT expires_at_ms FROM workspace_scope_receipt").first("expires_at_ms"))
+        .toBe(originalExpiry * 1_000);
+
+      // Advance the primary's tested expiry boundary independently of the JS clock.
+      await h.db.prepare("UPDATE workspace_scope_receipt_clock SET floor_ms = ? WHERE id = 1")
+        .bind(originalExpiry * 1_000).run();
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error" });
+      expect(await h.store.collectExpired()).toBe(1);
+      expect(f.mintCount()).toBe(1);
+      expect(await count(h.db)).toBe(0);
     } finally { await h.close(); }
   }, 10_000);
 
