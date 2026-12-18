@@ -190,6 +190,86 @@ class SecurityScanTest(unittest.TestCase):
             with self.subTest(row=row["Match"]):
                 self.assertTrue(MODULE.suppress_finding(row))
 
+
+    def test_finite_main_deploy_log_allowlist(self):
+        line = b"2026-12-18T17:36:00.0000000Z ma_auth_deploy stage=w5_d1_migrate status=applied"
+        alphabet = b"aE4yT1jU0N3vX8sL6P7kQ9Zw"
+        fixture = b" API_KEY=" + alphabet
+        files = {
+            "0_deploy.txt": b"setup\n" + line + b"\r\n",
+            "deploy/4_Deploy.txt": line + b"\n" + line + fixture + b"\n" + b"prologue " + line,
+            "arbitrary.log": line,
+            "deploy/5_Deploy.txt": line,
+        }
+        cases = [
+            ("0_deploy.txt", 2, 2, "generic-api-key"),
+            ("deploy/4_Deploy.txt", 1, 1, "generic-api-key"),
+            ("deploy/4_Deploy.txt", 2, 2, "generic-api-key"),
+            ("deploy/4_Deploy.txt", 3, 3, "generic-api-key"),
+            ("arbitrary.log", 1, 1, "generic-api-key"),
+            ("deploy/5_Deploy.txt", 1, 1, "generic-api-key"),
+            ("deploy/4_Deploy.txt", 1, 1, "provider-specific-key"),
+            ("deploy/4_Deploy.txt", 1, 2, "generic-api-key"),
+            ("deploy/4_Deploy.txt", 100, 100, "generic-api-key"),
+        ]
+        rows = [{"File": f"/fixture/input.zip!{p}", "StartLine": start, "EndLine": end, "RuleID": rule}
+                for p, start, end, rule in cases]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "probe.zip"
+            with zipfile.ZipFile(archive, "w") as out:
+                for path, payload in files.items():
+                    out.writestr(path, payload)
+            self.assertEqual(MODULE.finite_deploy_log_allowlist(archive, rows), {0, 1})
+            # Duplicate archive entries cannot establish which entry was scanned.
+            with self.assertWarns(UserWarning), zipfile.ZipFile(archive, "a") as out:
+                out.writestr("deploy/4_Deploy.txt", line)
+            self.assertEqual(MODULE.finite_deploy_log_allowlist(archive, rows), {0})
+            archive.write_bytes(b"truncated")
+            self.assertEqual(MODULE.finite_deploy_log_allowlist(archive, rows), set())
+
+    def test_main_deploy_provenance_does_not_apply_to_untrusted_runs(self):
+        repo = "owner/repo"
+        deploy = {"path": ".github/workflows/deploy.yml", "head_branch": "main",
+                  "event": "push", "head_repository": {"full_name": repo}}
+        self.assertTrue(MODULE.is_main_deploy_log(deploy, repo))
+        for suffix in ("@main", "@refs/heads/main"):
+            self.assertTrue(MODULE.is_main_deploy_log({**deploy, "path": deploy["path"] + suffix}, repo))
+        for amendment in (
+            {"path": ".github/workflows/deploy.yml@feature"},
+            {"path": ".github/workflows/security-scan.yml"},
+            {"head_branch": "unreviewed"},
+            {"event": "pull_request"},
+            {"head_repository": {"full_name": "fork/repo"}},
+            {"head_repository": None},
+        ):
+            with self.subTest(amendment=amendment):
+                self.assertFalse(MODULE.is_main_deploy_log({**deploy, **amendment}, repo))
+
+    @unittest.skipUnless(os.environ.get("GITLEAKS_BIN"), "pinned gitleaks is installed by CI")
+    def test_pinned_gitleaks_both_archive_views_and_nontrivial_negative(self):
+        import time
+        stage = b"2026-12-18T17:36:00.0000000Z ma_auth_deploy stage=w5_d1_migrate status=applied"
+        other_public_stage = stage.replace(b"w5_d1_migrate status=applied",
+                                           b"w5_d1_schema_readback status=verified version=1")
+        synthetic = b" API_KEY=" + b"v9Q3tK4yM2qR7pN6fF0sX5aL"
+        with tempfile.TemporaryDirectory() as temp:
+            for verified_deploy, expected in ((False, 3), (True, 1)):
+                with self.subTest(verified_deploy=verified_deploy):
+                    work = Path(temp) / str(verified_deploy)
+                    work.mkdir()
+                    archive = work / "probe.zip"
+                    with zipfile.ZipFile(archive, "w") as output:
+                        output.writestr("0_deploy.txt", stage + b"\n" + other_public_stage + b"\n")
+                        output.writestr("deploy/4_Deploy.txt", stage + b"\n")
+                        output.writestr("deploy/7_other.txt", b"2026-12-18T17:36:00.0000000Z"
+                                    + synthetic + b"\n")
+                    remaining = MODULE.scan_zip(
+                        os.environ["GITLEAKS_BIN"], archive, "fixture", work,
+                        time.monotonic() + 60, main_deploy_log=verified_deploy,
+                    )
+                    self.assertEqual(len(remaining), expected, [row["file"] for row in remaining])
+                    self.assertIn("input.zip!deploy/7_other.txt", {item["file"] for item in remaining})
+
     def test_uuid_secret_without_public_identifier_context_is_not_suppressed(self):
         row = {"Match": "api_key=uuid", "Sec" + "ret": "123e4567-e89b-12d3-a456-426614174000"}
         self.assertFalse(MODULE.suppress_finding(row))
