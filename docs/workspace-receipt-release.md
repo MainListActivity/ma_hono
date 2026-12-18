@@ -43,6 +43,39 @@ W5 密封钥放在 **`WORKSPACE_SCOPE_RECEIPT_KEK`** 普通 Worker secret 中：
    也不得超过原 access token 的原始有效期。只密封 access token，不写 refresh token
    或明文，不记票据、地址或客户端证明。实际过期行清理不是硬时限。
 
+## 就绪仍为 false：短时只读定位
+
+只在生产 `prepared`、固定 GET 状态路径写私有日志；无响应字段、存储写入、登录数据或凭据变更。
+同实例每 15 秒最多两条完整轨迹，可分清该请求走了新的出站调用，还是复用了 5 秒缓存。
+有 Workers Tail 读取权限的维护者先打开流，再执行一次正常状态 GET。在同一终端只保留
+本地过滤后的内容，别保存 Tail 原始日志、请求头或事件体。使用已授权的维护方式，不新增或分享 token：
+
+```sh
+pnpm exec wrangler tail ma-auth --format json --method GET --search workspace_scope_receipt_readiness_v1 \
+  | jq --unbuffered -c -f scripts/read-w5-readiness.jq
+```
+
+另一个终端运行一次 `curl -fsS --max-time 10 https://o.maplayer.top/t/ck/scope-receipt/status`。如果因
+Tail 搜索格式没命中，短时去掉 `--search`，保留同一过滤器，距离前一次状态 GET 至少 15 秒后测试一次。
+Tail 抽样、没抓住时间窗或客户端掉线都可能丢证据；没有收到 `received`，不能单凭这一点判定未到 Worker。
+
+- `received` 表示已进入 Worker；`worker_*_before_result` 或 `worker_returned_without_result` 表示未完成状态判定；
+  本地校验类 `result` 没有出站。 `dispatch` 仅证明调用了传输，不等于已到达 Origin。
+- `probe: cached` 是复用的探测结果，没有再出站。 `probe_timeout` / `probe_transport_failed` 是超时/传输异常；
+  `probe_not_found`、`probe_upstream_error` 或其它响应契约类失败只能证明收到了拒绝，不自动归因到 Origin。
+  只有 `probe_verified` 表示真正读到了所要求的凭据 204 加协议头。
+- 如果是 `receipt_schema_*`，再只读查**独立回执 D1**，预期 `schema_version=1`，无返回或报错均失败：
+
+  ```sql
+  SELECT schema_version FROM workspace_scope_receipt_clock WHERE id=1
+    AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_scope_receipt')
+    AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table'
+      AND name IN ('tenants','users','oidc_clients','audit_events'));
+  ```
+
+Origin 若收到了 Hono 请求，401 有逐条日志，204 进每分钟的按路径聚合。不要把没有逐条 Origin 日志当成
+没发请求；如有出站但无 Origin 证据，再看同一 UTC 窗口的边缘记录和实际 Worker 路由类型。
+
 回退设置 `prepared/off`，检查 100% 活动版本并让已进入的操作退场。轮换先关闸并
 至少排空原 60 秒窗口，生成独立新钥后再恢复。新版本无旧钥解密备选；普通 Worker
 secret 属于具体版本，[旧版本可能被重新部署](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)，

@@ -8,6 +8,7 @@ import type { ScopeTokenRequest, ScopeTokenResult, WorkspaceScopeReceiptOptions 
 import { importScopeReceiptSeal } from "../domain/tokens/workspace-scope-receipt";
 import { isWorkspaceScopeReceiptClient } from "../domain/tokens/workspace-scope-receipt-client";
 import { sha256Base64Url } from "../lib/hash";
+import type { W5ReadinessCategory, W5ReadinessTrace } from "./workspace-receipt-readiness-log";
 
 export const WORKSPACE_RECEIPT_PROTOCOL = "workspace-scope-receipt/v1";
 export const WORKSPACE_RECEIPT_RECOVERY_HEADER = "x-workspace-scope-receipt-recovery";
@@ -39,7 +40,7 @@ const body = z.strictObject({
 type ListenerMode = "off" | "prepared" | "enabled";
 export type WorkspaceScopeReceiptRuntime = {
   mode: ListenerMode;
-  status(tenantId?: string): Promise<boolean>;
+  status(tenantId?: string, trace?: W5ReadinessTrace): Promise<boolean>;
   clientId?: string;
   options(tenantId: string, wire: z.infer<typeof body>): WorkspaceScopeReceiptOptions | null;
   sweep?: () => Promise<number>;
@@ -48,34 +49,54 @@ export type WorkspaceScopeReceiptRuntime = {
 type Fetcher = (input: URL, init: RequestInit) => Promise<Response>;
 type DedicatedD1 = D1Database;
 const fetchAuthority: Fetcher = (url, init) => fetch(url, init);
-type ReadinessProbe = { fingerprint: string; startedAt: number; result: Promise<boolean> };
+type ProbeResult = { ready: boolean; category: W5ReadinessCategory };
+type ReadinessProbe = { fingerprint: string; startedAt: number; result: Promise<ProbeResult> };
 // Cache/coalesce only the empty GET and only within this isolate. The raw
 // credential is not the cache key. Actual receipt authorization never uses it.
 const readinessByTransport = new WeakMap<Fetcher, ReadinessProbe>();
 
-async function checkOriginCredential(authorization: string, transport: Fetcher): Promise<boolean> {
+async function checkOriginCredential(authorization: string, transport: Fetcher, trace?: W5ReadinessTrace): Promise<boolean> {
   const fingerprint = await sha256Base64Url(authorization);
   const now = Date.now();
   const prior = readinessByTransport.get(transport);
   if (prior?.fingerprint === fingerprint && now >= prior.startedAt && now - prior.startedAt < authorityProbeHoldMs) {
-    return prior.result;
+    const result = await prior.result;
+    trace?.finish(result.category, "cached");
+    return result.ready;
   }
-  const result = (async () => {
+  const result = (async (): Promise<ProbeResult> => {
+    let signal: AbortSignal | undefined;
     try {
-      const reply = await transport(new URL(authorityUrl), {
-        method: "GET", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(authorityProbeTimeoutMs),
+      signal = AbortSignal.timeout(authorityProbeTimeoutMs);
+      const url = new URL(authorityUrl);
+      trace?.dispatched();
+      const reply = await transport(url, {
+        method: "GET", redirect: "manual", cache: "no-store", signal,
         headers: { Authorization: authorization },
       });
       const ready = reply.status === 204 && !reply.redirected && !reply.headers.has("Location")
         && reply.headers.get(authorityProtocolHeader) === WORKSPACE_RECEIPT_PROTOCOL;
-      if (!ready) void reply.body?.cancel().catch(() => {});
-      return ready;
+      if (ready) return { ready, category: "probe_verified" };
+      void reply.body?.cancel().catch(() => {});
+      const category =
+        reply.redirected || reply.headers.has("Location") || [301, 302, 303, 307, 308].includes(reply.status)
+          ? "probe_redirect_rejected"
+          : reply.status === 401 ? "probe_unauthorized"
+          : reply.status === 403 ? "probe_forbidden"
+          : reply.status === 404 ? "probe_not_found"
+          : reply.status === 429 ? "probe_rate_limited"
+          : reply.status >= 500 ? "probe_upstream_error"
+          : reply.status === 204 ? "probe_protocol_rejected" : "probe_status_rejected";
+      return { ready, category };
     } catch {
-      return false;
+      return { ready: false, category: signal === undefined ? "probe_setup_failed"
+        : signal.aborted ? "probe_timeout" : "probe_transport_failed" };
     }
   })();
   readinessByTransport.set(transport, { fingerprint, startedAt: now, result });
-  return result;
+  const checked = await result;
+  trace?.finish(checked.category);
+  return checked.ready;
 }
 
 function isDedicatedD1(value: unknown): value is DedicatedD1 {
@@ -98,13 +119,18 @@ export function createWorkspaceScopeReceiptRuntime({
   const secret = env.WORKSPACE_SCOPE_RECEIPT_KEK;
   const clientId = env.WORKSPACE_SCOPE_RECEIPT_CLIENT_ID;
   const originSecret = env.WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET;
-  if (mode === "off" || platformRoot !== "maplayer.top" || db === identityDb || !isDedicatedD1(db)
-    || typeof secret !== "string" || !/^[a-fA-F0-9]{64}$/u.test(secret)
-    || typeof clientId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(clientId)
-    || typeof originSecret !== "string" || originSecret === secret || originSecret.length < 8 || originSecret.length > 1024
-    || !/^[!-~]+$/u.test(originSecret)) {
-    return { mode, status: async () => false, options: () => null };
-  }
+  const dormant = (category: W5ReadinessCategory): WorkspaceScopeReceiptRuntime => ({
+    mode, async status(_tenantId, trace) { trace?.finish(category); return false; }, options: () => null,
+  });
+  if (mode === "off") return dormant("runtime_off");
+  if (platformRoot !== "maplayer.top") return dormant("platform_root_rejected");
+  if (db === identityDb) return dormant("db_binding_aliased");
+  if (!isDedicatedD1(db)) return dormant("db_binding_unavailable");
+  if (typeof secret !== "string" || !/^[a-fA-F0-9]{64}$/u.test(secret)) return dormant("seal_config_rejected");
+  if (typeof clientId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(clientId)) return dormant("client_id_config_rejected");
+  if (typeof originSecret !== "string") return dormant("authority_credential_missing");
+  if (originSecret === secret || originSecret.length < 8 || originSecret.length > 1024
+    || !/^[!-~]+$/u.test(originSecret)) return dormant("authority_credential_rejected");
   const store = createD1WorkspaceScopeReceiptStore(db);
   const authorization = `Bearer ${originSecret}`;
   const linked = async (tenantId: string) => {
@@ -115,15 +141,24 @@ export function createWorkspaceScopeReceiptRuntime({
   // previous version. It is independent from the reverse authority credential.
   const resolveSeal = () => importScopeReceiptSeal(secret);
 
-  async function checkedConfiguration(tenantId?: string) {
-    if (!tenantId) return false;
+  const checkedConfiguration = async (tenantId?: string, trace?: W5ReadinessTrace) => {
+    const fail = (category: W5ReadinessCategory) => { trace?.finish(category); return false; };
+    if (!tenantId) return fail("tenant_unresolved");
+    let failure: W5ReadinessCategory = "client_read_failed";
     try {
-      return await linked(tenantId) && await store.ready() && (await resolveSeal()) !== null
-        && await checkOriginCredential(authorization, transport);
+      const client = await clients.findByClientId(clientId);
+      if (client === null) return fail("client_missing");
+      if (!isWorkspaceScopeReceiptClient(client, tenantId, clientId)) return fail("client_rejected");
+      failure = "receipt_schema_read_failed";
+      if (!await store.ready()) return fail("receipt_schema_rejected");
+      failure = "seal_import_failed";
+      if (await resolveSeal() === null) return fail("seal_import_rejected");
+      failure = "probe_setup_failed";
+      return await checkOriginCredential(authorization, transport, trace);
     } catch {
-      return false;
+      return fail(failure);
     }
-  }
+  };
 
   return {
     mode, status: checkedConfiguration, clientId,
@@ -176,9 +211,9 @@ export function createWorkspaceScopeReceiptRuntime({
 export function mountWorkspaceScopeReceiptRoutes(
   app: Hono,
   {
-    runtime, oidcHost, resolveTenant, issue, record,
+    runtime, oidcHost, resolveTenant, issue, record, trace,
   }: {
-    runtime?: WorkspaceScopeReceiptRuntime; oidcHost: string;
+    runtime?: WorkspaceScopeReceiptRuntime; oidcHost: string; trace?: W5ReadinessTrace;
     resolveTenant(url: string): Promise<string | null>;
     issue(context: Context, request: ScopeTokenRequest, options: WorkspaceScopeReceiptOptions): Promise<ScopeTokenResult | null>;
     record(outcome: "minted" | "replayed" | "rejected", status: number): void;
@@ -187,12 +222,26 @@ export function mountWorkspaceScopeReceiptRoutes(
   const belongs = (c: Context) => new URL(c.req.url).origin === `https://${oidcHost}`;
   const header = (c: Context) => { c.header("Cache-Control", "no-store"); c.header("Pragma", "no-cache"); };
   app.get(statusPath, async c => {
-    if (!belongs(c)) return c.notFound();
+    if (!belongs(c)) {
+      trace?.finish("route_not_matched");
+      return c.notFound();
+    }
     header(c);
     c.header(WORKSPACE_RECEIPT_RECOVERY_HEADER, WORKSPACE_RECEIPT_RECOVERY_MODE);
     const mode = runtime?.mode ?? "off";
-    const tenant = mode === "off" ? null : await resolveTenant(c.req.url).catch(() => null);
-    const bindingsReady = runtime !== undefined && tenant !== null && await runtime.status(tenant);
+    if (mode === "off" || runtime === undefined) {
+      trace?.finish("runtime_off");
+      return c.json({ protocol: WORKSPACE_RECEIPT_PROTOCOL, mode, bindingsReady: false }, 200);
+    }
+    let tenant: string | null;
+    try {
+      tenant = await resolveTenant(c.req.url);
+    } catch {
+      trace?.finish("tenant_read_failed");
+      tenant = null;
+    }
+    if (tenant === null) trace?.finish("tenant_unresolved");
+    const bindingsReady = tenant !== null && await runtime.status(tenant, trace);
     return c.json({ protocol: WORKSPACE_RECEIPT_PROTOCOL, mode, bindingsReady }, 200);
   });
   app.post(issuePath, async (c, next) => {

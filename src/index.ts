@@ -1,5 +1,6 @@
 import { createWorkspaceScopeReceiptRuntime, isWorkspaceScopeReceiptRequest, mountWorkspaceScopeReceiptRoutes, observeScheduledWorkspaceScopeReceiptSweep } from "./app/workspace-scope-receipts";
 import { dispatchIdentitySchedule } from "./app/identity-schedule";
+import { observeW5Readiness, type W5ReadinessTrace } from "./app/workspace-receipt-readiness-log";
 import { issueScopeToken } from "./domain/tokens/token-service";
 import { OwnerGrantDenied } from "./domain/tokens/owner-policy";
 import { resolveIssuerContext } from "./domain/tenants/issuer-resolution";
@@ -91,7 +92,7 @@ const getCookieValue = (cookieHeader: string | null | undefined, name: string) =
 const runtime = {
   async fetch(
     request: Request, env: RuntimeEnv, executionContext: ExecutionContext,
-    timing: RequestTiming, traceLogin: boolean
+    timing: RequestTiming, traceLogin: boolean, w5Trace?: W5ReadinessTrace
   ) {
     const runtimeConfig = readRuntimeConfig(env);
     requestMetricsRecorder ??= createRequestMetricsRecorder(runtimeConfig.db);
@@ -197,7 +198,7 @@ const runtime = {
         requestUrl, oidcHost, tenantRepository: rawRepositories.tenantRepository,
       });
       mountWorkspaceScopeReceiptRoutes(receiptApp, {
-        runtime: receiptRuntime, oidcHost,
+        runtime: receiptRuntime, oidcHost, trace: w5Trace,
         async resolveTenant(url) {
           const issuer = await resolveOne(url);
           return issuer?.tenant.slug === "ck" ? issuer.tenant.id : null;
@@ -404,7 +405,17 @@ export default {
       ? classifyLoginFlowTiming(request.method, new URL(request.url).pathname)
       : null;
     const timing = new RequestTiming();
-    const respond = () => runtime.fetch(request, env, executionContext, timing, route !== null);
-    return route === null ? respond() : observeLoginFlow(route, firstFetch, timing, respond);
+    const w5Trace = observeW5Readiness(request, env.WORKSPACE_SCOPE_RECEIPT_MODE);
+    const respond = () => runtime.fetch(request, env, executionContext, timing, route !== null, w5Trace);
+    const result = route === null ? respond() : observeLoginFlow(route, firstFetch, timing, respond);
+    if (w5Trace === undefined) return result;
+    try {
+      return await result;
+    } catch (error) {
+      w5Trace.finish("worker_failed_before_result");
+      throw error;
+    } finally {
+      w5Trace.finish("worker_returned_without_result");
+    }
   }
 };
