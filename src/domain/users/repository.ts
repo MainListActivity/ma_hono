@@ -91,6 +91,8 @@ export interface UserRepository {
   reissueActivationInvitation(
     input: ReissueActivationInvitationInput
   ): Promise<ReissueActivationInvitationResult>;
+  /** Server-only constrained expiry CAS. Does not grant general user.write. */
+  disableMatchingTestKitUser?(tenantId: string, id: string, creator: string, email: string): Promise<boolean>;
   updateUser(user: User): Promise<void>;
   upsertPasswordCredential(credential: PasswordCredential): Promise<void>;
 }

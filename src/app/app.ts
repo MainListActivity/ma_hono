@@ -759,7 +759,7 @@ export const createApp = (options: AppOptions) => {
     return totpEncryptionKeyPromise;
   };
   const tenantRepository = options.tenantRepository ?? new EmptyTenantRepository();
-  const userRepository = options.userRepository ?? new EmptyUserRepository();
+  const userRepository: UserRepository = options.userRepository ?? new EmptyUserRepository();
   const claimHookFetcher = options.claimHookFetcher;
   const rawContentReaderPolicy = options.contentReaderPolicy ?? null;
   const contentReaderPolicyLoader = typeof rawContentReaderPolicy === "function"
@@ -5109,6 +5109,38 @@ export const createApp = (options: AppOptions) => {
       },
       200
     );
+  });
+
+  // Maintenance-only: caller never supplies the tenant, creator or marker to write. Readiness has no side effects.
+  // No user.write fallback: even an admin session or a generic writer cannot use this route.
+  app.on(["GET", "POST"], "/admin/tenants/:tenantId/users/:userId/test-kit-expiry", async (context) => {
+    context.header("Cache-Control", "no-store");
+    const gate = await requireAdminScope(context.req.header("authorization"), ["user.provision"]);
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
+    if (gate.auth.kind !== "service_principal") return context.json({ error: "forbidden" }, 403);
+    const tenantId = context.req.param("tenantId");
+    const userId = context.req.param("userId");
+    const creator = gate.auth.principal.id;
+    const tenant = await tenantRepository.findById(tenantId);
+    if (tenant?.slug !== "ck") return context.json({ error: "forbidden" }, 403);
+    const configured = typeof options.testUserDisableEmailPattern === "function"
+      ? await options.testUserDisableEmailPattern().catch(() => null) : options.testUserDisableEmailPattern;
+    let re: RegExp | null = null;
+    try { if (configured) re = new RegExp(`^(?:${configured})$`, "i"); } catch { /* closed */ }
+    const user = await userRepository.findUserById(tenantId, userId);
+    const eligible = user !== null && re !== null && re.test(user.email) && user.email.split("@").pop()?.toLowerCase() === "qa.maplayer.top"
+      && user.kind !== "agent" && user.createdByPrincipal === creator && user.testOrigin === "test-kit";
+    if (context.req.method === "GET") return context.json({ eligible });
+    if (!eligible || !user) return context.json({ error: "not_eligible" }, 403);
+    if (!userRepository.disableMatchingTestKitUser) return context.json({ error: "unavailable" }, 503);
+    // Compare immutable provenance AND current identity again inside the D1 update; write only status.
+    const ok = await userRepository.disableMatchingTestKitUser(tenantId, userId, creator, user.email);
+    if (!ok) return context.json({ error: "eligibility_changed" }, 409);
+    await recordAuditEventBestEffort({
+      actorType: auditActorFromAuthorization(gate.auth).actorType, actorId: creator, tenantId, eventType: "user.test_kit_expiry.disabled",
+      targetType: "user", targetId: userId, payload: { source: "test_kit_expiry" }
+    });
+    return context.json({ disabled: true });
   });
 
   app.patch("/admin/tenants/:tenantId/users/:userId", async (context) => {
