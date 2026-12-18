@@ -36,6 +36,12 @@ import type {
 import type { RemoteGrantRepository } from "./remote-grant-repository";
 import type { AccessTokenRevocationRepository } from "./access-token-revocation-repository";
 import {
+  runWorkspaceScopeReceipt,
+  type ResolveScopeReceiptSeal,
+  type ScopeReceiptEnvelope,
+  type WorkspaceScopeReceiptStore
+} from "./workspace-scope-receipt";
+import {
   computeContentReaderTtlSeconds,
   isContentReaderIdentity,
   isContentReaderIssuanceAllowed,
@@ -67,6 +73,21 @@ export interface ScopeTokenRequest {
   requestedClientId: string | null;
   requestedClientSecret: string | null;
   subjectToken: string;
+}
+
+/** Only the default-off, versioned scope-receipt route opts in. The Origin
+ * must return a fresh, non-reused membership revision, never an assertion
+ * supplied by the browser. */
+export interface WorkspaceScopeReceiptOptions {
+  expectedClientId: string;
+  envelope: ScopeReceiptEnvelope;
+  store: WorkspaceScopeReceiptStore;
+  resolveSeal: ResolveScopeReceiptSeal;
+  revocations: Pick<AccessTokenRevocationRepository, "isRevoked">;
+  readCurrentWorkspaceRevision(input: {
+    tenant: string; subject: string; db: string; access: "admin" | "participant";
+  }): Promise<string | null>;
+  now?: () => number;
 }
 
 export interface TokenRevokeRequest {
@@ -110,6 +131,7 @@ type ScopeTokenSuccessResult = {
   /** subject token 里的 client_id（可能与签发 client 不同，例如 remote client）。 */
   subjectClientId?: string;
   mode: "workspace" | "content_reader";
+  receiptSource?: "minted" | "replayed"; // Internal marker; never an HTTP token field.
   response: ScopeTokenSuccessResponse;
   tenantId: string;
   userId: string;
@@ -982,7 +1004,8 @@ export const issueScopeToken = async ({
   request,
   signer,
   userRepository,
-  claimHookFetcher
+  claimHookFetcher,
+  workspaceReceipt
 }: {
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   clientRepository: ClientRepository;
@@ -993,6 +1016,7 @@ export const issueScopeToken = async ({
   signer: SigningKeySigner | undefined;
   userRepository: UserRepository;
   claimHookFetcher?: ClaimHookFetcher;
+  workspaceReceipt?: WorkspaceScopeReceiptOptions;
 }): Promise<ScopeTokenResult> => {
   const normalizedClaims = normalizeScopeClaims(request.claims);
 
@@ -1009,6 +1033,10 @@ export const issueScopeToken = async ({
   }
 
   const scopeMode = normalizedClaims.value.mode;
+  if (workspaceReceipt && scopeMode !== "workspace") {
+    return { kind: "error", clientId: null, error: "invalid_scope", mode: scopeMode, status: 400,
+      tenantId: issuerContext.tenant.id, userId: null };
+  }
 
   const authenticatedClient = await authenticateClient({
     authorizationHeader: request.authorizationHeader,
@@ -1033,6 +1061,15 @@ export const issueScopeToken = async ({
 
   if (protectsClient(ownerPolicy, issuerContext.tenant.id, authenticatedClient.client.clientId)) {
     return {kind:"error", clientId:authenticatedClient.client.clientId, error:"invalid_scope", mode:scopeMode, status:400, tenantId:issuerContext.tenant.id, userId:null};
+  }
+
+  if (workspaceReceipt !== undefined && (
+    authenticatedClient.client.clientId !== workspaceReceipt.expectedClientId
+      || authenticatedClient.client.tokenEndpointAuthMethod !== "client_secret_basic"
+      || authenticatedClient.client.trustLevel !== "first_party_trusted"
+  )) {
+    return { kind: "error", clientId: null, error: "invalid_client", mode: scopeMode, status: 401,
+      tenantId: issuerContext.tenant.id, userId: null };
   }
 
   if (signer === undefined) {
@@ -1207,7 +1244,7 @@ export const issueScopeToken = async ({
     }
 
     try {
-      const accessToken = await issueClientAccessToken({
+      const mint = () => issueClientAccessToken({
         client,
         extraClaims,
         issuer: issuerContext.issuer,
@@ -1218,6 +1255,71 @@ export const issueScopeToken = async ({
         tenantId: issuerContext.tenant.id,
         ttlSeconds
       });
+      let accessToken: string;
+      let remaining = ttlSeconds;
+      let receiptSource: "minted" | "replayed" | undefined;
+      if (workspaceReceipt === undefined) {
+        accessToken = await mint();
+      } else {
+        const rejected = (status: 400 | 503): ScopeTokenErrorResult => ({
+          kind: "error", clientId, error: status === 400 ? "invalid_grant" : "temporarily_unavailable",
+          mode: "workspace", status, tenantId: issuerContext.tenant.id, userId,
+        });
+        // Opt-in proof is narrower than the legacy endpoint. It cannot be
+        // used by a remote/source client of the same audience, or for a
+        // platform database, extra claims or alternate roles.
+        const { db, ac, RL } = workspaceClaims;
+        if (clientId !== client.clientId || typeof db !== "string" || !/^ws_[a-z0-9_]+$/u.test(db)
+            || (ac !== "admin" && ac !== "participant") || Object.keys(workspaceClaims).length !== 3
+            || !Array.isArray(RL) || RL.length !== 1 || RL[0] !== (ac === "admin" ? "Owner" : "Editor")) {
+          return rejected(400);
+        }
+        const tenant = issuerContext.tenant.id;
+        const lookup = { tenant, subject: userId, db, access: ac } as const;
+        const account = { revision: user.updatedAt, email: user.email, emailVerified: user.emailVerified };
+        const originalHash = await sha256Base64Url(request.subjectToken);
+        if (await workspaceReceipt.revocations.isRevoked(originalHash)) return rejected(400);
+        const revision = await workspaceReceipt.readCurrentWorkspaceRevision(lookup);
+        if (revision === null || !/^[a-zA-Z0-9._:-]{1,128}$/u.test(revision)) return rejected(400);
+        const retried = await runWorkspaceScopeReceipt({
+          envelope: workspaceReceipt.envelope,
+          store: workspaceReceipt.store,
+          resolveSeal: workspaceReceipt.resolveSeal,
+          now: workspaceReceipt.now,
+          authority: {
+            tenant, issuer: issuerContext.issuer, client: client.clientId, sourceClient: clientId,
+            audience: expectedAudience, subject: userId, accountRevision: account.revision,
+            workspaceRevision: revision, sourceTokenDigest: originalHash, sourceExpiresAtSeconds: expiresAt,
+            scope, effectiveClaims: extraClaims,
+          },
+          current: async () => {
+            // An in-progress request may have been overtaken by a disable,
+            // role change, rejoin, or revocation. None may recover the old ticket.
+            const latest = await userRepository.findUserById(tenant, userId);
+            return latest !== null && latest.tenantId === tenant && latest.id === userId
+              && latest.status === "active" && latest.kind !== "agent" && !isUserExpired(latest, new Date())
+              && latest.updatedAt === account.revision
+              && latest.email === account.email && latest.emailVerified === account.emailVerified
+              && !await workspaceReceipt.revocations.isRevoked(originalHash)
+              && await workspaceReceipt.readCurrentWorkspaceRevision(lookup) === revision;
+          },
+          mint,
+          verify: async (issued) => {
+            const { payload: token } = await verifyTenantSignedJwt(signer, tenant, issued, issuerContext.issuer);
+            if (token.sub !== userId || token.client_id !== client.clientId || token.scope !== scope
+                || resolveSubjectTokenAudience(token) !== expectedAudience
+                || token.db !== db || token.ac !== ac || !Array.isArray(token.RL)
+                || token.RL.length !== 1 || token.RL[0] !== RL[0]
+                || typeof token.exp !== "number"
+                || await workspaceReceipt.revocations.isRevoked(await sha256Base64Url(issued))) return null;
+            return token.exp;
+          },
+        });
+        if (retried.kind !== "ready") return rejected(retried.kind === "denied" ? 400 : 503);
+        accessToken = retried.accessToken;
+        remaining = retried.expiresIn;
+        receiptSource = retried.source;
+      }
 
       return {
         kind: "success",
@@ -1226,9 +1328,10 @@ export const issueScopeToken = async ({
         mode: "workspace",
         tenantId: issuerContext.tenant.id,
         userId,
+        ...(receiptSource === undefined ? {} : { receiptSource }),
         response: {
           access_token: accessToken,
-          expires_in: ttlSeconds,
+          expires_in: remaining,
           scope,
           token_type: "Bearer"
         }
