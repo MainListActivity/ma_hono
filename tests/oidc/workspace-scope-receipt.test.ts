@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
+import { sweepWorkspaceScopeReceipts } from "../../src/app/workspace-scope-receipts";
 import { createD1WorkspaceScopeReceiptStore } from "../../src/adapters/db/drizzle/workspace-scope-receipt-store";
 import { MemoryAccessTokenClaimsRepository } from "../../src/adapters/db/memory/memory-access-token-claims-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
@@ -523,4 +524,38 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
       expect(await count(h.db)).toBe(0);
     } finally { await h.close(); }
   });
+});
+
+describe("scheduled W5 cleanup on a dedicated local D1", () => {
+  it("does not query the disabled/wrong database, and only removes expired rows once", async () => {
+    const receipts = await localD1();
+    const identity = await localD1(undefined, false);
+    try {
+      // Distinct synthetic rows; no token or real key enters the D1 fixture.
+      const old = "a".repeat(43);
+      const active = "b".repeat(43);
+      const now = Date.now();
+      for (const [id, expiry] of [[old, now - 30_000], [active, now + 120_000]] as const) {
+        await receipts.db.prepare("INSERT INTO workspace_scope_receipt (receipt_key, binding, expires_at_ms) VALUES (?, ?, ?)")
+          .bind(id, id, expiry).run();
+      }
+      const env = { DB: identity.db, WORKSPACE_SCOPE_RECEIPT_DB: receipts.db,
+        WORKSPACE_SCOPE_RECEIPT_MODE: "prepared" };
+      await expect(sweepWorkspaceScopeReceipts({ ...env, WORKSPACE_SCOPE_RECEIPT_MODE: "off" }))
+        .resolves.toEqual({ result: "off" });
+      await expect(sweepWorkspaceScopeReceipts({ ...env, DB: receipts.db }))
+        .resolves.toEqual({ result: "binding_unavailable" });
+      await expect(sweepWorkspaceScopeReceipts({ ...env, WORKSPACE_SCOPE_RECEIPT_DB: identity.db }))
+        .resolves.toEqual({ result: "binding_unavailable" });
+      expect(await receipts.store.oldestExpiredAgeMs()).toBeGreaterThan(29_000);
+      await expect(sweepWorkspaceScopeReceipts(env))
+        .resolves.toEqual({ result: "ok", removed: 1, oldestExpiredAgeMs: null });
+      await expect(sweepWorkspaceScopeReceipts(env))
+        .resolves.toEqual({ result: "ok", removed: 0, oldestExpiredAgeMs: null });
+      await expect(receipts.db.prepare("SELECT receipt_key FROM workspace_scope_receipt").first("receipt_key"))
+        .resolves.toBe(active);
+    } finally {
+      await Promise.all([receipts.close(), identity.close()]);
+    }
+  }, 15_000);
 });

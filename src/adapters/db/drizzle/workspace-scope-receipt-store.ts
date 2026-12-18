@@ -14,6 +14,7 @@ export function createD1WorkspaceScopeReceiptStore(db: D1Database): WorkspaceSco
   ready(): Promise<boolean>;
   collectExpired(limit?: number): Promise<number>;
   collectExpiredIfDue(): Promise<number>;
+  oldestExpiredAgeMs(): Promise<number | null>;
 } {
   const onPrimary = () => db.withSession("first-primary");
   return {
@@ -51,6 +52,13 @@ export function createD1WorkspaceScopeReceiptStore(db: D1Database): WorkspaceSco
           AND expires_at_ms > ${primaryNow} AND ?4 > ${primaryNow}
         RETURNING ${primaryNow} AS observedAtMs
       `).bind(capsule, key, binding, expiresAtMs).first<{ observedAtMs: number }>();
+    },
+    async oldestExpiredAgeMs() {
+      return onPrimary().prepare(`
+        SELECT ${primaryNow} - expires_at_ms AS age_ms FROM workspace_scope_receipt
+        WHERE expires_at_ms <= ${primaryNow}
+        ORDER BY expires_at_ms, receipt_key LIMIT 1
+      `).first<number>("age_ms");
     },
     async collectExpiredIfDue() {
       const nonce = crypto.randomUUID();
