@@ -2,7 +2,10 @@
 // time from its durable operation, not from a browser clock or request field.
 export const SCOPE_RECEIPT_WINDOW_MS = 60_000;
 export const SCOPE_RECEIPT_FUTURE_SKEW_MS = 2_000;
-const VERSION = "workspace-scope-receipt/v1";
+const LOOKUP_VERSION = "workspace-scope-receipt/v1";
+// Separate from the lookup domain: rotating the KEK or envelope format must
+// never allocate a fresh signing slot for an operation that was already seen.
+const CIPHER_VERSION = "workspace-scope-capsule/v1";
 const MAX_TICKET_BYTES = 16_384;
 const utf8 = new TextEncoder();
 
@@ -36,6 +39,20 @@ export interface ScopeReceiptAuthority {
   sourceExpiresAtSeconds: number;
   scope: string;
   effectiveClaims: Record<string, unknown>;
+}
+
+export type ResolveScopeReceiptSeal = () => Promise<CryptoKey | null>;
+
+/** Only the independent Worker secret can supply this key. It is never
+ * extracted or used as a signing key, and malformed input is fail-closed. */
+export async function importScopeReceiptSeal(value: unknown): Promise<CryptoKey | null> {
+  if (typeof value !== "string" || value.length !== 64 || !/^[a-fA-F0-9]{64}$/u.test(value)) return null;
+  const bytes = Uint8Array.from({ length: 32 }, (_, i) => Number.parseInt(value.slice(i * 2, i * 2 + 2), 16));
+  try {
+    return await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveBits", "deriveKey"]);
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 type ReceiptResult =
@@ -77,7 +94,7 @@ function parseWindow(operationId: string, now: number) {
     : null;
 }
 
-async function material(envelope: ScopeReceiptEnvelope, authority: ScopeReceiptAuthority) {
+async function material(envelope: ScopeReceiptEnvelope, authority: ScopeReceiptAuthority, sealKey: CryptoKey) {
   const proof = unbase64url(envelope.proof);
   if (proof.byteLength !== 32) throw new Error("Invalid receipt proof");
   const sourceDigest = unbase64url(authority.sourceTokenDigest);
@@ -88,20 +105,31 @@ async function material(envelope: ScopeReceiptEnvelope, authority: ScopeReceiptA
   // Keep the key shared across subjects of this tenant/client. If a different
   // account reuses the same ID, it must conflict, not allocate another slot.
   const key = base64url(await digest(utf8.encode(JSON.stringify([
-    VERSION, "lookup", authority.tenant, authority.client, envelope.operationId,
+    LOOKUP_VERSION, "lookup", authority.tenant, authority.client, envelope.operationId,
   ]))));
   const binding = base64url(await digest(utf8.encode(JSON.stringify([
-    VERSION, "binding", key, authority.issuer, authority.audience, authority.sourceClient,
+    LOOKUP_VERSION, "binding", key, authority.issuer, authority.audience, authority.sourceClient,
     authority.subject, authority.accountRevision, authority.workspaceRevision,
     authority.sourceTokenDigest, authority.sourceExpiresAtSeconds,
     authority.scope, claims, base64url(await digest(proof)),
   ]))));
-  const additionalData = utf8.encode(JSON.stringify([VERSION, key, binding]));
-  const ikm = await crypto.subtle.importKey("raw", proof, "HKDF", false, ["deriveKey"]);
-  const sealingKey = await crypto.subtle.deriveKey({
-    name: "HKDF", hash: "SHA-256", salt: sourceDigest, info: additionalData,
-  }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-  return { key, binding, sealingKey, additionalData };
+  const additionalData = utf8.encode(JSON.stringify([CIPHER_VERSION, key, binding]));
+  const salt = await digest(utf8.encode(JSON.stringify([
+    CIPHER_VERSION, base64url(sourceDigest), base64url(await digest(proof)),
+  ])));
+  const params = { name: "HKDF", hash: "SHA-256", salt, info: additionalData };
+  const sealingKey = await crypto.subtle.deriveKey(params, sealKey,
+    { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  // One local proof that the active binding has not rotated across this
+  // request. It is intentionally distinct from the cipher key and never stored.
+  async function sealWitness(key: CryptoKey) {
+    return base64url(new Uint8Array(await crypto.subtle.deriveBits(
+      { ...params, info: utf8.encode(JSON.stringify([CIPHER_VERSION, "rotation-witness", binding])) },
+      key, 256,
+    )));
+  }
+  const initialWitness = await sealWitness(sealKey);
+  return { key, binding, sealingKey, additionalData, initialWitness, sealWitness };
 }
 
 async function seal(token: string, key: CryptoKey, additionalData: Uint8Array<ArrayBuffer>) {
@@ -132,11 +160,12 @@ async function unseal(capsule: string, key: CryptoKey, additionalData: Uint8Arra
  * isolate died before publication. No token is released before durable commit.
  */
 export async function runWorkspaceScopeReceipt({
-  envelope, authority, store, current, mint, verify, now = Date.now,
+  envelope, authority, store, resolveSeal, current, mint, verify, now = Date.now,
 }: {
   envelope: ScopeReceiptEnvelope;
   authority: ScopeReceiptAuthority;
   store: WorkspaceScopeReceiptStore;
+  resolveSeal: ResolveScopeReceiptSeal;
   current(): Promise<boolean>;
   mint(): Promise<string>;
   verify(token: string): Promise<number | null>;
@@ -156,8 +185,15 @@ export async function runWorkspaceScopeReceipt({
   if (window.expiresAtMs <= Math.max(now(), window.createdAtMs)) return { kind: "denied" };
 
   let handles: Awaited<ReturnType<typeof material>>;
+  let key: CryptoKey | null;
   try {
-    handles = await material(envelope, authority);
+    key = await resolveSeal();
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (key === null) return { kind: "unavailable" };
+  try {
+    handles = await material(envelope, authority, key);
   } catch {
     return { kind: "denied" };
   }
@@ -196,6 +232,8 @@ export async function runWorkspaceScopeReceipt({
     }
     // A Worker whose clock moves back cannot grow the reported lifetime
     // beyond the primary's observation during this same receipt check.
+    const activeSeal = await resolveSeal();
+    if (activeSeal === null || await handles.sealWitness(activeSeal) !== handles.initialWitness) return { kind: "unavailable" };
     const time = Math.max(now(), observedAtMs);
     const expiresIn = exp - Math.floor(time / 1000);
     return time < window.expiresAtMs && expiresIn > 0

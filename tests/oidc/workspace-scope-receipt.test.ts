@@ -14,14 +14,14 @@ import type { SigningKeySigner } from "../../src/domain/keys/signer";
 import type { SigningKeyMaterial } from "../../src/domain/keys/types";
 import type { ResolvedIssuerContext } from "../../src/domain/tenants/types";
 import { issueScopeToken, type ScopeTokenResult, type WorkspaceScopeReceiptOptions } from "../../src/domain/tokens/token-service";
-import { SCOPE_RECEIPT_WINDOW_MS, type ScopeReceiptEnvelope, type WorkspaceScopeReceiptStore } from "../../src/domain/tokens/workspace-scope-receipt";
+import { importScopeReceiptSeal, SCOPE_RECEIPT_WINDOW_MS, type ScopeReceiptEnvelope, type WorkspaceScopeReceiptStore } from "../../src/domain/tokens/workspace-scope-receipt";
 import type { User } from "../../src/domain/users/types";
 import { sha256Base64Url } from "../../src/lib/hash";
 
 const require = createRequire(import.meta.url);
 const requireWrangler = createRequire(require.resolve("wrangler/package.json"));
 const { Miniflare, convertV4MiniflareOptions } = requireWrangler("miniflare");
-const schema = new URL("../fixtures/workspace-scope-receipt.sql", import.meta.url);
+const schema = new URL("../../workers/w5-scope-receipts/migrations/0001_init.sql", import.meta.url);
 const tenantId = "workspace-receipt-test";
 const issuer = "https://scope.example.test/t/fixture";
 const audience = "https://app.example.test";
@@ -103,6 +103,7 @@ async function fixture() {
     trustLevel: "first_party_trusted", consentPolicy: "skip", clientProfile: "spa", accessTokenAudience: audience,
   };
   const revoked = new Set<string>();
+  let secret: string | null = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
   let mintCount = 0;
   let revision: string | null = "rev-1";
   let signingHook = async () => {};
@@ -140,10 +141,11 @@ async function fixture() {
     setSigningHook: (hook: () => Promise<void>) => { signingHook = hook; },
     revokeTicketKey: () => { allowTicketKey = false; },
     setClockShift: (delta: number) => { clockShift = delta; },
+    setSealSecret: (next: string | null) => { secret = next; },
     revoke: async (token: string) => { revoked.add(await sha256Base64Url(token)); },
     call: (store: WorkspaceScopeReceiptStore, op: ScopeReceiptEnvelope, subjectToken: string, overrides = {}) => {
       const workspaceReceipt: WorkspaceScopeReceiptOptions = {
-        store, envelope: op,
+        expectedClientId: clientId, store, envelope: op, resolveSeal: () => importScopeReceiptSeal(secret),
         readCurrentWorkspaceRevision: async () => revision,
         revocations: { isRevoked: async (hash) => revoked.has(hash) },
         now: () => Date.now() + clockShift,
@@ -231,7 +233,7 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
       });
       const worker = {
         script: bundle.outputFiles[0].text as string,
-        bindings: { W5_FIXTURE_KEYS: JSON.stringify([sourceKey.material, ticketKey.material]) },
+        bindings: { W5_FIXTURE_KEYS: JSON.stringify([sourceKey.material, ticketKey.material]), W5_FIXTURE_SEAL: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex") },
       };
       const source = await (await fixture()).original();
       const body = JSON.stringify({ subjectToken: source, envelope: envelope() });
@@ -399,6 +401,48 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
         .bind(first.receipt_key).run();
       expect(await f.call(h.store, op1, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
       expect(f.mintCount()).toBe(2);
+    } finally { await h.close(); }
+  }, 10_000);
+
+  it("needs a separate seal before reserving; rotation never makes an old ID mint again", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture();
+      const op = envelope(), source = await f.original();
+      f.setSealSecret(null);
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
+      f.setSealSecret("not-an-independent-key");
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
+      expect(f.mintCount()).toBe(0);
+      expect(await count(h.db)).toBe(0);
+
+      const generation1 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+      const generation2 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+      f.setSealSecret(generation1);
+      await f.call(h.store, op, source).then(success);
+      const before = await h.db.prepare("SELECT receipt_key, binding, capsule FROM workspace_scope_receipt").all();
+      f.setSealSecret(generation2);
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
+      expect(await h.db.prepare("SELECT receipt_key, binding, capsule FROM workspace_scope_receipt").all())
+        .toMatchObject({ results: before.results });
+      expect(f.mintCount()).toBe(1);
+      expect(await count(h.db)).toBe(1);
+      await f.call(h.store, envelope(), source).then(success);
+      expect(f.mintCount()).toBe(2);
+    } finally { await h.close(); }
+  }, 10_000);
+
+  it("does not return a ticket if the active seal changes before delivery", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture(), op = envelope(), source = await f.original();
+      f.setSigningHook(async () => {
+        f.setSealSecret(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex"));
+      });
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
+      expect(await f.call(h.store, op, source).then(verdict)).toMatchObject({ kind: "error", status: 503 });
+      expect(f.mintCount()).toBe(1);
+      expect(await count(h.db)).toBe(1);
     } finally { await h.close(); }
   }, 10_000);
 

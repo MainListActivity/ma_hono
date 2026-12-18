@@ -37,6 +37,7 @@ import type { RemoteGrantRepository } from "./remote-grant-repository";
 import type { AccessTokenRevocationRepository } from "./access-token-revocation-repository";
 import {
   runWorkspaceScopeReceipt,
+  type ResolveScopeReceiptSeal,
   type ScopeReceiptEnvelope,
   type WorkspaceScopeReceiptStore
 } from "./workspace-scope-receipt";
@@ -74,13 +75,14 @@ export interface ScopeTokenRequest {
   subjectToken: string;
 }
 
-/** Domain-only prototype dependency. No production HTTP route accepts a
- * receipt envelope or supplies this authorizer/store. The future Origin
- * gate must return a fresh, non-reused membership revision, never an
- * assertion supplied by the browser. */
+/** Only the default-off, versioned scope-receipt route opts in. The Origin
+ * must return a fresh, non-reused membership revision, never an assertion
+ * supplied by the browser. */
 export interface WorkspaceScopeReceiptOptions {
+  expectedClientId: string;
   envelope: ScopeReceiptEnvelope;
   store: WorkspaceScopeReceiptStore;
+  resolveSeal: ResolveScopeReceiptSeal;
   revocations: Pick<AccessTokenRevocationRepository, "isRevoked">;
   readCurrentWorkspaceRevision(input: {
     tenant: string; subject: string; db: string; access: "admin" | "participant";
@@ -1061,6 +1063,15 @@ export const issueScopeToken = async ({
     return {kind:"error", clientId:authenticatedClient.client.clientId, error:"invalid_scope", mode:scopeMode, status:400, tenantId:issuerContext.tenant.id, userId:null};
   }
 
+  if (workspaceReceipt !== undefined && (
+    authenticatedClient.client.clientId !== workspaceReceipt.expectedClientId
+      || authenticatedClient.client.tokenEndpointAuthMethod !== "client_secret_basic"
+      || authenticatedClient.client.trustLevel !== "first_party_trusted"
+  )) {
+    return { kind: "error", clientId: null, error: "invalid_client", mode: scopeMode, status: 401,
+      tenantId: issuerContext.tenant.id, userId: null };
+  }
+
   if (signer === undefined) {
     return {
       kind: "error",
@@ -1273,6 +1284,7 @@ export const issueScopeToken = async ({
         const retried = await runWorkspaceScopeReceipt({
           envelope: workspaceReceipt.envelope,
           store: workspaceReceipt.store,
+          resolveSeal: workspaceReceipt.resolveSeal,
           now: workspaceReceipt.now,
           authority: {
             tenant, issuer: issuerContext.issuer, client: client.clientId, sourceClient: clientId,

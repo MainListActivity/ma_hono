@@ -6,12 +6,13 @@ import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-r
 import type { Client } from "../../src/domain/clients/types";
 import type { SigningKeyMaterial } from "../../src/domain/keys/types";
 import { issueScopeToken } from "../../src/domain/tokens/token-service";
-import type { ScopeReceiptEnvelope } from "../../src/domain/tokens/workspace-scope-receipt";
+import { importScopeReceiptSeal, type ScopeReceiptEnvelope } from "../../src/domain/tokens/workspace-scope-receipt";
 import { sha256Base64Url } from "../../src/lib/hash";
 
 type SyntheticEnv = {
   DB: D1Database;
   W5_FIXTURE_KEYS: string;
+  W5_FIXTURE_SEAL: string;
   // Optional cross-repo loopback-only synthetic harness; absent in regular Worker tests.
   W5_CROSS_FIXTURE?: string;
   ORIGIN_PROOF?: Fetcher;
@@ -64,7 +65,8 @@ export default {
         requestedClientId: null, requestedClientSecret: null, subjectToken,
       },
       workspaceReceipt: {
-        envelope, store: createD1WorkspaceScopeReceiptStore(env.DB),
+        expectedClientId: clientId, envelope, store: createD1WorkspaceScopeReceiptStore(env.DB),
+        resolveSeal: () => importScopeReceiptSeal(env.W5_FIXTURE_SEAL),
         readCurrentWorkspaceRevision: async () => {
           if (!cross) return "fixture-rev";
           if (!env.ORIGIN_PROOF) return null;

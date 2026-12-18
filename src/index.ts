@@ -1,3 +1,7 @@
+import { createWorkspaceScopeReceiptRuntime, isWorkspaceScopeReceiptRequest, mountWorkspaceScopeReceiptRoutes, sweepWorkspaceScopeReceipts } from "./app/workspace-scope-receipts";
+import { issueScopeToken } from "./domain/tokens/token-service";
+import { OwnerGrantDenied } from "./domain/tokens/owner-policy";
+import { resolveIssuerContext } from "./domain/tenants/issuer-resolution";
 import { readOwnerPolicy } from "./domain/tokens/owner-policy";
 import { Hono } from "hono";
 import { browserAuthorizationRedirect } from "./app/browser-authorization-redirect";
@@ -175,7 +179,53 @@ const runtime = {
     };
 
     const transactionalEmail = resolveMailOptions(env, runtimeConfig.db, platformConfig.rootDomain, executionContext);
-    const app = createApp({
+    let receiptApp: Hono | undefined;
+    if (isWorkspaceScopeReceiptRequest(urlForDelivery, oidcHost)) {
+      const receiptRuntime = createWorkspaceScopeReceiptRuntime({
+        env, platformRoot: platformConfig.rootDomain, identityDb: runtimeConfig.db,
+        clients: rawRepositories.clientRepository, revocations: rawRepositories.accessTokenRevocationRepository,
+      });
+      receiptApp = new Hono();
+      receiptApp.use("*", async (c, next) => {
+        c.header("Cache-Control", "no-store");
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("Content-Security-Policy", "frame-ancestors 'none'");
+        await next();
+      });
+      const resolveOne = (requestUrl: string) => resolveIssuerContext({
+        requestUrl, oidcHost, tenantRepository: rawRepositories.tenantRepository,
+      });
+      mountWorkspaceScopeReceiptRoutes(receiptApp, {
+        runtime: receiptRuntime, oidcHost,
+        async resolveTenant(url) {
+          const issuer = await resolveOne(url);
+          return issuer?.tenant.slug === "ck" ? issuer.tenant.id : null;
+        },
+        async issue(context, request, workspaceReceipt, hook) {
+          const issuerContext = await resolveOne(context.req.url);
+          if (issuerContext === null || issuerContext.tenant.slug !== "ck") return null;
+          return issueScopeToken({
+            ownerPolicy: readOwnerPolicy(env), accessTokenClaimsRepository: rawRepositories.accessTokenClaimsRepository,
+            clientRepository: rawRepositories.clientRepository, issuerContext, request, signer: repositories.signer,
+            userRepository: rawRepositories.userRepository, workspaceReceipt, claimHookFetcher: hook,
+          }).catch((error: unknown) => {
+            if (error instanceof OwnerGrantDenied) return null;
+            throw error;
+          });
+        },
+        record(outcome, status) {
+          // Fixed categories only: no bearer, address, browser proof, original
+          // operation ID, or full error. Replay is not a new mint.
+          console.info(JSON.stringify({ event: "workspace_scope_receipt_v1", outcome, status }));
+          if (outcome === "minted" && receiptRuntime.sweep) {
+            executionContext.waitUntil(receiptRuntime.sweep().catch(() => {
+              console.warn(JSON.stringify({ event: "workspace_scope_receipt_cleanup", result: "unavailable" }));
+            }));
+          }
+        },
+      });
+    }
+    const app = receiptApp ?? createApp({
       transactionalEmail,
       unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>
@@ -291,10 +341,10 @@ const runtime = {
       requestHost === oidcHost || requestHost === authDomain
         ? null
         : await repositories.tenantRepository.findByCustomDomain(requestHost);
-    const root =
+    const root = receiptApp ?? (
       requestHost === oidcHost || customDomainTenant?.status === "active"
         ? app
-        : new Hono().route("/api", app);
+        : new Hono().route("/api", app));
 
     try {
       const response = await root.fetch(request, env, executionContext);
@@ -322,6 +372,9 @@ const runtime = {
       .bind(Date.now() - 7 * 24 * 3600 * 1000)
       .run();
     await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
+    await sweepWorkspaceScopeReceipts(env, runtimeConfig.db).catch(() => {
+      console.warn(JSON.stringify({ event: "workspace_scope_receipt_cleanup", result: "unavailable" }));
+    });
     const repositories = await createRuntimeRepositories(runtimeConfig);
     const { purgeExpiredTestUsers } = await import("./domain/users/expired-user-purge");
     await purgeExpiredTestUsers({

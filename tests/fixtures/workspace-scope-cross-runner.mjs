@@ -1,5 +1,6 @@
 // Opt-in subprocess for the other repository's isolated integration. No input or output contains
 // a raw source/ticket/proof. The synthetic JWTs and proof are only on the intended loopback request.
+import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ const bundled = await build({
 });
 const script = bundled.outputFiles[0].text;
 const persist = await mkdtemp(join(tmpdir(), "w5-cross-local-d1-"));
-const schema = new URL("./workspace-scope-receipt.sql", import.meta.url);
+const schema = new URL("../../workers/w5-scope-receipts/migrations/0001_init.sql", import.meta.url);
 const tenantId = "workspace-receipt-test";
 const sourceType = { id: "cross-local-source", tenantId, kid: "cross-local-source", alg: "RS256", kty: "RSA", status: "overlap" };
 const ticketType = { id: "cross-local-ticket", tenantId, kid: "cross-local-ticket", alg: "RS256", kty: "RSA", status: "active" };
@@ -54,7 +55,7 @@ try {
         script, modules: true, compatibilityDate: "2026-03-21", host: "127.0.0.1", port: 0,
         d1Databases: { DB: "w5_local_cross_proof" },
         resourcePersistencePath: persist,
-        bindings: { W5_FIXTURE_KEYS: JSON.stringify(keys), W5_CROSS_FIXTURE: JSON.stringify(input.identity) },
+        bindings: { W5_FIXTURE_KEYS: JSON.stringify(keys), W5_FIXTURE_SEAL: randomBytes(32).toString("hex"), W5_CROSS_FIXTURE: JSON.stringify(input.identity) },
         serviceBindings: {
           ORIGIN_PROOF: async request => fetch(input.origin, {
             method: "POST", body: await request.text(), redirect: "error",

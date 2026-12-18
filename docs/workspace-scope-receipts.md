@@ -1,29 +1,64 @@
-# 选库签发回执（W5 隔离原型）
+# W5 选库签发回执：先部署关闭版
 
-这不是新的发票入口。现网 Hono 不读取回执字段，不装配回执仓库或工作区核定回调；原 `/scope`、`/token`、OAuth 授权码和浏览器重发策略均不变。DDL 在 `tests/fixtures/workspace-scope-receipt.sql`，未登记生产迁移号，未启用 Cron。先在本地 Miniflare/D1 验证身份和签发端；不要把此原型接到生产。
+此次 IdP 改动只新增 `o.<domain>/t/ck/scope-receipt` 与对应只读 `/status`，默认关闭。原 `/scope`、`/token`、授权码和登录不接受这一新协议，也不会成为 404/503 时的重签回退。IdP 关闸后先验生产；Origin 独立发布、核权及绑定完成以后才考虑 Web 开写类重发。
 
-## 允许、领取与恢复
+## 数据、失效与轮换的边界
 
-- Origin 只给通过原有策略的选库操作创建 ID；必须从**已持久化的 Origin 操作**取得服务器创建时间，不能采信客户端提交的时间。IdP 格式为毫秒时间戳、点和 UUID v4，60 秒窗口，最多允许 2 秒未来偏差；持久回执行的可读时限取 60 秒、原票的绝对 exp 和签出票的绝对 exp 中最早者；同一 ID 的到期时间不能推后。D1 用自己的主库时钟守窗。浏览器可生成最初的随机操作号与仅留在本次请求内存的证明，不能自定 IdP 操作时刻、作用域或权限。
-- 仍用原有机密客户端、租户、audience 和原 JWT 验证；原票有吊销即拒。原型仅接同客户端的 `ws_*` 人类工作区票，管理/参与角色必须分别是单个 Owner/Editor。额外要求一个新鲜、不可复用的成员版本核定；不是从调用正文读的布尔量。账号状态、账号版本、角色及吊销证据在返回前再查；原来通过但之后降级、移除、重加、停用或变更账号版本，不返回旧结果。
-- D1 对同一租户、机密客户端和操作 ID 原子领取。另有认证绑定指纹，覆盖发行方、受众、主体、原会话票摘要、账号和成员版本、有效 claims 和本次证明。绑定不符不能领第二次，也看不到已领结果。读取从新的 [`first-primary` D1 session](https://developers.cloudflare.com/d1/best-practices/read-replication/#start-a-session-with-all-latest-data) 开始，不从可落后的副本推断「没签」。
-- 只由赢家签发。票据用 WebCrypto HKDF-SHA-256/AES-256-GCM 密封：32 字节一次性证明与原票摘要派生密钥；随机 96-bit IV 和版本、行、绑定作为认证数据。D1 不存明文票、证明、原票摘要或表内成员资料；不加部署级 secret。证明仅从授权的当前操作经 TLS 传递，不能进日志、客户端持久存储、监控或同源以外的调用链。持久提交密文以后才能返回。受理回执丢了，后续仍从主库取同一原票并重新验签、核票未吊销，结合主库时钟计算剩余 `expires_in`，不会延长 JWT 的 `exp`。未来 Origin 和 Web 接线应以已验签的绝对 `exp` 封顶，不能按浏览器收到回包的时刻加上缓存的相对寿命。回放不是新签发，未来接线时不重复记签发成功审计。
-- 如果领取后进程退出，或签完但密文未确认提交，不转让领取、不重签。重试可以取已提交密文；没有已提交结果就明确暂不可确认。D1 清理按到期索引限批；同事务先推进持久清理时间下界，防止删掉记录后因时钟回拨又领同一旧 ID。若出现严重时钟前跳或回滚到更早数据库快照，宁可暂时关闭恢复；恢复操作必须等待旧窗全过或使用新的受信代际，不能沿用旧领取号。
+- D1 只存 access token 的 AES-256-GCM 密文、不可逆的操作/认证指纹、过期和限批清理元数据；不存 refresh token、明文登录票、浏览器证明、密钥或账号资料。每次用独立 Secrets Store Worker 绑定取 32 字节密封钥，不用签名钥、TOTP 键或现有 hook secret 作密封钥。HKDF 用密封钥、原票摘要和只留内存的一次性浏览器证明派生每条密封钥；随机 IV 和绑定作认证数据。没有旧钥解密备选。
+- 原票和签出的 access token 不会延长。行的可用期限取 **60 秒、原票绝对 exp、签出票绝对 exp 中最早者**。过期或撤销先拒，返回前再查现时成员、账号、票与密封钥；用户在签出票过期后，即使假设另处取得旧钥并解开密文，得到的也仍是已过期的票。**过期不是密码学上的擦除。** 轮换后新钥无法解开旧密文，这是 GCM 认证标签不匹配，不是靠 JWT 的 exp；丢失密封回执不重签。
+- Time Travel 在 D1 Free 始终开启，可保留七天的加密历史。单独的回执库不进入公司自建的 IdP 备份。活表在正常流量中按分钟限批回收；已有每日维护定时器兜底，没有新增 Cron。流量中断、平台延迟时不承诺立即物理删除。关闸不延长任何行的有效期。
+- [Secrets Store](https://developers.cloudflare.com/secrets-store/) 是账户级 Beta；[一个 store/账号、最多 100 个生产 secret](https://developers.cloudflare.com/secrets-store/manage-secrets/)。Worker 版本只记录 [store ID/secret 名](https://developers.cloudflare.com/api/workers/versions/methods/get/)，运行时每次异步读取引用，不保留旧值。不要用普通、随版本保留的 `secret_text`。撤下旧绑定、[删除旧 Store 条目](https://developers.cloudflare.com/secrets-store/manage-secrets/how-to/#delete-a-secret)、不复用名字，才能在正常运行路径上打断旧版本对旧钥的访问。当前公开资料没有承诺平台缓存失效/删除的精确时间，也不证明任何供应商历史副本已物理擦除。
+
+## 给 owner：只在关闭版上线后准备资源
+
+用已有本机 Cloudflare 登录，不把钥值复制到聊天、GitHub、环境变量赋值或终端参数。**不改生产身份 D1、不改现有签名钥、不另占 Cron。**
+
+```sh
+# 在 ma_hono 的仓库根目录；首次建一个用途独立的数据库。
+pnpm exec wrangler d1 create ma-auth-w5-receipts
+pnpm exec wrangler d1 execute ma-auth-w5-receipts --remote \
+  --file workers/w5-scope-receipts/migrations/0001_init.sql
+pnpm exec wrangler d1 execute ma-auth-w5-receipts --remote \
+  --command 'SELECT schema_version, floor_ms FROM workspace_scope_receipt_clock WHERE id=1; SELECT count(*) AS n FROM workspace_scope_receipt;'
+# 空库预期 schema_version=1、floor_ms=0、n=0。
+```
+
+Secrets Store 首次由有权限的 owner 在 Dashboard 初始化；账号只有一个 Store。获取其 ID 后，使用仓库所锁 Wrangler 的 **stdin** 支持。它会只显示 secret 名、ID 和 `REDACTED`；不要加 `--value` 或 shell 调试回显：
+
+```sh
+KEY_NAME="ma-auth-w5-receipt-kek-$(date -u +%Y%m%dT%H%M%SZ)"
+set -o pipefail
+openssl rand -hex 32 | pnpm exec wrangler secrets-store secret create "$STORE_ID" \
+  --name "$KEY_NAME" --scopes workers --remote
+```
+
+Worker `ma-auth` 配置只使用以下非敏信息：
+
+| 名称 | 类型和值 |
+|---|---|
+| `WORKSPACE_SCOPE_RECEIPT_DB` | D1 binding，指向 **ma-auth-w5-receipts** 的 UUID，不是身份库 `DB` |
+| `WORKSPACE_SCOPE_RECEIPT_KEK` | **Secrets Store secret binding**，指向该 `STORE_ID` 和新 `KEY_NAME`，不是明文 var / `secret_text` |
+| `WORKSPACE_SCOPE_RECEIPT_CLIENT_ID` | 现有正式 ck Web 的 confidential OAuth client ID（非 secret）；必须已是 first-party `client_secret_basic` |
+| `WORKSPACE_SCOPE_RECEIPT_MODE` | 初始保持 `off`；只验配置时用 `prepared`；**不先设 enabled** |
+
+Owner 核对现有客户端的 claim hook 仍是 `https://l.<domain>/api/internal/idp/default-scope`，已有的 Bearer header 不必另传、不必轮换。IdP 新的成员复核调用只能去同一可信 origin 的 `/api/internal/idp/workspace-receipt-authority`；拒绝重定向、不传登录票或浏览器证明给该回查面。
+
+只读读回（上线前先 `off/false`，资源准备好后应是 `prepared/true`）：
+
+```sh
+curl --fail --silent --show-error --max-time 10 \
+  https://o.maplayer.top/t/ck/scope-receipt/status
+```
+
+结果只有协议名、模式、绑定/独立表/受信客户端的就绪位；不读用户数据、不签票、不记录原票。不要用生产伪造 POST 触发异常。生产状态关闭版不需要新 CI 授权。一个已有权限的 operator 可以先做一次绑定确认；在所有后续部署能稳定保留绑定前，不开闸。现有资源脚本改写配置时不得把两个 D1 ID 当成一个。`wrangler` 按仓库配置部署，不能假定手工 D1、Secrets Store 绑定或 mode 会自动保留。Cloudflare [明确要求自动部署绑定 Worker 的 API token 可 Edit Secrets Store](https://developers.cloudflare.com/secrets-store/access-control/)，只读不够。不要默认扩大现有 CI token；由 owner 决定继续独立 operator 路径，还是另批准可持久发布的令牌/配置。没有可重复发布路径就保持 off。
+
+## 切换和回退
+
+1. Origin 用实际跨库事务绑定并固定唯一请求的 `last_selected_at` 和客户端 ID 回执，覆盖所有会动成员和签票的入口。确保 Origin 旧版调用不了新版 IdP 的回执操作；新版 IdP 回查 Origin 旧版时 fail-closed、绝不打旧签发路径。
+2. 验证两侧具备兼容能力后才从 prepared 升为 enabled，再逐步启用 Web。浏览器用同一原票/绑定/ID 最多再发一次，页面离开、换身份、业务错误、不明签发绝不能自动重签或退回旧协议。跨库和账号授权已变化时拒绝交付；必须有独立实测。
+3. 回滚先关 Web 写类重发，接着把 IdP 设置为 prepared/off、确认没有流量投到启用写协议的旧部署；常规登录与只读重发继续。已在途而结果不清的请求提示用户重试，由用户发起新操作。保留未到期认领数据，不通过删表或还原快照试图重新签发。
+4. 密钥轮换也先关闸、用状态确认 100% 非启用，并排空已进入的短窗；生成新名字的新独立 Store 条目，绑定到新版本，验证 prepared，确认没有旧条目仍在被使用再按旧条目 ID 删除。**不回滚到旧绑定、不再创建同名条目、不保存旧钥。** 一次正常轮换不会改变同一请求的 D1 去重键。恢复过期前的 D1 快照，要先关闸并等待原回执窗口全过；禁止在旧去重记录缺失的窗口自动重播。
 
 ## 隔离验收
 
-`pnpm test tests/oidc/workspace-scope-receipt.test.ts` 使用真实 Miniflare D1。另把域逻辑打包进一份**仅供本地测试**的合成 Worker，以生产兼容日期运行：持久化目录跨两个 Workerd 实例保留，第二个实例恢复同一签发结果，签名次数为零。测试调用不出本机，不返回合成票据或证明，只比对票据摘要和计数。另覆盖并发领取、提交前/后丢响应、错误绑定、撤销、时钟回拨、删除到期记录后再到达和密文挪用。
-
-## 上线前的另一半
-
-1. Origin 在一个跨库事务内校验现时成员、执行原绑定及 `last_selected_at` 并提交已选作用域回执。Origin 自己要证明同一客户端逻辑 ID 不会重开、跨进程只用同一 IdP 操作 ID；在向浏览器返回前仍用原有验签、有效期和工作区现时权限校验。两边都不可因为旧路径仅返回 404 就自动转入旧的无回执写请求。
-2. 配套后再分配最新正式迁移号，选择已有维护入口做限批清理，读回逻辑有效期及物理清理时长；不新加 secret 或 Cron，不把有可用票的持久结果写入任何日志。未经代码和授权证明不增加新的生产认证表面。
-3. 用真实 fork、隔离 Origin 和 D1 各自重启，分别在绑定提交后、签名后回执提交前、回执提交后回包前制造丢包。逐项核对成员绑定和选择时间只更新一次、原票而非新票、撤权不能取回、未知结果停在不重放。这个原型只证明 IdP 侧，不证明两项选库写接口已经可重发。
-
-## 待决定的物理保留口径
-
-这是逻辑有效期和短期密封的隔离验证，不保证物理删除。独立回执 D1 绑定拟用 `WORKSPACE_SCOPE_RECEIPT_DB`（库名 `ma-auth-w5-receipts`），专用数据库和 schema，排除公司自建 IdP 备份，由 owner 建库/绑定并另批。现有部署脚本按一个 D1 ID 替换 Wrangler 配置，新增绑定前必须改为精确绑定名，验证不会把两个绑定指向同库。
-
-- [Cloudflare D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) 在 Free 档始终开启，可回到七天内的快照。活库可按短窗拒绝回放并清理过期密封件，但不能承诺供应商快照只保留十分钟。即便独立库，结论也一样。
-- 若密文不可进有历史备份的强读存储，可评估独立的 TTL KV（[过期必须至少位于 60 秒之后](https://developers.cloudflare.com/kv/api/write-key-value-pairs/)），D1 仅放不可用来换票的原子认领标记。临近原票过期不进入这条路；[KV 跨边缘位置为最终一致](https://developers.cloudflare.com/kv/concepts/how-kv-works/)，到期前读不到密封件也不允许重签，不能承诺每笔在约五秒恢复。
-- 未正式决定前，不创建任何生产资源，不开新签发路由、回执存储或写请求重发；所有阈值、配置错误和备份恢复要有拒绝证明。
+`pnpm exec vitest run --maxWorkers=2 tests/oidc/workspace-scope-receipt*.test.ts`：真实 Workerd 和 D1、独立密封钥、提交后丢回执、进程重启、并发、当前权限负例、撤销、原票/签出的票到期、错误主体/角色/链接、密文交换、旧密封钥删除与轮换。配套 Origin 仍需把许可代际覆盖至正式链路后用真实 fork 跑三类浏览器阻塞再开写路径。隔离试验不等同于 Cloudflare 实际服务的旧密钥传播证明。
