@@ -35,7 +35,13 @@ W5 密封钥放在 **`WORKSPACE_SCOPE_RECEIPT_KEK`** 普通 Worker secret 中：
    先读 `https://o.maplayer.top/t/ck/scope-receipt/status`：缺失或错误应是 `prepared/false`；
    等正确配对得到 `prepared/true`。就绪只验证真实 Origin 认证（无数据 GET，返回固定协议头的 204），
    不是登录或签发证据。该 GET 每 Worker 实例合并并最多缓存 5 秒；真实 POST 始终重新鉴权和核对当前权限，收到 401 立即清掉实例中的就绪缓存。
-   两种请求由代码固定在同一个 HTTPS 回查路径并拒绝跳转。普通登录和旧 `/scope` 不读该 secret。
+   两种请求都用同账号 `WORKSPACE_SCOPE_RECEIPT_AUTHORITY` HTTP service binding 进入现有
+   `surreal-ck-hono-edge` HTTP handler，匹配代码固定的 HTTPS 站点和路径，再由原边缘代理转发给 Origin。
+   不新增公网入口、不修改该 Worker 的检查、Origin 的 Bearer 鉴权或 ma-auth 的全局 fetch 兼容性。
+   不经过第二次公网路由匹配；无绑定、超时、跳转或契约不符一律失败，不回退到同区公网 fetch。
+   自动发布读回活动版本绑定的目标。普通登录、旧 `/scope`、邮件、JWKS 等照旧。参见 Cloudflare
+   [HTTP service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/http/)
+   和[同区全局 fetch 的兼容性](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#global-fetch-strictly-public)。
 2. 只替换现有一条 Cron 为 `2,7,12,17,22,27,32,37,42,47,52,57 * * * *`。
    每天 19:17 UTC 仍执行原有维护。状态页要先显示 `prepared/true`，且等到连续两个真实
    五分钟清扫回执（`result=ok`）。没有票据或工作区重发，不把空表当签发证据。
@@ -60,7 +66,7 @@ Tail 搜索格式没命中，短时去掉 `--search`，保留同一过滤器，�
 Tail 抽样、没抓住时间窗或客户端掉线都可能丢证据；没有收到 `received`，不能单凭这一点判定未到 Worker。
 
 - `received` 表示已进入 Worker；`worker_*_before_result` 或 `worker_returned_without_result` 表示未完成状态判定；
-  本地校验类 `result` 没有出站。 `dispatch` 仅证明调用了传输，不等于已到达 Origin。
+  本地校验类 `result` 没有出站（含 `authority_service_unavailable`）。`dispatch` 仅证明调用了专用绑定，不等于已到达 Origin。
 - `probe: cached` 是复用的探测结果，没有再出站。 `probe_timeout` / `probe_transport_failed` 是超时/传输异常；
   `probe_not_found`、`probe_upstream_error` 或其它响应契约类失败只能证明收到了拒绝，不自动归因到 Origin。
   只有 `probe_verified` 表示真正读到了所要求的凭据 204 加协议头。

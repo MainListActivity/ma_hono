@@ -22,11 +22,29 @@ describe("ma-auth automatic release binding plan", () => {
     expect(got.kv_namespaces).toEqual(base.kv_namespaces);
     expect(got.r2_buckets).toEqual(base.r2_buckets);
     expect(got.vars).toEqual(base.vars);
+    expect(got.services).toEqual([{ binding: "WORKSPACE_SCOPE_RECEIPT_AUTHORITY", service: "surreal-ck-hono-edge" }]);
+    expect(got.compatibility_date).toBe(base.compatibility_date);
+    expect(got.compatibility_flags ?? []).not.toContain("global_fetch_strictly_public");
     expect(got.triggers).toBeUndefined();
     expect(got.secrets_store_secrets).toBeUndefined();
     expect(got.keep_vars).not.toBe(true);
     expect(base.d1_databases[0].database_id).toBe("replace-with-identity-d1-id");
     expect(base.d1_databases[1].database_id).toBe("replace-with-w5-receipts-d1-id");
+  });
+
+  it("rejects an absent, replaceable or broader authority target before upload", () => {
+    const raw = fixture();
+    const authority = { binding: "WORKSPACE_SCOPE_RECEIPT_AUTHORITY", service: "surreal-ck-hono-edge" };
+    for (const services of [
+      undefined, [], [authority, authority], [{ ...authority, service: "ma-auth" }],
+      [{ ...authority, entrypoint: "other" }], [{ ...authority, environment: "preview" }],
+    ]) {
+      expect(() => checkTemplate({ ...raw, services })).toThrow("unexpected_w5_authority_service");
+      expect(() => checkResolved({ ...renderDeployment(raw, input), services })).toThrow("unexpected_w5_authority_service");
+    }
+    expect(() => renderDeployment({
+      ...raw, vars: { WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: "synthetic-fixture-only" },
+    }, input)).toThrow("receipt_credentials_must_not_come_from_the_template");
   });
 
   it("refuses aliases, unknown resources, swapped placeholders, plain W5 keys, and written schedules", () => {

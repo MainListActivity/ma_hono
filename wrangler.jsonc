@@ -21,6 +21,13 @@
   // 路由拓扑（由脚本管理）：
   //   auth.{domain}/api/*  → 此 Worker（覆盖 Pages catch-all）
   //   o.{domain}/*         → 此 Worker（OIDC 协议专用子域名）
+  // Only W5 uses this private hop. Keep global fetch compatibility and other egress unchanged.
+  "services": [
+    {
+      "binding": "WORKSPACE_SCOPE_RECEIPT_AUTHORITY",
+      "service": "surreal-ck-hono-edge"
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
