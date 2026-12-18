@@ -46,16 +46,24 @@ export type WorkspaceScopeReceiptRuntime = {
   sweep?: () => Promise<number>;
 };
 
-type Fetcher = (input: URL, init: RequestInit) => Promise<Response>;
+type AuthorityService = { fetch(request: Request): Promise<Response> };
 type DedicatedD1 = D1Database;
-const fetchAuthority: Fetcher = (url, init) => fetch(url, init);
 type ProbeResult = { ready: boolean; category: W5ReadinessCategory };
 type ReadinessProbe = { fingerprint: string; startedAt: number; result: Promise<ProbeResult> };
 // Cache/coalesce only the empty GET and only within this isolate. The raw
 // credential is not the cache key. Actual receipt authorization never uses it.
-const readinessByTransport = new WeakMap<Fetcher, ReadinessProbe>();
+const readinessByTransport = new WeakMap<AuthorityService, ReadinessProbe>();
 
-async function checkOriginCredential(authorization: string, transport: Fetcher, trace?: W5ReadinessTrace): Promise<boolean> {
+function isAuthorityService(value: unknown): value is AuthorityService {
+  return typeof value === "object" && value !== null && "fetch" in value && typeof value.fetch === "function";
+}
+function authorityRequest(init: RequestInit): Request {
+  // Even through a service binding, the existing edge proxy sees and checks
+  // the same exact public host and path. No redirects or global-fetch fallback.
+  return new Request(authorityUrl, { ...init, redirect: "manual", cache: "no-store" });
+}
+
+async function checkOriginCredential(authorization: string, transport: AuthorityService, trace?: W5ReadinessTrace): Promise<boolean> {
   const fingerprint = await sha256Base64Url(authorization);
   const now = Date.now();
   const prior = readinessByTransport.get(transport);
@@ -66,14 +74,16 @@ async function checkOriginCredential(authorization: string, transport: Fetcher, 
   }
   const result = (async (): Promise<ProbeResult> => {
     let signal: AbortSignal | undefined;
+    let invoked = false;
     try {
       signal = AbortSignal.timeout(authorityProbeTimeoutMs);
-      const url = new URL(authorityUrl);
-      trace?.dispatched();
-      const reply = await transport(url, {
-        method: "GET", redirect: "manual", cache: "no-store", signal,
+      const request = authorityRequest({
+        method: "GET", signal,
         headers: { Authorization: authorization },
       });
+      trace?.dispatched();
+      invoked = true;
+      const reply = await transport.fetch(request);
       const ready = reply.status === 204 && !reply.redirected && !reply.headers.has("Location")
         && reply.headers.get(authorityProtocolHeader) === WORKSPACE_RECEIPT_PROTOCOL;
       if (ready) return { ready, category: "probe_verified" };
@@ -89,8 +99,8 @@ async function checkOriginCredential(authorization: string, transport: Fetcher, 
           : reply.status === 204 ? "probe_protocol_rejected" : "probe_status_rejected";
       return { ready, category };
     } catch {
-      return { ready: false, category: signal === undefined ? "probe_setup_failed"
-        : signal.aborted ? "probe_timeout" : "probe_transport_failed" };
+      return { ready: false, category: !invoked ? "probe_setup_failed"
+        : signal?.aborted ? "probe_timeout" : "probe_transport_failed" };
     }
   })();
   readinessByTransport.set(transport, { fingerprint, startedAt: now, result });
@@ -108,17 +118,17 @@ function chooseMode(value: unknown): ListenerMode {
 
 // Treat a readiness probe as binding/schema/registered client validation, not an issuance test.
 export function createWorkspaceScopeReceiptRuntime({
-  env, platformRoot, identityDb, clients, revocations, transport = fetchAuthority,
+  env, platformRoot, identityDb, clients, revocations,
 }: {
   env: Record<string, unknown>; platformRoot: string; identityDb: D1Database;
   clients: ClientRepository; revocations: Pick<AccessTokenRevocationRepository, "isRevoked">;
-  transport?: Fetcher;
 }): WorkspaceScopeReceiptRuntime {
   const mode = chooseMode(env.WORKSPACE_SCOPE_RECEIPT_MODE);
   const db = env.WORKSPACE_SCOPE_RECEIPT_DB;
   const secret = env.WORKSPACE_SCOPE_RECEIPT_KEK;
   const clientId = env.WORKSPACE_SCOPE_RECEIPT_CLIENT_ID;
   const originSecret = env.WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET;
+  const transport = env.WORKSPACE_SCOPE_RECEIPT_AUTHORITY;
   const dormant = (category: W5ReadinessCategory): WorkspaceScopeReceiptRuntime => ({
     mode, async status(_tenantId, trace) { trace?.finish(category); return false; }, options: () => null,
   });
@@ -131,6 +141,7 @@ export function createWorkspaceScopeReceiptRuntime({
   if (typeof originSecret !== "string") return dormant("authority_credential_missing");
   if (originSecret === secret || originSecret.length < 8 || originSecret.length > 1024
     || !/^[!-~]+$/u.test(originSecret)) return dormant("authority_credential_rejected");
+  if (!isAuthorityService(transport)) return dormant("authority_service_unavailable");
   const store = createD1WorkspaceScopeReceiptStore(db);
   const authorization = `Bearer ${originSecret}`;
   const linked = async (tenantId: string) => {
@@ -179,14 +190,14 @@ export function createWorkspaceScopeReceiptRuntime({
             if (!await linked(tenantId)) return null;
             // Do not rely on the readiness GET or its cache. Every real proof
             // has its own exact credential, operation and current checks.
-            const response = await transport(new URL(authorityUrl), {
-              method: "POST", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(2500),
+            const response = await transport.fetch(authorityRequest({
+              method: "POST", signal: AbortSignal.timeout(2500),
               headers: { Authorization: authorization, "Content-Type": "application/json", Accept: "application/json" },
               body: JSON.stringify({
                 operationId: wire.operation_id, subject: input.subject, database: input.db, role: input.access,
                 sourceDigest: await sha256Base64Url(wire.subject_token),
               }),
-            });
+            }));
             // A live rejection proves the local readiness snapshot is stale
             // (for example Origin rotated the credential without draining).
             if (response.status === 401) readinessByTransport.delete(transport);

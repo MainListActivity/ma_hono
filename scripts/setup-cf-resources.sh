@@ -242,8 +242,11 @@ jq -e --arg version "$version" '
 jq -ec --arg version "$version" --arg identity "$DATABASE_ID" --arg receipt "$RECEIPT_DB_ID" '
   select(.id == $version and (.resources.bindings | type) == "array") | .resources.bindings as $b
   | select([$b[] | select(.name == "DB" and .type == "d1") | .id] == [$identity]
-       and [$b[] | select(.name == "WORKSPACE_SCOPE_RECEIPT_DB" and .type == "d1") | .id] == [$receipt])
+       and [$b[] | select(.name == "WORKSPACE_SCOPE_RECEIPT_DB" and .type == "d1") | .id] == [$receipt]
+       and [$b[] | select(.name == "WORKSPACE_SCOPE_RECEIPT_AUTHORITY" and .type == "service") | .service]
+         == ["surreal-ck-hono-edge"])
   | {event:"w5_binding_readback",version:$version,traffic:100,independent_d1:true,
+    authority_service_verified:true,
     ordinary_kek_present:any($b[]; .name == "WORKSPACE_SCOPE_RECEIPT_KEK" and .type == "secret_text"),
     origin_hook_secret_present:any($b[]; .name == "WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET" and .type == "secret_text")}
 ' "$STATE/version"

@@ -11,7 +11,10 @@ const receipt = {
   binding: "WORKSPACE_SCOPE_RECEIPT_DB", database_name: "ma-auth-w5-receipts",
   database_id: "replace-with-w5-receipts-d1-id", migrations_dir: "workers/w5-scope-receipts/migrations",
 };
-const requiredBindingNames = ["WORKSPACE_SCOPE_RECEIPT_CLIENT_ID", "WORKSPACE_SCOPE_RECEIPT_KEK", "WORKSPACE_SCOPE_RECEIPT_MODE"];
+const requiredBindingNames = [
+  "WORKSPACE_SCOPE_RECEIPT_CLIENT_ID", "WORKSPACE_SCOPE_RECEIPT_KEK", "WORKSPACE_SCOPE_RECEIPT_MODE",
+  "WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET", "WORKSPACE_SCOPE_RECEIPT_AUTHORITY",
+];
 
 function check(ok, problem) {
   if (!ok) throw new Error(problem);
@@ -37,8 +40,16 @@ function d1Map(config) {
   return { identity: basic(identity), receipt: basic(receipt) };
 }
 
+function checkAuthorityService(config) {
+  const list = config?.services;
+  check(Array.isArray(list) && list.length === 1 && list[0] !== null && typeof list[0] === "object" &&
+    Object.keys(list[0]).length === 2 && list[0].binding === "WORKSPACE_SCOPE_RECEIPT_AUTHORITY" &&
+    list[0].service === "surreal-ck-hono-edge", "unexpected_w5_authority_service");
+}
+
 export function checkTemplate(config) {
   const db = d1Map(config);
+  checkAuthorityService(config);
   for (const [given, expected] of [[db.identity, identity], [db.receipt, receipt]]) {
     check(given.database_id === expected.database_id && given.migrations_dir === expected.migrations_dir,
       "unexpected_d1_placeholder_or_migration_path");
@@ -52,6 +63,7 @@ export function checkTemplate(config) {
 
 export function checkResolved(config) {
   const db = d1Map(config);
+  checkAuthorityService(config);
   check(uuid.test(db.identity.database_id) && uuid.test(db.receipt.database_id) &&
     db.identity.database_id.toLowerCase() !== db.receipt.database_id.toLowerCase(),
   "unresolved_or_aliased_d1_bindings");
