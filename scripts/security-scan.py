@@ -343,6 +343,37 @@ def public_finding(row: dict, fallback_commit: str) -> dict:
     return {"file": file_name[:500], "commit": commit[:80], "rule_id": str(row.get("RuleID") or "unknown")[:120]}
 
 
+# Exact, reviewed Git findings introduced by #107: the public D1 migration
+# phase is written once in the ZIP rule and twice in synthetic ZIP tests.
+# The commit/path/line/hash exception never scans elsewhere or matches a prefix.
+PUBLIC_DEPLOY_PHASE_GIT_COMMIT = "f0b7fc64d05960130f103ca9cf9e631ea8f55712"
+PUBLIC_DEPLOY_PHASE_GIT_LINES = {
+    ("scripts/security-scan.py", 374): "6f5960f075c4a1ddf5ece7a8503b2e9b247884872b4355f84b634986e46499dc",
+    ("scripts/security-scan.test.py", 195): "6cd95a5a4024b08b888fd0b21022ed4a9c6100f3f9611675328495b7327f5d3c",
+    ("scripts/security-scan.test.py", 251): "7e864cd492da5c9db13ea2badd70d840c36b912ab1b9776e619bc696e4e47412",
+}
+
+
+def approved_git_phase_literal(row: dict, root: Path) -> bool:
+    if row.get("RuleID") != "generic-api-key" or row.get("Commit") != PUBLIC_DEPLOY_PHASE_GIT_COMMIT:
+        return False
+    path, line = row.get("File"), row.get("StartLine")
+    if not isinstance(path, str) or type(line) is not int or row.get("EndLine") != line:
+        return False
+    expected = PUBLIC_DEPLOY_PHASE_GIT_LINES.get((path, line))
+    if expected is None:
+        return False
+    try:
+        obj = run_quiet(["git", "show", f"{PUBLIC_DEPLOY_PHASE_GIT_COMMIT}:{path}"],
+                        cwd=root, timeout=3)
+    except (ScanError, OSError):
+        return False
+    if obj.returncode != 0 or len(obj.stdout) > 1_048_576:
+        return False
+    lines = obj.stdout.split(b"\n")
+    return 0 < line <= len(lines) and hashlib.sha256(lines[line - 1]).hexdigest() == expected
+
+
 def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float) -> tuple[list[dict], dict]:
     head = git_output(root, "rev-parse", "HEAD")
     git_state = dict(state.get("git") or {})
@@ -360,7 +391,8 @@ def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float
     if count == 0:
         return [], {"head_sha": head, "commits": 0}
     rows = run_gitleaks(gitleaks, ["git", f"--log-opts={previous}..{head}", str(root)], work / "git-report.json", timeout=max(1, min(1800, int(deadline - time.monotonic()))))
-    findings = [public_finding(row, head) for row in rows if not suppress_finding(row)]
+    findings = [public_finding(row, head) for row in rows
+                if not suppress_finding(row) and not approved_git_phase_literal(row, root)]
     return findings, {"head_sha": head, "commits": count}
 
 
