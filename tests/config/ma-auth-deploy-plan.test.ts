@@ -1,0 +1,60 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  checkResolved, checkTemplate, guardBuild, parseJsonc, renderDeployment,
+} from "../../scripts/ma-auth-deploy-plan.mjs";
+
+const fixture = () => parseJsonc(readFileSync("wrangler.jsonc", "utf8"));
+const DB = "11111111-1111-4111-8111-111111111111";
+const W5 = "22222222-2222-4222-8222-222222222222";
+const input = { root: resolve("."), identityId: DB, receiptId: W5 };
+
+describe("ma-auth automatic release binding plan", () => {
+  it("only resolves the two exact references, keeps the existing bindings, and leaves the owner Cron and mode alone", () => {
+    const base = fixture();
+    const got = renderDeployment(base, input);
+    expect(got.d1_databases.map((entry: { binding: string; database_id: string }) =>
+      [entry.binding, entry.database_id])).toEqual([["DB", DB], ["WORKSPACE_SCOPE_RECEIPT_DB", W5]]);
+    expect(got.d1_databases.map((entry: { migrations_dir: string }) => entry.migrations_dir))
+      .toEqual([resolve("drizzle/migrations"), resolve("workers/w5-scope-receipts/migrations")]);
+    expect(got.kv_namespaces).toEqual(base.kv_namespaces);
+    expect(got.r2_buckets).toEqual(base.r2_buckets);
+    expect(got.vars).toEqual(base.vars);
+    expect(got.triggers).toBeUndefined();
+    expect(got.secrets_store_secrets).toBeUndefined();
+    expect(got.keep_vars).not.toBe(true);
+    expect(base.d1_databases[0].database_id).toBe("replace-with-identity-d1-id");
+    expect(base.d1_databases[1].database_id).toBe("replace-with-w5-receipts-d1-id");
+  });
+
+  it("refuses aliases, unknown resources, swapped placeholders, plain W5 keys, and written schedules", () => {
+    expect(() => renderDeployment(fixture(), { ...input, receiptId: DB })).toThrow("unresolved_or_aliased_d1_bindings");
+    expect(() => renderDeployment(fixture(), { ...input, receiptId: "bad" })).toThrow("unresolved_or_aliased_d1_bindings");
+    const raw = fixture();
+    [raw.d1_databases[0].database_id, raw.d1_databases[1].database_id] = [raw.d1_databases[1].database_id, raw.d1_databases[0].database_id];
+    expect(() => checkTemplate(raw)).toThrow("unexpected_d1_placeholder_or_migration_path");
+    const extra = fixture();
+    extra.d1_databases.push({ ...extra.d1_databases[0] });
+    expect(() => checkTemplate(extra)).toThrow("unexpected_worker_or_number_of_d1_bindings");
+    const resolved = renderDeployment(fixture(), input);
+    expect(() => checkResolved({ ...resolved, triggers: { crons: [] } })).toThrow("owner_cron");
+    expect(() => checkResolved({ ...resolved, vars: { WORKSPACE_SCOPE_RECEIPT_MODE: "enabled" } })).toThrow("override_receipt_credentials");
+  });
+
+  it("fails closed on the raw Cloudflare production/preview path even with a resolved config, but permits local development", () => {
+    const folder = mkdtempSync(join(tmpdir(), "w5-deploy-plan-test-"));
+    try {
+      const output = join(folder, "worker.json");
+      writeFileSync(output, JSON.stringify(renderDeployment(fixture(), input)));
+      expect(() => guardBuild({ WORKERS_CI: "1", MA_AUTH_BOUND_CONFIG: output })).toThrow("not_workers_builds");
+      expect(() => guardBuild({ WORKERS_CI_BUILD_UUID: "preview", MA_AUTH_LOCAL_DEV: "1" })).toThrow("not_workers_builds");
+      expect(() => guardBuild({ CI: "true", MA_AUTH_LOCAL_DEV: "1" })).toThrow("missing_verified");
+      expect(() => guardBuild({ MA_AUTH_LOCAL_DEV: "1" })).not.toThrow();
+      expect(() => guardBuild({ GITHUB_ACTIONS: "true", MA_AUTH_BOUND_CONFIG: output })).not.toThrow();
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});

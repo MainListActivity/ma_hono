@@ -10,7 +10,9 @@ trap 'rm -rf "$temp"' EXIT
 trap 'echo "email_outcomes_schema_readback status=failed" >&2' ERR
 
 d1() {
-  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json --command "$1"
+  local config_args=()
+  if [ -n "${MA_AUTH_BOUND_CONFIG:-}" ]; then config_args=(--config "$MA_AUTH_BOUND_CONFIG"); fi
+  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json "${config_args[@]}" --command "$1"
 }
 
 d1 "PRAGMA table_info(transactional_email_outcome)" > "$temp/columns"
