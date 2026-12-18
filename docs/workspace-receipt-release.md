@@ -34,7 +34,7 @@ W5 密封钥放在 **`WORKSPACE_SCOPE_RECEIPT_KEK`** 普通 Worker secret 中：
    ma-auth 普通 Worker secret `WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET`。不要带 `Bearer ` 前缀、换行或引号，不要输出、写入 Git 或命令参数。
    先读 `https://o.maplayer.top/t/ck/scope-receipt/status`：缺失或错误应是 `prepared/false`；
    等正确配对得到 `prepared/true`。就绪只验证真实 Origin 认证（无数据 GET，返回固定协议头的 204），
-   不是登录或签发证据。该 GET 每 Worker 实例合并并最多缓存 5 秒；真实 POST 始终重新鉴权和核对当前权限。
+   不是登录或签发证据。该 GET 每 Worker 实例合并并最多缓存 5 秒；真实 POST 始终重新鉴权和核对当前权限，收到 401 立即清掉实例中的就绪缓存。
    两种请求由代码固定在同一个 HTTPS 回查路径并拒绝跳转。普通登录和旧 `/scope` 不读该 secret。
 2. 只替换现有一条 Cron 为 `2,7,12,17,22,27,32,37,42,47,52,57 * * * *`。
    每天 19:17 UTC 仍执行原有维护。状态页要先显示 `prepared/true`，且等到连续两个真实

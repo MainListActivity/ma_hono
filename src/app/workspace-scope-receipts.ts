@@ -152,6 +152,9 @@ export function createWorkspaceScopeReceiptRuntime({
                 sourceDigest: await sha256Base64Url(wire.subject_token),
               }),
             });
+            // A live rejection proves the local readiness snapshot is stale
+            // (for example Origin rotated the credential without draining).
+            if (response.status === 401) readinessByTransport.delete(transport);
             if (response.status !== 200 || response.redirected || response.headers.has("Location")) {
               void response.body?.cancel().catch(() => {});
               return null;

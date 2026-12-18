@@ -238,9 +238,12 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       expect(transport.mock.calls.map(([url, init]) => [url.href, init.method]))
         .toEqual([[authority, "GET"], [authority, "POST"]]);
 
-      now.mockImplementation(() => start + 5_001);
+      // The live 401 proves the snapshot stale immediately, even before TTL.
       expect(await make().status("ck-test")).toBe(false);
       expect(transport).toHaveBeenCalledTimes(3);
+      now.mockImplementation(() => start + 5_001);
+      expect(await make().status("ck-test")).toBe(false);
+      expect(transport).toHaveBeenCalledTimes(4);
 
       // Changing the Worker secret bypasses a cached rejection; changing
       // request targets cannot, because both probe methods pin the URL.
@@ -248,7 +251,7 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
         ...config, env: { ...config.env, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: currentSecret },
       });
       expect(await changed.status("ck-test")).toBe(true);
-      expect(transport).toHaveBeenCalledTimes(4);
+      expect(transport).toHaveBeenCalledTimes(5);
     } finally { now.mockRestore(); await h.close(); }
   });
 
