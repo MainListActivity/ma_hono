@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
 import {
   createWorkspaceScopeReceiptRuntime, mountWorkspaceScopeReceiptRoutes, WORKSPACE_RECEIPT_PROTOCOL,
+  WORKSPACE_RECEIPT_RECOVERY_HEADER, WORKSPACE_RECEIPT_RECOVERY_MODE,
 } from "../../src/app/workspace-scope-receipts";
 import type { Client } from "../../src/domain/clients/types";
 import { importScopeReceiptSeal } from "../../src/domain/tokens/workspace-scope-receipt";
@@ -67,6 +68,7 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
     mountWorkspaceScopeReceiptRoutes(app, { oidcHost, issue, resolveTenant, record: () => {} });
     const status = await app.request(root + path + "/status");
     expect(status.headers.get("cache-control")).toBe("no-store");
+    expect(status.headers.get(WORKSPACE_RECEIPT_RECOVERY_HEADER)).toBe(WORKSPACE_RECEIPT_RECOVERY_MODE);
     expect(await status.json()).toEqual({ protocol: WORKSPACE_RECEIPT_PROTOCOL, mode: "off", bindingsReady: false });
     expect((await app.request(root + path, { method: "POST", headers, body: JSON.stringify(wire) })).status).toBe(404);
     expect((await app.request(root + "/t/else/scope-receipt/status")).status).toBe(404);
@@ -119,26 +121,32 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       });
       const app = new Hono();
       const outcomes: string[] = [];
+      let isRecovery = false;
+      let illegalMint = false;
       mountWorkspaceScopeReceiptRoutes(app, {
         runtime, oidcHost, resolveTenant: async () => "ck-test",
         record(outcome) { outcomes.push(outcome); },
         issue: async (_c, _request, options) => {
+          isRecovery = options.envelope.recoveryOnly === true;
           const revision = await options.readCurrentWorkspaceRevision({
             tenant: "ck-test", subject: "fixture-user", db: "ws_local", access: "participant",
           });
           if (revision !== "local-rev-2") return null;
           return {
             kind: "success", clientId: goodClient.clientId, mode: "workspace", tenantId: "ck-test", userId: "fixture-user",
-            receiptSource: "replayed", response: { access_token: "synthetic-result", scope: "openid", token_type: "Bearer", expires_in: 7 },
+            receiptSource: illegalMint ? "minted" : "replayed", response: { access_token: "synthetic-result", scope: "openid", token_type: "Bearer", expires_in: 7 },
           };
         },
       });
       const post = (data: unknown, h = headers) => app.request(root + path, { method: "POST", headers: h, body: JSON.stringify(data) });
       expect((await post({ ...wire, refresh_token: "unexpected" })).status).toBe(400);
+      expect((await post({ ...wire, recover_only: false })).status).toBe(400);
       expect((await post(wire, { ...headers, Authorization: "Bearer browser-token" })).status).toBe(401);
       expect(transport).not.toHaveBeenCalled();
-      const good = await post(wire);
+      const good = await post({ ...wire, recover_only: true });
       expect(good.status).toBe(200);
+      expect(isRecovery).toBe(true);
+      expect(good.headers.get(WORKSPACE_RECEIPT_RECOVERY_HEADER)).toBe(WORKSPACE_RECEIPT_RECOVERY_MODE);
       expect(good.headers.get("x-workspace-scope-receipt-protocol")).toBe(WORKSPACE_RECEIPT_PROTOCOL);
       expect(good.headers.get("cache-control")).toBe("no-store");
       expect(await good.json()).not.toHaveProperty("refresh_token");
@@ -153,6 +161,10 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       reply = new Response(null, { status: 302, headers: { Location: "https://else.example.test/" } });
       expect((await post(wire)).status).toBe(400);
       expect(transport).toHaveBeenCalledTimes(2); // no follow-up request on redirection
+      reply = Response.json({ protocol: WORKSPACE_RECEIPT_PROTOCOL, revision: "local-rev-2" });
+      illegalMint = true;
+      expect((await post({ ...wire, recover_only: true })).status).toBe(503);
+      expect(outcomes).toEqual(["replayed", "rejected", "rejected"]);
     } finally { await h.close(); }
   });
 

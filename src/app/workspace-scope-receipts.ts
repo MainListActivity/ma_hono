@@ -10,6 +10,8 @@ import { importScopeReceiptSeal } from "../domain/tokens/workspace-scope-receipt
 import { sha256Base64Url } from "../lib/hash";
 
 export const WORKSPACE_RECEIPT_PROTOCOL = "workspace-scope-receipt/v1";
+export const WORKSPACE_RECEIPT_RECOVERY_HEADER = "x-workspace-scope-receipt-recovery";
+export const WORKSPACE_RECEIPT_RECOVERY_MODE = "primary-read-only/v1";
 const tenantSlug = "ck";
 const statusPath = `/t/${tenantSlug}/scope-receipt/status`;
 const issuePath = `/t/${tenantSlug}/scope-receipt`;
@@ -27,6 +29,7 @@ const body = z.strictObject({
   }),
   operation_id: z.string().regex(/^[1-9]\d{12}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
   proof: z.string().regex(/^[a-zA-Z0-9_-]{43}$/u),
+  recover_only: z.literal(true).optional(),
 }).refine(({ claims }) => claims.RL[0] === (claims.ac === "admin" ? "Owner" : "Editor"));
 
 type ListenerMode = "off" | "prepared" | "enabled";
@@ -125,7 +128,8 @@ export function createWorkspaceScopeReceiptRuntime({
       return {
         expectedClientId: clientId, store, revocations,
         resolveSeal: async () => await (ready ??= store.ready()) ? resolveSeal() : null,
-        envelope: { operationId: wire.operation_id, proof: wire.proof },
+        envelope: { operationId: wire.operation_id, proof: wire.proof,
+          ...(wire.recover_only === true ? { recoveryOnly: true } : {}) },
         async readCurrentWorkspaceRevision(input) {
           // Trusted linked metadata is re-read. A supplied URL, role or revision
           // from an HTTP caller cannot substitute for a current Origin proof.
@@ -172,6 +176,7 @@ export function mountWorkspaceScopeReceiptRoutes(
   app.get(statusPath, async c => {
     if (!belongs(c)) return c.notFound();
     header(c);
+    c.header(WORKSPACE_RECEIPT_RECOVERY_HEADER, WORKSPACE_RECEIPT_RECOVERY_MODE);
     const mode = runtime?.mode ?? "off";
     const tenant = mode === "off" ? null : await resolveTenant(c.req.url).catch(() => null);
     const bindingsReady = runtime !== undefined && tenant !== null && await runtime.status(tenant);
@@ -207,10 +212,13 @@ export function mountWorkspaceScopeReceiptRoutes(
         if (status === 401) c.header("WWW-Authenticate", 'Basic realm="scope-receipt", error="invalid_client"');
         return c.json({ error: result?.error ?? "invalid_grant" }, status);
       }
-      if (result.receiptSource !== "minted" && result.receiptSource !== "replayed") {
+      if ((result.receiptSource !== "minted" && result.receiptSource !== "replayed")
+          || (parsed.data.recover_only === true && result.receiptSource !== "replayed")) {
+        record("rejected", 503);
         return c.json({ error: "temporarily_unavailable" }, 503);
       }
       c.header("X-Workspace-Scope-Receipt-Protocol", WORKSPACE_RECEIPT_PROTOCOL);
+      c.header(WORKSPACE_RECEIPT_RECOVERY_HEADER, WORKSPACE_RECEIPT_RECOVERY_MODE);
       record(result.receiptSource, 200);
       return c.json(result.response, 200);
     } catch {
