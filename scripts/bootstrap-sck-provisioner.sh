@@ -42,7 +42,9 @@ cleanup() { TOKEN=""; }
 trap cleanup EXIT
 
 d1() {
-  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json --command "$1"
+  local config_args=()
+  if [ -n "${MA_AUTH_BOUND_CONFIG:-}" ]; then config_args=(--config "$MA_AUTH_BOUND_CONFIG"); fi
+  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json "${config_args[@]}" --command "$1"
 }
 
 if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then

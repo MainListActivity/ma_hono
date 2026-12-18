@@ -137,12 +137,8 @@ Client → POST /t/{tenant}/token
 
 ## Wrangler Deployment
 
-```bash
-# Dry run
-pnpm exec wrangler deploy --dry-run
-
-# Deploy
-pnpm exec wrangler deploy
-```
-
-Make sure `wrangler.jsonc` has your D1 database ID, R2 bucket, and `USER_SESSIONS_KV` binding configured.
+Local development: `pnpm dev` (uses local bindings). Production ma-auth is
+published by the existing GitHub Actions deployment. Do not deploy the raw
+`wrangler.jsonc` template: the release resolves the existing identity D1 and
+the independent W5 receipt D1 before uploading. See
+[W5 release and owner-operated switches](docs/workspace-receipt-release.md).

@@ -1,6 +1,7 @@
 {
   "name": "ma-auth",
   "main": "src/index.ts",
+  "build": { "command": "node scripts/ma-auth-deploy-plan.mjs" },
   "compatibility_date": "2026-03-21",
   // Workers Cache 只看响应 Cache-Control；应用级默认 no-store，仅租户公开元数据显式短时缓存。
   "cache": { "enabled": true },
@@ -24,8 +25,14 @@
     {
       "binding": "DB",
       "database_name": "ma-hono",
-      "database_id": "621dbcf7-ddcc-4099-8df2-3ec076830857",
+      "database_id": "replace-with-identity-d1-id",
       "migrations_dir": "drizzle/migrations"
+    },
+    {
+      "binding": "WORKSPACE_SCOPE_RECEIPT_DB",
+      "database_name": "ma-auth-w5-receipts",
+      "database_id": "replace-with-w5-receipts-d1-id",
+      "migrations_dir": "workers/w5-scope-receipts/migrations"
     }
   ],
   "kv_namespaces": [

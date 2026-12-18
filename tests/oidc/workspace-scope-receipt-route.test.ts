@@ -52,11 +52,11 @@ async function localDb() {
   }
 }
 
-function envFor(mode: string, db: D1Database, get = async () => seedHex()) {
+function envFor(mode: string, db: D1Database, key = seedHex()) {
   return {
     WORKSPACE_SCOPE_RECEIPT_MODE: mode, WORKSPACE_SCOPE_RECEIPT_DB: db,
     WORKSPACE_SCOPE_RECEIPT_CLIENT_ID: goodClient.clientId,
-    WORKSPACE_SCOPE_RECEIPT_KEK: { get },
+    WORKSPACE_SCOPE_RECEIPT_KEK: key,
   };
 }
 
@@ -78,14 +78,14 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
     expect(resolveTenant).not.toHaveBeenCalled();
   });
 
-  it("requires the dedicated D1 and a valid independent reference; prepared can check but cannot mint", async () => {
+  it("requires the dedicated D1 and a valid ordinary Worker secret; prepared can check but cannot mint", async () => {
     const h = await localDb();
     try {
       const clients = new MemoryClientRepository([goodClient]);
       const revocations = { isRevoked: async () => false };
       const config = { platformRoot: "example.test", identityDb: h.identityDb, clients, revocations };
       const key = seedHex();
-      const healthy = envFor("prepared", h.db, async () => key);
+      const healthy = envFor("prepared", h.db, key);
       const runtime = createWorkspaceScopeReceiptRuntime({ ...config, env: healthy });
       const app = new Hono();
       const issue = vi.fn(async () => null);
@@ -95,9 +95,10 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       expect(issue).not.toHaveBeenCalled();
 
       for (const env of [
-        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: key }, // no versioned plaintext secret_text binding
-        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: { get: async () => "bad" } },
-        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: { get: async () => { throw new Error("removed fixture secret"); } } },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: undefined },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: "g".repeat(64) },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: key + "\n" },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: { get: async () => key } },
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_DB: h.identityDb },
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_MODE: "accidental" },
       ]) {

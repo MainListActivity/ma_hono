@@ -44,13 +44,9 @@ export type WorkspaceScopeReceiptRuntime = {
 
 type Fetcher = (input: URL, init: RequestInit) => Promise<Response>;
 type DedicatedD1 = D1Database;
-type SecretReference = { get(): Promise<unknown> };
 
 function isDedicatedD1(value: unknown): value is DedicatedD1 {
   return typeof value === "object" && value !== null && "withSession" in value && typeof value.withSession === "function";
-}
-function isSecretReference(value: unknown): value is SecretReference {
-  return typeof value === "object" && value !== null && "get" in value && typeof value.get === "function";
 }
 function chooseMode(value: unknown): ListenerMode {
   return value === "prepared" || value === "enabled" ? value : "off";
@@ -68,7 +64,7 @@ export function createWorkspaceScopeReceiptRuntime({
   const db = env.WORKSPACE_SCOPE_RECEIPT_DB;
   const secret = env.WORKSPACE_SCOPE_RECEIPT_KEK;
   const clientId = env.WORKSPACE_SCOPE_RECEIPT_CLIENT_ID;
-  if (mode === "off" || db === identityDb || !isDedicatedD1(db) || !isSecretReference(secret)
+  if (mode === "off" || db === identityDb || !isDedicatedD1(db) || typeof secret !== "string" || !/^[a-fA-F0-9]{64}$/u.test(secret)
     || typeof clientId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(clientId)) {
     return { mode, status: async () => false, options: () => null };
   }
@@ -85,9 +81,9 @@ export function createWorkspaceScopeReceiptRuntime({
       || typeof header !== "string" || header.length > 1024 || !/^Bearer [^\s]+$/u.test(header)) return null;
     return { auth: header, url: new URL(authorityHook, expectedOrigin) };
   };
-  // Unlike secret_text, this mandatory binding is a Secrets Store reference;
-  // no mutable value or old key is cached in the Worker.
-  const resolveSeal = async () => importScopeReceiptSeal(await secret.get());
+  // Cloudflare injects the independent Worker secret into this version.
+  // Do not fetch a value from D1, or try a previous version's key.
+  const resolveSeal = () => importScopeReceiptSeal(secret);
 
   async function checkedConfiguration(tenantId?: string) {
     if (!tenantId) return false;
