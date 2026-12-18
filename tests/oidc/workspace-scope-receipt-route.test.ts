@@ -15,17 +15,21 @@ const require = createRequire(import.meta.url);
 const requireWrangler = createRequire(require.resolve("wrangler/package.json"));
 const { Miniflare, convertV4MiniflareOptions } = requireWrangler("miniflare");
 const schema = new URL("../../workers/w5-scope-receipts/migrations/0001_init.sql", import.meta.url);
-const oidcHost = "o.example.test";
+const oidcHost = "o.maplayer.top";
 const root = `https://${oidcHost}`;
 const path = "/t/ck/scope-receipt";
+const authority = "https://l.maplayer.top/api/internal/idp/workspace-receipt-authority";
+const originSecret = "fixture-origin-proof-only";
+const accepted = () => new Response(null, {
+  status: 204, headers: { "X-Workspace-Scope-Receipt-Protocol": WORKSPACE_RECEIPT_PROTOCOL },
+});
 const goodClient: Client = {
   id: "w5-test-id", tenantId: "ck-test", clientId: "fixture-product", clientName: "Local Fixture",
   applicationType: "web", grantTypes: ["authorization_code"], redirectUris: ["https://l.example.test/callback"],
   responseTypes: ["code"], tokenEndpointAuthMethod: "client_secret_basic",
   clientSecretHash: "synthetic-client-hash", trustLevel: "first_party_trusted", consentPolicy: "skip",
   clientProfile: "spa", accessTokenAudience: "https://l.example.test",
-  claimHookUrl: "https://l.example.test/api/internal/idp/default-scope",
-  claimHookAuthHeaderName: "Authorization", claimHookAuthHeaderValue: "Bearer fixture-hook-only",
+  claimHookUrl: null, claimHookAuthHeaderName: null, claimHookAuthHeaderValue: null,
 };
 const wire = {
   subject_token: "local-synthetic-access-token", claims: { db: "ws_local", ac: "participant", RL: ["Editor"] },
@@ -57,6 +61,7 @@ function envFor(mode: string, db: D1Database, key = seedHex()) {
     WORKSPACE_SCOPE_RECEIPT_MODE: mode, WORKSPACE_SCOPE_RECEIPT_DB: db,
     WORKSPACE_SCOPE_RECEIPT_CLIENT_ID: goodClient.clientId,
     WORKSPACE_SCOPE_RECEIPT_KEK: key,
+    WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: originSecret,
   };
 }
 
@@ -78,12 +83,13 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
     expect(resolveTenant).not.toHaveBeenCalled();
   });
 
-  it("requires the dedicated D1 and a valid ordinary Worker secret; prepared can check but cannot mint", async () => {
+  it("requires dedicated D1, a seal and the separate Origin credential; prepared can check but cannot mint", async () => {
     const h = await localDb();
     try {
       const clients = new MemoryClientRepository([goodClient]);
       const revocations = { isRevoked: async () => false };
-      const config = { platformRoot: "example.test", identityDb: h.identityDb, clients, revocations };
+      const transport = vi.fn(async (_url: URL, _init: RequestInit) => accepted());
+      const config = { platformRoot: "maplayer.top", identityDb: h.identityDb, clients, revocations, transport };
       const key = seedHex();
       const healthy = envFor("prepared", h.db, key);
       const runtime = createWorkspaceScopeReceiptRuntime({ ...config, env: healthy });
@@ -93,6 +99,14 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       expect(await (await app.request(root + path + "/status")).json()).toMatchObject({ mode: "prepared", bindingsReady: true });
       expect((await app.request(root + path, { method: "POST", headers, body: JSON.stringify(wire) })).status).toBe(404);
       expect(issue).not.toHaveBeenCalled();
+      expect(transport).toHaveBeenCalledTimes(1);
+      const [url, init] = transport.mock.calls[0]!;
+      expect(url.href).toBe(authority);
+      expect(init.method).toBe("GET");
+      expect(init.redirect).toBe("manual");
+      expect(init.cache).toBe("no-store");
+      expect(init.body).toBeUndefined();
+      expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${originSecret}`);
 
       for (const env of [
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: undefined },
@@ -101,11 +115,21 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_KEK: { get: async () => key } },
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_DB: h.identityDb },
         { ...healthy, WORKSPACE_SCOPE_RECEIPT_MODE: "accidental" },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: undefined },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: originSecret + "\n" },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: "short" },
+        { ...healthy, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: key },
       ]) {
         expect(await createWorkspaceScopeReceiptRuntime({ ...config, env }).status("ck-test")).toBe(false);
       }
-      const wrongUrlClient = new MemoryClientRepository([{ ...goodClient, claimHookUrl: "https://l.example.test.invalid/api/internal/idp/default-scope" }]);
-      expect(await createWorkspaceScopeReceiptRuntime({ ...config, clients: wrongUrlClient, env: healthy }).status("ck-test")).toBe(false);
+      const registeredHook = new MemoryClientRepository([{ ...goodClient,
+        claimHookUrl: "https://else.example.test/authority", claimHookAuthHeaderName: "Authorization",
+        claimHookAuthHeaderValue: "Bearer unsolicited-fixture",
+      }]);
+      expect(await createWorkspaceScopeReceiptRuntime({ ...config, clients: registeredHook, env: healthy }).status("ck-test")).toBe(false);
+      expect(await createWorkspaceScopeReceiptRuntime({ ...config, platformRoot: "else.example.test", env: healthy }).status("ck-test")).toBe(false);
+      expect(await runtime.status("other-tenant")).toBe(false);
+      expect(transport).toHaveBeenCalledTimes(1);
       await h.db.prepare("CREATE TABLE tenants (x INT)").run();
       expect(await runtime.status("ck-test")).toBe(false);
     } finally { await h.close(); }
@@ -117,7 +141,7 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       let reply = Response.json({ protocol: WORKSPACE_RECEIPT_PROTOCOL, revision: "local-rev-2" });
       const transport = vi.fn(async (_url: URL, _init: RequestInit) => reply.clone());
       const runtime = createWorkspaceScopeReceiptRuntime({
-        env: envFor("enabled", h.db), platformRoot: "example.test", identityDb: h.identityDb,
+        env: envFor("enabled", h.db), platformRoot: "maplayer.top", identityDb: h.identityDb,
         clients: new MemoryClientRepository([goodClient]), revocations: { isRevoked: async () => false }, transport,
       });
       const app = new Hono();
@@ -153,8 +177,9 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       expect(await good.json()).not.toHaveProperty("refresh_token");
       expect(outcomes).toEqual(["replayed"]);
       const [url, init] = transport.mock.calls[0]!;
-      expect(url.toString()).toBe("https://l.example.test/api/internal/idp/workspace-receipt-authority");
+      expect(url.toString()).toBe(authority);
       expect(init.redirect).toBe("manual");
+      expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${originSecret}`);
       expect(JSON.parse(String(init.body))).toEqual({
         operationId: wire.operation_id, subject: "fixture-user", database: "ws_local", role: "participant",
         sourceDigest: await sha256Base64Url(wire.subject_token),
@@ -166,6 +191,89 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
       illegalMint = true;
       expect((await post({ ...wire, recover_only: true })).status).toBe(503);
       expect(outcomes).toEqual(["replayed", "rejected", "rejected"]);
+    } finally { await h.close(); }
+  });
+
+  it("coalesces authenticated status probes, expires cached readiness and never relies on it for POST", async () => {
+    const h = await localDb();
+    const now = vi.spyOn(Date, "now");
+    const start = Date.now();
+    now.mockImplementation(() => start);
+    try {
+      let currentSecret = originSecret;
+      const transport = vi.fn(async (_url: URL, init: RequestInit) => {
+        if (new Headers(init.headers).get("Authorization") !== `Bearer ${currentSecret}`) {
+          return new Response(null, { status: 401 });
+        }
+        return init.method === "GET" ? accepted() : Response.json({
+          protocol: WORKSPACE_RECEIPT_PROTOCOL, revision: "fixture-revision",
+        });
+      });
+      const config = {
+        env: envFor("enabled", h.db), platformRoot: "maplayer.top", identityDb: h.identityDb,
+        clients: new MemoryClientRepository([goodClient]), revocations: { isRevoked: async () => false }, transport,
+      };
+      const make = () => createWorkspaceScopeReceiptRuntime(config);
+      expect(await Promise.all([make().status("ck-test"), make().status("ck-test"), make().status("ck-test")]))
+        .toEqual([true, true, true]);
+      expect(transport).toHaveBeenCalledTimes(1);
+      currentSecret = "rotated-fixture-origin-proof";
+      expect(await make().status("ck-test")).toBe(true); // Last known probe, not current permission.
+      const app = new Hono();
+      let signed = 0;
+      mountWorkspaceScopeReceiptRoutes(app, {
+        runtime: make(), oidcHost, resolveTenant: async () => "ck-test", record: () => {},
+        async issue(_context, _request, options) {
+          const revision = await options.readCurrentWorkspaceRevision({
+            tenant: "ck-test", subject: "fixture-user", db: "ws_local", access: "participant",
+          });
+          if (revision !== null) signed++;
+          return null;
+        },
+      });
+      expect((await app.request(root + path, {
+        method: "POST", headers, body: JSON.stringify({ ...wire, recover_only: true }),
+      })).status).toBe(400);
+      expect(signed).toBe(0);
+      expect(transport.mock.calls.map(([url, init]) => [url.href, init.method]))
+        .toEqual([[authority, "GET"], [authority, "POST"]]);
+
+      now.mockImplementation(() => start + 5_001);
+      expect(await make().status("ck-test")).toBe(false);
+      expect(transport).toHaveBeenCalledTimes(3);
+
+      // Changing the Worker secret bypasses a cached rejection; changing
+      // request targets cannot, because both probe methods pin the URL.
+      const changed = createWorkspaceScopeReceiptRuntime({
+        ...config, env: { ...config.env, WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET: currentSecret },
+      });
+      expect(await changed.status("ck-test")).toBe(true);
+      expect(transport).toHaveBeenCalledTimes(4);
+    } finally { now.mockRestore(); await h.close(); }
+  });
+
+  it("treats wrong credential, redirects, generic health or network failure as not ready", async () => {
+    const h = await localDb();
+    try {
+      for (const reply of [
+        new Response(null, { status: 401 }), new Response(null, { status: 204 }),
+        Response.json({ ready: true }),
+        new Response(null, { status: 302, headers: { Location: "https://else.example.test" } }),
+        new Error("synthetic timeout"),
+      ]) {
+        const transport = vi.fn(async (_url: URL, _init: RequestInit) => {
+          if (reply instanceof Error) throw reply;
+          return reply;
+        });
+        const r = createWorkspaceScopeReceiptRuntime({
+          env: envFor("prepared", h.db), platformRoot: "maplayer.top", identityDb: h.identityDb,
+          clients: new MemoryClientRepository([goodClient]), revocations: { isRevoked: async () => false }, transport,
+        });
+        expect(await r.status("ck-test")).toBe(false);
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(transport.mock.calls[0]![0].href).toBe(authority);
+        expect(transport.mock.calls[0]![1].redirect).toBe("manual");
+      }
     } finally { await h.close(); }
   });
 

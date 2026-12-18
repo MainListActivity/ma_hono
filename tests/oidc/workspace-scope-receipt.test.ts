@@ -90,7 +90,7 @@ async function localD1(persist?: string, initialize = true, worker?: {
   }
 }
 
-async function fixture() {
+async function fixture(clientPatch: Partial<Client> = {}) {
   const users: User[] = ["one", "two"].map(id => ({
     id, tenantId, email: `${id}@example.test`, emailVerified: true, username: null, displayName: id,
     status: "active", kind: "human", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
@@ -102,6 +102,7 @@ async function fixture() {
     responseTypes: ["code"], tokenEndpointAuthMethod: "client_secret_basic",
     clientSecretHash: await sha256Base64Url(clientSecret),
     trustLevel: "first_party_trusted", consentPolicy: "skip", clientProfile: "spa", accessTokenAudience: audience,
+    ...clientPatch,
   };
   const revoked = new Set<string>();
   let secret: string | null = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
@@ -174,6 +175,42 @@ async function count(db: D1Database): Promise<number> {
 }
 
 describe("dormant workspace scope receipts on real local D1, with genuine synthetic signing", () => {
+  it("an unauthorized reverse check cannot reserve or sign, but the legacy scope request still works", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture();
+      const source = await f.original();
+      f.setRevision(null); // Origin 401 or loss of live authority; both fail closed.
+      expect(verdict(await f.call(h.store, envelope(), source))).toEqual({
+        kind: "error", status: 400, error: "invalid_grant",
+      });
+      expect(f.mintCount()).toBe(0);
+      expect(await count(h.db)).toBe(0);
+      const legacy = success(await f.legacy(source));
+      expect(decodeJwt(legacy.response.access_token)).toMatchObject(claims);
+      expect(f.mintCount()).toBe(1);
+      expect(await count(h.db)).toBe(0);
+    } finally { await h.close(); }
+  });
+
+  it("a configured legacy hook is never a W5 authority, yet still does not change the ordinary scope endpoint", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture({
+        claimHookUrl: "https://else.example.test/fixture",
+        claimHookAuthHeaderName: "Authorization", claimHookAuthHeaderValue: "Bearer local-only",
+      });
+      const source = await f.original();
+      expect(verdict(await f.call(h.store, envelope(), source))).toEqual({
+        kind: "error", status: 401, error: "invalid_client",
+      });
+      expect(f.mintCount()).toBe(0);
+      expect(await count(h.db)).toBe(0);
+      expect(decodeJwt(success(await f.legacy(source)).response.access_token)).toMatchObject(claims);
+      expect(f.mintCount()).toBe(1);
+    } finally { await h.close(); }
+  });
+
   it("Origin replay goes to primary read only: missing and incomplete receipt don't claim or sign", async () => {
     const h = await localD1();
     const finish = latch(), started = latch();

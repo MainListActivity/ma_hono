@@ -25,11 +25,17 @@ W5 密封钥放在 **`WORKSPACE_SCOPE_RECEIPT_KEK`** 普通 Worker secret 中：
 等待现有 GitHub 部署和 Worker 版本上传结束再操作。确保当前活动的是一个
 100% 的已核验版本，不存在晚于它的预览/未部署版本。
 [`wrangler secret put`](https://developers.cloudflare.com/workers/configuration/secrets/)
-会创建并立即部署 Worker 版本；不要在发布或演练窗口混用。代码不会读回普通 secret 的值。
-仓库不声明三项变量，所以普通发版继承现有 Worker secrets；缺配置时默认 off，绝不自动启用。
+会创建并立即部署 Worker 版本；不要在发布或演练窗口混用。发布回执只报告绑定存在，不打印普通 secret 的值。
+仓库不声明这些变量，普通发版继承现有 Worker secrets；未配置模式默认 off，凭据不符时即使已有模式也不开放写重发。
 
-1. 关闭状态设置断言好的独立密封钥，并设置已存在的 ck confidential 客户端 ID；
-   打开准备状态只设置 `WORKSPACE_SCOPE_RECEIPT_MODE=prepared`。客户端仍走原来的认证和受信核权。
+1. 两边代码都已发布、没有在途生产或预览上传时，保持 `WORKSPACE_SCOPE_RECEIPT_MODE=prepared`。
+   首次配置需要独立密封钥和已有 ck first-party confidential 客户端 ID。不修改客户端 claim hook。
+   将 Origin 当前 `IDP_HOOK_SECRET` 的**原值**通过 stdin 或已授权的 Cloudflare API 直接设置到
+   ma-auth 普通 Worker secret `WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET`。不要带 `Bearer ` 前缀、换行或引号，不要输出、写入 Git 或命令参数。
+   先读 `https://o.maplayer.top/t/ck/scope-receipt/status`：缺失或错误应是 `prepared/false`；
+   等正确配对得到 `prepared/true`。就绪只验证真实 Origin 认证（无数据 GET，返回固定协议头的 204），
+   不是登录或签发证据。该 GET 每 Worker 实例合并并最多缓存 5 秒；真实 POST 始终重新鉴权和核对当前权限。
+   两种请求由代码固定在同一个 HTTPS 回查路径并拒绝跳转。普通登录和旧 `/scope` 不读该 secret。
 2. 只替换现有一条 Cron 为 `2,7,12,17,22,27,32,37,42,47,52,57 * * * *`。
    每天 19:17 UTC 仍执行原有维护。状态页要先显示 `prepared/true`，且等到连续两个真实
    五分钟清扫回执（`result=ok`）。没有票据或工作区重发，不把空表当签发证据。

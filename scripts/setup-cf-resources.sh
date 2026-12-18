@@ -244,7 +244,8 @@ jq -ec --arg version "$version" --arg identity "$DATABASE_ID" --arg receipt "$RE
   | select([$b[] | select(.name == "DB" and .type == "d1") | .id] == [$identity]
        and [$b[] | select(.name == "WORKSPACE_SCOPE_RECEIPT_DB" and .type == "d1") | .id] == [$receipt])
   | {event:"w5_binding_readback",version:$version,traffic:100,independent_d1:true,
-    ordinary_kek_present:any($b[]; .name == "WORKSPACE_SCOPE_RECEIPT_KEK" and .type == "secret_text")}
+    ordinary_kek_present:any($b[]; .name == "WORKSPACE_SCOPE_RECEIPT_KEK" and .type == "secret_text"),
+    origin_hook_secret_present:any($b[]; .name == "WORKSPACE_SCOPE_RECEIPT_ORIGIN_HOOK_SECRET" and .type == "secret_text")}
 ' "$STATE/version"
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   snapshot_cron cron_after "$STATE/cron-after"
