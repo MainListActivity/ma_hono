@@ -35,7 +35,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Recheck pinned gitleaks archive matching
+          fetch-depth: 0
+      - name: Recheck pinned gitleaks archive and Git matching
         run: |
           set -euo pipefail
           curl -sfSL --max-time 120 -o "${RUNNER_TEMP}/gitleaks.tgz" \

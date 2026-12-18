@@ -270,6 +270,44 @@ class SecurityScanTest(unittest.TestCase):
                     self.assertEqual(len(remaining), expected, [row["file"] for row in remaining])
                     self.assertIn("input.zip!deploy/7_other.txt", {item["file"] for item in remaining})
 
+
+    def test_exact_reviewed_source_uses_immutable_blob_and_line_digest(self):
+        key = next(iter(MODULE.PUBLIC_DEPLOY_PHASE_GIT_LINES))
+        path, line = key
+        source = b"fixed deployment metadata"
+        digest = hashlib.sha256(source).hexdigest()
+        good = {"RuleID": "generic-api-key", "Commit": MODULE.PUBLIC_DEPLOY_PHASE_GIT_COMMIT,
+                "File": path, "StartLine": line, "EndLine": line}
+        lines = [b"other"] * (line - 1) + [source]
+        fixture_blob = b"\n".join(lines)
+        with mock.patch.dict(MODULE.PUBLIC_DEPLOY_PHASE_GIT_LINES, {key: digest}, clear=True):
+            for amendment in ({"File": "wrong.py"}, {"Commit": "other"}, {"RuleID": "another"},
+                              {"StartLine": line - 1}, {"EndLine": line + 1}):
+                with mock.patch.object(MODULE, "run_quiet", side_effect=AssertionError("not a candidate")):
+                    self.assertFalse(MODULE.approved_git_phase_literal({**good, **amendment}, HERE))
+            with mock.patch.object(MODULE, "run_quiet", return_value=mock.Mock(returncode=0, stdout=fixture_blob)) as read:
+                self.assertTrue(MODULE.approved_git_phase_literal(good, HERE))
+                self.assertEqual(read.call_args.args[0],
+                                 ["git", "show", f"{MODULE.PUBLIC_DEPLOY_PHASE_GIT_COMMIT}:{path}"])
+            with mock.patch.object(MODULE, "run_quiet", return_value=mock.Mock(returncode=0, stdout=fixture_blob + b" extra")):
+                self.assertFalse(MODULE.approved_git_phase_literal(good, HERE))
+            with mock.patch.object(MODULE, "run_quiet", return_value=mock.Mock(returncode=2, stdout=b"")):
+                self.assertFalse(MODULE.approved_git_phase_literal(good, HERE))
+
+    @unittest.skipUnless(os.environ.get("GITLEAKS_BIN"), "pinned gitleaks is installed by CI")
+    def test_pinned_gitleaks_historical_git_findings_match_only_three_reviewed_lines(self):
+        root = HERE.parent
+        commit = MODULE.PUBLIC_DEPLOY_PHASE_GIT_COMMIT
+        with tempfile.TemporaryDirectory() as temp:
+            rows = MODULE.run_gitleaks(
+                os.environ["GITLEAKS_BIN"], ["git", f"--log-opts={commit}^..{commit}", str(root)],
+                Path(temp) / "report.json", timeout=60,
+            )
+        actual = [row for row in rows if not MODULE.suppress_finding(row)]
+        self.assertEqual(len(actual), 3)
+        self.assertEqual({(r["File"], r["StartLine"]) for r in actual}, set(MODULE.PUBLIC_DEPLOY_PHASE_GIT_LINES))
+        self.assertTrue(all(MODULE.approved_git_phase_literal(row, root) for row in actual))
+
     def test_uuid_secret_without_public_identifier_context_is_not_suppressed(self):
         row = {"Match": "api_key=uuid", "Sec" + "ret": "123e4567-e89b-12d3-a456-426614174000"}
         self.assertFalse(MODULE.suppress_finding(row))
