@@ -364,13 +364,73 @@ def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float
     return findings, {"head_sha": head, "commits": count}
 
 
-def scan_zip(gitleaks: str, zip_path: Path, fallback_commit: str, work: Path, deadline: float) -> list[dict]:
+
+# Gitleaks' generic rule interpreted the public deploy phase enum as a key.
+# Only the complete, fixed log line in the trusted Deploy production job's
+# two archive views qualifies; future variants and unrecognized shapes report.
+DEPLOY_RUN_LOG_MEMBER = re.compile(r"(?:^|/)input\.zip!(0_deploy\.txt|deploy/4_Deploy\.txt)\Z")
+PUBLIC_W5_D1_PHASE = re.compile(
+    rb"20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z "
+    rb"ma_auth_deploy stage=w5_d1_migrate status=applied\r?"
+)
+DEPLOY_LOG_MEMBER_LIMIT = 1_048_576
+
+
+def finite_deploy_log_allowlist(archive: Path, rows: list[dict]) -> set[int]:
+    candidates: dict[str, list[tuple[int, int]]] = {}
+    for index, row in enumerate(rows):
+        if row.get("RuleID") != "generic-api-key":
+            continue
+        member = DEPLOY_RUN_LOG_MEMBER.search(str(row.get("File") or ""))
+        line = row.get("StartLine")
+        if not member or type(line) is not int or line < 1 or row.get("EndLine") != line:
+            continue
+        candidates.setdefault(member[1], []).append((index, line))
+    if not candidates:
+        return set()
+
+    suppressed: set[int] = set()
+    try:
+        with zipfile.ZipFile(archive) as zipped:
+            for member, matches in candidates.items():
+                entries = [entry for entry in zipped.infolist() if entry.filename == member]
+                if len(entries) != 1 or entries[0].file_size > DEPLOY_LOG_MEMBER_LIMIT:
+                    continue
+                with zipped.open(entries[0]) as obj:
+                    data = obj.read(DEPLOY_LOG_MEMBER_LIMIT + 1)
+                if len(data) > DEPLOY_LOG_MEMBER_LIMIT:
+                    continue
+                lines = data.split(b"\n")
+                for index, line in matches:
+                    if line <= len(lines) and PUBLIC_W5_D1_PHASE.fullmatch(lines[line - 1]):
+                        suppressed.add(index)
+    except (OSError, EOFError, RuntimeError, NotImplementedError, zipfile.BadZipFile):
+        # Inconclusive archive evidence keeps all findings; no raw data logged.
+        return set()
+    return suppressed
+
+
+def is_main_deploy_log(run: dict, repo: str) -> bool:
+    return (
+        run.get("path") == ".github/workflows/deploy.yml"
+        and run.get("head_branch") == "main"
+        and run.get("event") in {"push", "workflow_dispatch"}
+        and (run.get("head_repository") or {}).get("full_name") == repo
+    )
+
+
+def scan_zip(
+    gitleaks: str, zip_path: Path, fallback_commit: str, work: Path, deadline: float, *,
+    main_deploy_log: bool = False,
+) -> list[dict]:
     scan_dir = work / "scan-input"
     scan_dir.mkdir()
     stable = scan_dir / "input.zip"
     shutil.move(str(zip_path), stable)
     rows = run_gitleaks(gitleaks, ["dir", "--max-archive-depth", "3", str(scan_dir)], work / "dir-report.json", timeout=max(1, min(1800, int(deadline - time.monotonic()))))
-    return [public_finding(row, fallback_commit) for row in rows if not suppress_finding(row)]
+    benign = finite_deploy_log_allowlist(stable, rows) if main_deploy_log else set()
+    return [public_finding(row, fallback_commit) for index, row in enumerate(rows)
+            if index not in benign and not suppress_finding(row)]
 
 
 def list_new_runs(token: str, repo: str, cursor_id: int) -> list[dict]:
@@ -469,7 +529,10 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
         zip_path = item_tmp / "runlogs.zip"
         try:
             download_zip(token, f"{API}/repos/{repo}/actions/runs/{rid}/logs", zip_path)
-            found = scan_zip(gitleaks, zip_path, str(run.get("head_sha") or "unknown"), item_tmp, deadline)
+            found = scan_zip(
+                gitleaks, zip_path, str(run.get("head_sha") or "unknown"), item_tmp, deadline,
+                main_deploy_log=is_main_deploy_log(run, repo),
+            )
             findings.extend(found)
             retries.discard(rid)
             scanned_max = max(scanned_max, rid)
