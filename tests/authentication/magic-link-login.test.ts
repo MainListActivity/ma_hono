@@ -728,7 +728,7 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
   const issuer = "https://idp.example.test/t/ck";
   const requestHost = "https://auth.example.test";
 
-  async function fixture(over: { marker?: string | null; authMethod?: LoginChallenge["authMethod"]; wrongHost?: boolean; mfa?: boolean } = {}) {
+  async function fixture(over: { marker?: string | null; authMethod?: LoginChallenge["authMethod"]; wrongHost?: boolean; mfa?: boolean; noBinding?: boolean } = {}) {
     let redeemed = 0;
     const ck = new MemoryTenantRepository([{
       id: ckId, slug: "ck", displayName: "CK fixture", status: "active",
@@ -775,7 +775,7 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
           createdByPrincipal: "fixture_provisioner", testOrigin: over.marker === undefined ? "test-kit" : over.marker }],
       }),
       testUserDisableEmailPattern: "qa-[a-z0-9-]+@qa[.]maplayer[.]top",
-      testKitLoginRedeemer: async ({ token, loginChallenge }) => {
+      testKitLoginRedeemer: over.noBinding ? undefined : async ({ token, loginChallenge }) => {
         redeemed += 1;
         return token === rawToken && loginChallenge === rawChallenge
           ? { subject, expiresAt: new Date(Date.now() + 60_000).toISOString() }
@@ -829,13 +829,21 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
     expect(h.redeemed()).toBe(1);
   });
 
+  it("unconfigured private binding is unavailable even with a valid challenge", async () => {
+    const h = await fixture({ noBinding: true });
+    const page = await h.app.request(requestHost + "/login/ck/test-kit-link/readiness?login_challenge=" + rawChallenge);
+    expect(page.status).toBe(404);
+    expect((await submit(h.app)).status).toBe(404);
+    expect(h.redeemed()).toBe(0);
+  });
+
   it("redeems at the fixed first-party authority, never follows redirects or retries a failed reply", async () => {
     let calls = 0;
-    const sendFixture: typeof fetch = async (input, init) => {
+    const sendFixture = async (request: Request) => {
       calls += 1;
-      const url = new URL(String(input));
+      const url = new URL(request.url);
       expect(url.origin === "https://l.example.test" && url.pathname === "/api/test-kit/login/redeem" && !url.search).toBe(true);
-      expect(init?.method === "POST" && init.redirect === "error" && init.cache === "no-store").toBe(true);
+      expect(request.method === "POST" && request.redirect === "error" && request.cache === "no-store").toBe(true);
       return new Response(null, { status: 503 });
     };
     const redeem = createTestKitLoginRedeemer("example.test", sendFixture);

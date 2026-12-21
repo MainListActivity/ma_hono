@@ -228,8 +228,13 @@ const runtime = {
         },
       });
     }
+    // The test endpoint never falls back to a public HTTP hop or the W5 binding.
+    const testKitAuthority = env.TEST_KIT_LOGIN_AUTHORITY as Fetcher | undefined;
+    const testKitLoginRedeemer = testKitAuthority && typeof testKitAuthority.fetch === "function"
+      ? createTestKitLoginRedeemer(platformConfig.rootDomain, (req) => testKitAuthority.fetch(req))
+      : undefined;
     const app = receiptApp ?? createApp({
-      testKitLoginRedeemer: createTestKitLoginRedeemer(platformConfig.rootDomain),
+      testKitLoginRedeemer,
       transactionalEmail,
       unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>

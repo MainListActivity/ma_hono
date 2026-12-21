@@ -3796,6 +3796,19 @@ export const createApp = (options: AppOptions) => {
   app.post("/login/:tenant/password", handlePasswordLogin);
   app.post("/login/:tenant/magic-link/request", handleMagicLinkRequest);
   app.post("/login/:tenant/magic-link/consume", handleMagicLinkConsume);
+  // No identity data or credential is returned. Origin can check the current ck
+  // challenge before it creates a ticket; unwired IdP deployments are not ready.
+  app.get("/login/:tenant/test-kit-link/readiness", async (context) => {
+    context.header("Cache-Control", "no-store");
+    context.header("Referrer-Policy", "no-referrer");
+    if (!options.testKitLoginRedeemer || new URL(context.req.url).origin !== testKitLoginPage().origin) return context.notFound();
+    const issuer = await resolveLoginIssuerContext(context);
+    const raw = context.req.query("login_challenge");
+    if (!issuer || typeof raw !== "string" || !/^[A-Za-z0-9_-]{16,256}$/.test(raw)) return context.notFound();
+    const challenge = await loginChallengeLookupRepository.findByTokenHash(await sha256Base64Url(raw));
+    if (!isTestKitLoginChallenge(challenge, issuer, new Date())) return context.notFound();
+    return context.json({ available: true });
+  });
   app.post("/login/:tenant/test-kit-link/consume", bodyLimit({ maxSize: 2048 }), handleTestKitLoginConsume);
   app.post("/passkey/:tenant/enroll/start", handlePasskeyEnrollStart);
   app.post("/passkey/:tenant/enroll/finish", handlePasskeyEnrollFinish);
