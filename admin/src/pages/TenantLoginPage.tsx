@@ -4,6 +4,7 @@ import {
   type ChallengeInfo,
   requestPasswordReset,
   consumeMagicLink,
+  consumeTestKitLink,
   finishPasskeyEnrollment,
   finishPasskeyLogin,
   getChallengeInfo,
@@ -845,6 +846,49 @@ export default function TenantLoginPage({ tenantSlug, searchParams }: {
     loginChallenge: string;
     hasTotpFallback: boolean;
   } | null>(null);
+  const [testKitToken, setTestKitToken] = useState(() => {
+    if (tenantSlug !== "ck" || typeof window === "undefined") return null;
+    const token = new URLSearchParams(window.location.hash.slice(1)).get("test-kit-login");
+    return token && /^[0-9a-f]{64}$/.test(token) ? token : null;
+  });
+  const [testKitLinkFailed, setTestKitLinkFailed] = useState(false);
+  const [testKitLinkBusy, setTestKitLinkBusy] = useState(false);
+  const testKitStarted = useRef(false);
+  useEffect(() => {
+    if (testKitToken && window.location.hash) {
+      history.replaceState(history.state, "", window.location.pathname + window.location.search);
+    }
+  }, [testKitToken]);
+
+  async function confirmTestKitLogin() {
+    if (!testKitToken || !loginChallenge || testKitStarted.current) return;
+    testKitStarted.current = true;
+    setTestKitLinkBusy(true);
+    try {
+      const response = await consumeTestKitLink(loginChallenge, testKitToken);
+      const result = await response.json().catch(() => null) as {
+        redirect_uri?: string; login_challenge?: string; mfa_state?: MfaState; has_totp_fallback?: boolean;
+      } | null;
+      if (!response.ok || !result) throw new Error("test_kit_link_failed");
+      if (result.mfa_state && result.login_challenge) {
+        setMfaContext({
+          mfaState: result.mfa_state,
+          loginChallenge: result.login_challenge,
+          hasTotpFallback: result.has_totp_fallback === true
+        });
+        return;
+      }
+      if (!result.redirect_uri) throw new Error("test_kit_link_failed");
+      window.location.assign(result.redirect_uri);
+    } catch {
+      // Do not replay a credential whose consumption outcome is unknown.
+      setTestKitLinkFailed(true);
+    } finally {
+      setTestKitToken(null);
+      setTestKitLinkBusy(false);
+    }
+  }
+
   // Redirect target held back while the user decides whether to add a passkey.
   const [passkeyOfferRedirect, setPasskeyOfferRedirect] = useState<string | null>(null);
 
@@ -898,7 +942,8 @@ export default function TenantLoginPage({ tenantSlug, searchParams }: {
   }, [copy, info]);
 
   // 持久化静态壳同步：就地改文本（不换节点，保住 LCP），仅在标准登录视图显示静态头
-  const standardSignInView = !loadError && !magicLinkToken && passkeyOfferRedirect === null && mfaContext === null;
+  const standardSignInView = !loadError && !magicLinkToken && !testKitToken && !testKitLinkFailed
+    && passkeyOfferRedirect === null && mfaContext === null;
   useEffect(() => {
     const header = document.getElementById("static-header");
     if (header) header.style.display = standardSignInView ? "" : "none";
@@ -938,6 +983,18 @@ export default function TenantLoginPage({ tenantSlug, searchParams }: {
           </div>
         ) : !info ? (
           <div style={{ margin: "auto 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>{copy.loading}</div>
+        ) : testKitToken || testKitLinkFailed ? (
+          <div style={{ margin: "auto 0", textAlign: "center" }}>
+            {testKitLinkFailed ? (
+              <p role="alert" style={{ color: "var(--accent-orange)" }}>
+                {language === "en" ? "This test sign-in link couldn't be used. Request a new link." : "此测试登录链接无法使用，请重新签发。"}
+              </p>
+            ) : (
+              <button type="button" disabled={testKitLinkBusy} onClick={() => { void confirmTestKitLogin(); }}>
+                {language === "en" ? "Sign in to the test account" : "登录测试账号"}
+              </button>
+            )}
+          </div>
         ) : magicLinkToken ? (
           <div style={{ margin: "auto 0" }}>
             <MagicLinkConsuming tenantSlug={tenantSlug!} token={magicLinkToken} />

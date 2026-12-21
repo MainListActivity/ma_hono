@@ -8,6 +8,7 @@ import { readOwnerPolicy } from "./domain/tokens/owner-policy";
 import { Hono } from "hono";
 import { browserAuthorizationRedirect } from "./app/browser-authorization-redirect";
 import { createApp } from "./app/app";
+import { createTestKitLoginRedeemer } from "./app/test-kit-login-redeemer";
 import { createSetupApp } from "./app/setup-app";
 import { createRuntimeRepositories } from "./adapters/db/drizzle/runtime";
 import { readRuntimeConfig } from "./config/env";
@@ -228,6 +229,7 @@ const runtime = {
       });
     }
     const app = receiptApp ?? createApp({
+      testKitLoginRedeemer: createTestKitLoginRedeemer(platformConfig.rootDomain),
       transactionalEmail,
       unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>

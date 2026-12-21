@@ -11,6 +11,7 @@ import { MemoryEmailSender } from "../../src/adapters/messaging/memory-email-sen
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
 import { createApp } from "../../src/app/app";
+import { createTestKitLoginRedeemer } from "../../src/app/test-kit-login-redeemer";
 import type { AuthenticationLoginChallengeRepository } from "../../src/domain/authentication/login-challenge-repository";
 import type { LoginChallengeRepository } from "../../src/domain/authorization/repository";
 import type { LoginChallenge } from "../../src/domain/authorization/types";
@@ -715,5 +716,106 @@ describe("magic link fail-closed without email delivery", () => {
     // 响应体绝不含 token 或其片段
     expect(rawBody).not.toContain(token);
     expect(JSON.parse(rawBody)).toEqual({ delivered: true });
+  });
+});
+
+describe("test-kit first factor preserves ck login challenge boundaries", () => {
+  const ckId = "tenant_ck_fixture";
+  const rawChallenge = "fixture_active_ck_challenge";
+  const subject = "883e9d93-31dc-4578-8be0-cf833041fa31";
+  const rawToken = "a".repeat(64);
+  const issuer = "https://idp.example.test/t/ck";
+  const requestHost = "https://auth.example.test";
+
+  async function fixture(over: { marker?: string | null; authMethod?: LoginChallenge["authMethod"]; wrongHost?: boolean } = {}) {
+    let redeemed = 0;
+    const ck = new MemoryTenantRepository([{
+      id: ckId, slug: "ck", displayName: "CK fixture", status: "active",
+      issuers: [{ id: "issuer_ck_fixture", issuerType: "platform_path", issuerUrl: issuer, domain: null,
+        isPrimary: true, verificationStatus: "verified" }],
+    }]);
+    const redirectUri = over.wrongHost ? "https://outside.example.test/callback" : "https://l.example.test/callback";
+    const challenge = {
+      ...await buildChallenge({ token: rawChallenge }), tenantId: ckId, issuer, redirectUri,
+      clientId: "fixture_ck_client", authMethod: over.authMethod, resource: null,
+    };
+    const challengeRepository = new TestLoginChallengeRepository([challenge]);
+    const now = new Date().toISOString();
+    const app = createApp({
+      authDomain: "auth.example.test", oidcHost: "idp.example.test",
+      adminBootstrapPasswordHash: "", adminWhitelist: [], managementApiToken: "",
+      tenantRepository: ck,
+      browserSessionRepository: new MemoryUserSessionRepository(),
+      authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
+      clientRepository: new MemoryClientRepository([{
+        ...clients[0]!, id: "ck_fixture_client_row", tenantId: ckId, clientId: challenge.clientId,
+        redirectUris: [redirectUri],
+      }]),
+      loginChallengeRepository: challengeRepository,
+      loginChallengeLookupRepository: challengeRepository,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32),
+      userRepository: new MemoryUserRepository({
+        users: [{ id: subject, tenantId: ckId, email: "qa-fixture@qa.maplayer.top", emailVerified: true,
+          displayName: "Fixture", username: null, kind: "human", status: "active", createdAt: now, updatedAt: now,
+          createdByPrincipal: "fixture_provisioner", testOrigin: over.marker === undefined ? "test-kit" : over.marker }],
+      }),
+      testUserDisableEmailPattern: "qa-[a-z0-9-]+@qa[.]maplayer[.]top",
+      testKitLoginRedeemer: async ({ token, loginChallenge }) => {
+        redeemed += 1;
+        return token === rawToken && loginChallenge === rawChallenge
+          ? { subject, expiresAt: new Date(Date.now() + 60_000).toISOString() }
+          : null;
+      },
+    });
+    return { app, redeemed: () => redeemed };
+  }
+
+  function submit(app: Awaited<ReturnType<typeof fixture>>["app"], challenge = rawChallenge) {
+    return app.request(requestHost + "/login/ck/test-kit-link/consume", {
+      method: "POST",
+      body: new URLSearchParams({ login_challenge: challenge, token: rawToken }),
+    });
+  }
+
+  it("requires the standard active challenge, then completes normal user session and OIDC redirect", async () => {
+    const h = await fixture();
+    expect((await submit(h.app, "different_fixture_challenge")).status).toBe(400);
+    expect(h.redeemed()).toBe(0);
+    const login = await submit(h.app);
+    expect(login.status).toBe(200);
+    expect(login.headers.has("set-cookie")).toBe(true);
+    const result = await login.json() as { redirect_uri?: string };
+    expect(typeof result.redirect_uri === "string" &&
+      new URL(result.redirect_uri).origin === "https://l.example.test").toBe(true);
+    expect((await submit(h.app)).status).toBe(400);
+    expect(h.redeemed()).toBe(1);
+  });
+
+  it("no redemption for an unrelated client redirect or passkey-only challenge; no session for a non-test user", async () => {
+    for (const testCase of [{ wrongHost: true }, { authMethod: "passkey" as const }]) {
+      const h = await fixture(testCase);
+      expect((await submit(h.app)).status).toBe(400);
+      expect(h.redeemed()).toBe(0);
+    }
+    const ordinary = await fixture({ marker: null });
+    const denied = await submit(ordinary.app);
+    expect(denied.status).toBe(400);
+    expect(denied.headers.has("set-cookie")).toBe(false);
+  });
+
+  it("redeems at the fixed first-party authority, never follows redirects or retries a failed reply", async () => {
+    let calls = 0;
+    const sendFixture: typeof fetch = async (input, init) => {
+      calls += 1;
+      const url = new URL(String(input));
+      expect(url.origin === "https://l.example.test" && url.pathname === "/api/test-kit/login/redeem" && !url.search).toBe(true);
+      expect(init?.method === "POST" && init.redirect === "error" && init.cache === "no-store").toBe(true);
+      return new Response(null, { status: 503 });
+    };
+    const redeem = createTestKitLoginRedeemer("example.test", sendFixture);
+    expect(await redeem({ token: rawToken, loginChallenge: rawChallenge })).toBeNull();
+    expect(calls).toBe(1);
   });
 });

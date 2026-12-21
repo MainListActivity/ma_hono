@@ -458,6 +458,15 @@ export const requestMagicLink = async (
   return "failed";
 };
 
+export const consumeTestKitLink = async (loginChallenge: string, token: string) => {
+  return fetch(BASE_URL + "/login/ck/test-kit-link/consume", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ login_challenge: loginChallenge, token })
+  });
+};
+
 export const consumeMagicLink = async (
   tenantSlug: string,
   token: string

@@ -6,6 +6,7 @@ import {
 } from "./transactional-email";
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { checkAuthLimit, recordAuthLimit } from "../lib/auth-availability";
 import { getCookie } from "hono/cookie";
 import { routePath } from "hono/route";
@@ -47,6 +48,9 @@ import {
 } from "../adapters/auth/webauthn/webauthn-service";
 import { generateTotpSecret, verifyTotpCode } from "../domain/mfa/totp-service";
 import type { MagicLinkRepository } from "../domain/authentication/magic-link-repository";
+import { isLoginChallengeActive } from "../domain/authentication/login-challenge";
+import type { TestKitLoginRedeemer } from "./test-kit-login-redeemer";
+import type { LoginChallenge } from "../domain/authorization/types";
 import type { PasskeyRepository } from "../domain/authentication/passkey-repository";
 import type { TotpRepository } from "../domain/mfa/totp-repository";
 import type { MfaPasskeyChallengeRepository } from "../domain/mfa/mfa-passkey-challenge-repository";
@@ -517,6 +521,8 @@ export interface AppOptions {
   loginChallengeLookupRepository?: AuthenticationLoginChallengeRepository;
   loginChallengeRepository?: LoginChallengeRepository;
   magicLinkRepository?: MagicLinkRepository;
+  /** Narrow QA-only first factor, deliberately separate from ordinary magic links. */
+  testKitLoginRedeemer?: TestKitLoginRedeemer;
   /** 邮件投递适配层。缺省 = 无邮件通道：magic_link fail-closed（请求拒绝、配置校验拒绝启用）。 */
   emailSender?: EmailSender;
   transactionalEmail?: TransactionalEmailOptions;
@@ -2130,6 +2136,17 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: result.reason }, 400);
     }
 
+    return finishLinkLogin(context, issuerContext, loginChallengeToken, result);
+  };
+
+  // Shared first-factor completion: retain the existing challenge, MFA, browser
+  // session, client/redirect validation and OAuth consent/PKCE path.
+  const finishLinkLogin = async (
+    context: Context,
+    issuerContext: import("../domain/tenants/types").ResolvedIssuerContext,
+    loginChallengeToken: string,
+    result: { challenge: LoginChallenge; user: User }
+  ) => {
     const mfaCheckMl = await mfaCheckAfterFirstFactor({
       authMethod: "magic_link",
       challenge: result.challenge,
@@ -2294,6 +2311,73 @@ export const createApp = (options: AppOptions) => {
     }
 
     return context.json({ redirect_uri: redirectUrl.toString() }, 200);
+  };
+
+  const testKitLoginPage = () => new URL("/login/ck", "https://" + authDomain);
+
+  const isTestKitLoginChallenge = (
+    challenge: LoginChallenge | null,
+    issuerContext: import("../domain/tenants/types").ResolvedIssuerContext,
+    now: Date
+  ): challenge is LoginChallenge => {
+    if (challenge === null || !isLoginChallengeActive(challenge, now)
+      || issuerContext.tenant.slug !== "ck" || issuerContext.tenant.status !== "active"
+      || challenge.tenantId !== issuerContext.tenant.id || challenge.issuer !== issuerContext.issuer
+      || challenge.authenticatedUserId
+      || (challenge.authMethod != null && challenge.authMethod !== "magic_link")
+      || challenge.resource != null || challenge.codeChallengeMethod !== "S256") return false;
+    try {
+      const redirect = new URL(challenge.redirectUri);
+      return authDomain.startsWith("auth.") && redirect.origin === "https://l." + authDomain.slice(5)
+        && !redirect.username && !redirect.password && !redirect.hash;
+    } catch {
+      return false;
+    }
+  };
+
+  const testKitLoginEmailRule = async (): Promise<RegExp | null> => {
+    const configured = typeof options.testUserDisableEmailPattern === "function"
+      ? await options.testUserDisableEmailPattern().catch(() => null)
+      : options.testUserDisableEmailPattern;
+    if (!configured) return null;
+    try { return new RegExp("^(?:" + configured + ")$", "i"); } catch { return null; }
+  };
+
+  const eligibleTestKitLoginUser = (user: User | null, rule: RegExp | null, now: Date): user is User =>
+    user !== null && user.status === "active" && user.kind === "human" && user.emailVerified
+    && user.testOrigin === "test-kit" && typeof user.createdByPrincipal === "string" && user.createdByPrincipal.length > 0
+    && user.email.split("@").pop()?.toLowerCase() === "qa.maplayer.top"
+    && rule !== null && rule.test(user.email)
+    && (user.expiresAt == null || Date.parse(user.expiresAt) > now.getTime());
+
+  const handleTestKitLoginConsume = async (context: Context) => {
+    context.header("Cache-Control", "no-store");
+    context.header("Referrer-Policy", "no-referrer");
+    const redeem = options.testKitLoginRedeemer;
+    const signerPage = testKitLoginPage();
+    if (!redeem || new URL(context.req.url).origin !== signerPage.origin) return context.notFound();
+    const issuerContext = await resolveLoginIssuerContext(context);
+    if (issuerContext === null || issuerContext.tenant.slug !== "ck") return context.notFound();
+    const failed = () => context.json({ error: "invalid_or_expired_token" }, 400);
+    const input = await context.req.formData().catch(() => null);
+    const rawChallenge = input?.get("login_challenge");
+    const rawToken = input?.get("token");
+    if (typeof rawChallenge !== "string" || !/^[A-Za-z0-9_-]{16,256}$/.test(rawChallenge)
+      || typeof rawToken !== "string" || !/^[0-9a-f]{64}$/.test(rawToken)) return failed();
+    const now = new Date();
+    const challengeHash = await sha256Base64Url(rawChallenge);
+    const challenge = await loginChallengeLookupRepository.findByTokenHash(challengeHash);
+    if (!isTestKitLoginChallenge(challenge, issuerContext, now)) return failed();
+    const rule = await testKitLoginEmailRule();
+    if (!rule) return failed();
+    // Origin is the sole authority for creator, protected fixtures, fixture expiry
+    // and atomic consumption. It returns no credentials or identity claims except
+    // the already-authorized subject. An unavailable redemption fails closed.
+    const claimed = await redeem({ token: rawToken, loginChallenge: rawChallenge }).catch(() => null);
+    if (claimed === null || Date.parse(claimed.expiresAt) <= Date.now()) return failed();
+    const user = await userRepository.findUserById(issuerContext.tenant.id, claimed.subject);
+    if (!eligibleTestKitLoginUser(user, rule, new Date())) return failed();
+    return finishLinkLogin(context, issuerContext, rawChallenge, { challenge, user });
   };
 
   const handlePasskeyEnrollStart = async (context: Context) => {
@@ -3712,6 +3796,7 @@ export const createApp = (options: AppOptions) => {
   app.post("/login/:tenant/password", handlePasswordLogin);
   app.post("/login/:tenant/magic-link/request", handleMagicLinkRequest);
   app.post("/login/:tenant/magic-link/consume", handleMagicLinkConsume);
+  app.post("/login/:tenant/test-kit-link/consume", bodyLimit({ maxSize: 2048 }), handleTestKitLoginConsume);
   app.post("/passkey/:tenant/enroll/start", handlePasskeyEnrollStart);
   app.post("/passkey/:tenant/enroll/finish", handlePasskeyEnrollFinish);
   app.post("/login/:tenant/passkey/start", handlePasskeyLoginStart);
