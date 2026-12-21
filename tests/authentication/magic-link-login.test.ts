@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
+import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
 import { MemoryUserSessionRepository } from "../../src/adapters/db/memory/memory-user-session-repository";
@@ -727,7 +728,7 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
   const issuer = "https://idp.example.test/t/ck";
   const requestHost = "https://auth.example.test";
 
-  async function fixture(over: { marker?: string | null; authMethod?: LoginChallenge["authMethod"]; wrongHost?: boolean } = {}) {
+  async function fixture(over: { marker?: string | null; authMethod?: LoginChallenge["authMethod"]; wrongHost?: boolean; mfa?: boolean } = {}) {
     let redeemed = 0;
     const ck = new MemoryTenantRepository([{
       id: ckId, slug: "ck", displayName: "CK fixture", status: "active",
@@ -740,6 +741,17 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
       clientId: "fixture_ck_client", authMethod: over.authMethod, resource: null,
     };
     const challengeRepository = new TestLoginChallengeRepository([challenge]);
+    const clientPolicies = new MemoryClientAuthMethodPolicyRepository();
+    if (over.mfa) {
+      await clientPolicies.create({
+        clientId: "ck_fixture_client_row", tenantId: ckId,
+        password: { enabled: true, allowRegistration: false },
+        emailMagicLink: { enabled: false, allowRegistration: false },
+        passkey: { enabled: true, allowRegistration: false },
+        google: { enabled: false }, apple: { enabled: false },
+        facebook: { enabled: false }, wechat: { enabled: false }, mfaRequired: true,
+      });
+    }
     const now = new Date().toISOString();
     const app = createApp({
       authDomain: "auth.example.test", oidcHost: "idp.example.test",
@@ -753,6 +765,7 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
       }]),
       loginChallengeRepository: challengeRepository,
       loginChallengeLookupRepository: challengeRepository,
+      clientAuthMethodPolicyRepository: clientPolicies,
       totpRepository: new MemoryTotpRepository(),
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
       totpEncryptionKey: new Uint8Array(32),
@@ -803,6 +816,17 @@ describe("test-kit first factor preserves ck login challenge boundaries", () => 
     const denied = await submit(ordinary.app);
     expect(denied.status).toBe(400);
     expect(denied.headers.has("set-cookie")).toBe(false);
+  });
+
+  it("test proof is only a first factor when the existing client requires MFA", async () => {
+    const h = await fixture({ mfa: true });
+    const response = await submit(h.app);
+    expect(response.status).toBe(200);
+    expect(response.headers.has("set-cookie")).toBe(false);
+    const body = await response.json() as { mfa_state?: string; redirect_uri?: string };
+    expect(body.mfa_state).toBe("pending_enrollment");
+    expect(body.redirect_uri).toBeUndefined();
+    expect(h.redeemed()).toBe(1);
   });
 
   it("redeems at the fixed first-party authority, never follows redirects or retries a failed reply", async () => {
