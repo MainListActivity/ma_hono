@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { D1KeyRotationStore } from "./key-rotation-store";
 import { createKeyRotation } from "../../../domain/keys/rotation";
@@ -533,6 +533,12 @@ class D1ClientRepository implements ClientRepository {
       .limit(1);
 
     return row === undefined ? null : this.rowToClient(row);
+  }
+
+  async hasOtherAccessTokenAudience(audience: string, clientId: string): Promise<boolean> {
+    const [row] = await this.db.select({ id: oidcClients.id }).from(oidcClients)
+      .where(and(eq(oidcClients.accessTokenAudience, audience), ne(oidcClients.clientId, clientId))).limit(1);
+    return row !== undefined;
   }
 
   async findDbClientByTenantId(tenantId: string): Promise<Client | null> {

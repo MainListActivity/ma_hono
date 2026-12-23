@@ -39,6 +39,10 @@ export class MemoryClientRepository implements ClientRepository {
     return [...this.clients];
   }
 
+  async hasOtherAccessTokenAudience(audience: string, clientId: string): Promise<boolean> {
+    return this.clients.some(client => client.accessTokenAudience === audience && client.clientId !== clientId);
+  }
+
   async listByTenantId(tenantId: string): Promise<Client[]> {
     return this.clients.filter((client) => client.tenantId === tenantId);
   }

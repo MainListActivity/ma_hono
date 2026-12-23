@@ -1773,6 +1773,114 @@ describe("/token", () => {
   });
 });
 
+
+describe("self-host installation audience compatibility", () => {
+  it("issues standard tokens to stored profiles, retains legacy and hosted claims, and refuses another installation", async () => {
+    const { material, signer } = await createSigner();
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    const origin = "https://idp.example.test";
+    const slug = (part: string) => "byoc-" + part.repeat(40);
+    const installation = (part: string) => "byoc-i1-" + part.repeat(48);
+    const installationAudience = (key: string) => "urn:surreal-ck:installation:" + key;
+    const specs = [
+      { tenant: "ck", application: "https://hosted.example.test", audience: "surreal-ck" },
+      { tenant: slug("a"), application: "https://legacy.example.test", audience: "https://legacy.example.test" },
+      { tenant: installation("b"), application: "https://one.example.test", audience: installationAudience(installation("b")) },
+      { tenant: installation("c"), application: "https://two.example.test", audience: installationAudience(installation("c")) }
+    ].map(spec => ({
+      ...spec, issuer: origin + "/t/" + spec.tenant, callback: spec.application + "/auth/callback",
+      clientId: spec.tenant + "-web", userId: spec.tenant + "-admin",
+    }));
+    const secret = "test-only-client-credential";
+    const secretHash = await sha256Base64Url(secret);
+    const fixtures = new MemoryTenantRepository(specs.map(spec => ({
+      id: spec.tenant, slug: spec.tenant, displayName: spec.tenant, status: "active",
+      issuers: [{
+        id: "issuer-" + spec.tenant, issuerType: "platform_path", issuerUrl: spec.issuer,
+        domain: null, isPrimary: true, verificationStatus: "verified"
+      }]
+    })));
+    const records: Client[] = specs.map(spec => ({
+      id: "record-" + spec.tenant, tenantId: spec.tenant, clientId: spec.clientId,
+      clientName: spec.clientId, applicationType: "web", grantTypes: ["authorization_code"],
+      redirectUris: [spec.callback], responseTypes: ["code"], tokenEndpointAuthMethod: "client_secret_basic",
+      clientSecretHash: secretHash, trustLevel: "first_party_trusted", consentPolicy: "skip",
+      clientProfile: "web", accessTokenAudience: spec.audience
+    }));
+    const start = "2026-01-01T00:00:00.000Z";
+    const users = new MemoryUserRepository({ users: specs.map(spec => ({
+      id: spec.userId, kind: "human", tenantId: spec.tenant, email: spec.tenant + "@example.test",
+      emailVerified: true, username: null, displayName: "Fixture owner", status: "active", createdAt: start, updatedAt: start
+    })) });
+    // The old release can read these same client rows. Exercise the actual app token
+    // and introspection routes; the only signing material is an ephemeral test key.
+    const app = createApp({
+      signer, tenantRepository: fixtures, userRepository: users, auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository, clientRepository: new MemoryClientRepository(records),
+      accessTokenRevocationRepository: new MemoryAccessTokenRevocationRepository(),
+      oidcHost: "idp.example.test", authDomain: "auth.example.test", adminBootstrapPasswordHash: "",
+      adminWhitelist: [], managementApiToken: "", totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(), totpEncryptionKey: new Uint8Array(32)
+    });
+    const verifier = "verifier-123456";
+    const exchange = async (spec: typeof specs[number], redirectUri: string) => {
+      const code = crypto.randomUUID();
+      await codeRepository.create({
+        id: "code-" + code, tenantId: spec.tenant, issuer: spec.issuer, clientId: spec.clientId, userId: spec.userId,
+        redirectUri: spec.callback, scope: "openid profile", resource: null, nonce: "fixture-nonce",
+        codeChallenge: await sha256Base64Url(verifier), codeChallengeMethod: "S256", tokenHash: await sha256Base64Url(code),
+        expiresAt: new Date(Date.now() + 120_000).toISOString(), consumedAt: null, createdAt: new Date().toISOString()
+      });
+      return exchangeCode({ app, clientId: spec.clientId, code, codeVerifier: verifier,
+        redirectUri, secret, useBasicAuth: true, requestUrl: spec.issuer + "/token" });
+    };
+    const key = await importJWK(material.key.publicJwk as JWK, "RS256");
+    const signed: string[] = [];
+    const lifetimes: number[] = [];
+    for (const spec of specs) {
+      const rejected = await exchange(spec, new URL(spec.callback).origin + "/auth/callback/another");
+      expect(rejected.status).toBe(400);
+      const accepted = await exchange(spec, spec.callback);
+      expect(accepted.status).toBe(200);
+      const body = await accepted.json() as { access_token: string; id_token: string; expires_in: number; token_type: string };
+      const id = (await jwtVerify(body.id_token, key, { issuer: spec.issuer, audience: spec.clientId })).payload;
+      const access = (await jwtVerify(body.access_token, key, { issuer: spec.issuer, audience: spec.audience })).payload;
+      expect(body.token_type).toBe("Bearer");
+      expect(body.expires_in).toBe(3600);
+      expect(id.exp! - id.iat!).toBe(body.expires_in);
+      expect(access.exp! - access.iat!).toBe(body.expires_in);
+      expect(id).toMatchObject({ iss: spec.issuer, aud: spec.clientId, sub: spec.userId, nonce: "fixture-nonce" });
+      expect(access).toMatchObject({ iss: spec.issuer, aud: spec.audience, client_id: spec.clientId, sub: spec.userId, scope: "openid profile" });
+      expect(Object.keys(id).sort()).toEqual(["aud", "exp", "iat", "iss", "jti", "nonce", "sub"]);
+      expect(Object.keys(access).sort()).toEqual(["aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub"]);
+      signed.push(body.access_token);
+      lifetimes.push(body.expires_in);
+    }
+    expect(new Set(lifetimes).size).toBe(1);
+
+    const one = specs[2]!, two = specs[3]!;
+    // Even when the verification key is shared in the fixture, the registered
+    // issuer and audience each independently exclude the other installation.
+    await expect(jwtVerify(signed[2]!, key, { issuer: two.issuer, audience: two.audience })).rejects.toThrow();
+    await expect(jwtVerify(signed[2]!, key, { issuer: one.issuer, audience: two.audience })).rejects.toThrow();
+    await expect(jwtVerify(signed[2]!, key, { issuer: two.issuer, audience: one.audience })).rejects.toThrow();
+
+    const introspect = async (target: typeof specs[number], token: string) => {
+      const r = await app.request(target.issuer + "/introspect", {
+        method: "POST", headers: { authorization: "Basic " + btoa(target.clientId + ":" + secret),
+          "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token }).toString()
+      });
+      expect(r.status).toBe(200);
+      return r.json();
+    };
+    await expect(introspect(one, signed[2]!)).resolves.toEqual({ active: true });
+    await expect(introspect(two, signed[3]!)).resolves.toEqual({ active: true });
+    await expect(introspect(two, signed[2]!)).resolves.toEqual({ active: false });
+    await expect(introspect(one, signed[3]!)).resolves.toEqual({ active: false });
+  });
+});
+
 describe("deployment protected owner client (synthetic)", () => {
   it("re-evaluates stored userId on code/refresh, refuses wrong tuple and missing configuration before returning any tokens", async () => {
     const { MemoryAccessTokenClaimsRepository } = await import("../../src/adapters/db/memory/memory-access-token-claims-repository");

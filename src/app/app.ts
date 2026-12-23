@@ -202,6 +202,10 @@ class EmptyClientRepository implements ClientRepository {
     return null;
   }
 
+  async hasOtherAccessTokenAudience(): Promise<boolean> {
+    return false;
+  }
+
   async listByTenantId(): Promise<[]> {
     return [];
   }
@@ -4580,6 +4584,16 @@ export const createApp = (options: AppOptions) => {
     }
 
     return context.json(toPublicServicePrincipal(revoked));
+  });
+
+  app.get("/admin/self-host-deliveries/capabilities", async (context) => {
+    context.header("Cache-Control", "no-store");
+    if (new URL(context.req.url).origin !== `https://${oidcHost}`) return context.notFound();
+    // Capability discovery is for install operators, not general discovery or read-only service principals.
+    const gate = await requireAdminScope(context.req.header("authorization"), "delivery.identity.provision");
+    if (!gate.ok) return context.json({ error: gate.error }, gate.status);
+    if (gate.auth.kind !== "service_principal") return context.json({ error: "forbidden" }, 403);
+    return context.json({ installation_audience: true });
   });
 
   app.route("/admin/self-host-deliveries", createSelfHostDeliveryRoutes({

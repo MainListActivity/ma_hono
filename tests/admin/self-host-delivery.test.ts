@@ -24,6 +24,7 @@ it("按订单幂等开通、修复中断的客户端配置，并限制管理凭�
     const inviteBearer = randomBytes(32).toString("base64url");
     const readBearer = randomBytes(32).toString("base64url");
     const auditRepository = new MemoryAuditRepository();
+    const humanSession = randomBytes(32).toString("base64url");
     const now = new Date().toISOString();
     const adminRepository = new MemoryAdminRepository({ servicePrincipals: [{
       id: "delivery", label: "delivery", tokenHash: await sha256Base64Url(bearer),
@@ -35,6 +36,10 @@ it("按订单幂等开通、修复中断的客户端配置，并限制管理凭�
       id: "delivery-read", label: "delivery-read", tokenHash: await sha256Base64Url(readBearer),
       scopes: ["delivery.identity.read"], status: "active", createdAt: now, createdBy: "fixture", revokedAt: null
     }] });
+    await adminRepository.createSession({
+      id: "operator-session", adminUserId: "operator", sessionTokenHash: await sha256Base64Url(humanSession),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
     const origin = "https://idp.example.test";
     const app = createApp({
       ...repositories,
@@ -56,6 +61,18 @@ it("按订单幂等开通、修复中断的客户端配置，并限制管理凭�
       body: body === undefined ? undefined : JSON.stringify(body)
     });
 
+    const capabilities = "/admin/self-host-deliveries/capabilities";
+    const capability = await api("GET", capabilities);
+    expect(capability.status).toBe(200);
+    expect(capability.headers.get("cache-control")).toBe("no-store");
+    await expect(capability.json()).resolves.toEqual({ installation_audience: true });
+    for (const token of [inviteBearer, readBearer, humanSession]) {
+      const forbidden = await api("GET", capabilities, undefined, token);
+      expect(forbidden.status).toBe(403);
+      await expect(forbidden.json()).resolves.toEqual({ error: "forbidden" });
+    }
+    expect((await api("GET", capabilities, undefined, "")).status).toBe(401);
+    expect(auditRepository.listEvents()).toHaveLength(0);
     expect((await api("PUT", path, undefined, inviteBearer)).status).toBe(403);
     expect((await api("PUT", path, undefined, readBearer)).status).toBe(403);
     expect((await api("POST", "/admin/tenants", { slug: "another", display_name: "Another" })).status).toBe(403);
@@ -176,11 +193,69 @@ it("按订单幂等开通、修复中断的客户端配置，并限制管理凭�
     expect(activation.ok).toBe(true);
     expect((await api("PUT", `${path}/administrator`, administrator)).status).toBe(409);
 
+    // Model a client persisted before rolling this service back: the old registration
+    // request must fail closed instead of modifying a pre-existing stable audience.
+    const recoverySlug = "byoc-" + "d".repeat(40);
+    const recoveryId = recoverySlug + "-web";
+    const recoveryPath = "/admin/self-host-deliveries/" + recoverySlug;
+    const recoveryRegistration = { ...client, client_id: recoveryId, app_domain: "recovery.example.test" };
+    expect((await api("PUT", recoveryPath)).status).toBe(200);
+    expect((await api("PUT", recoveryPath + "/client", recoveryRegistration)).status).toBe(200);
+    const beforeRollback = await repositories.clientRepository.findByClientId(recoveryId);
+    if (!beforeRollback) throw new Error("missing recovery fixture");
+    const stableRow = { ...beforeRollback, accessTokenAudience: "urn:surreal-ck:installation:" + recoverySlug };
+    await repositories.clientRepository.update(stableRow);
+    expect((await api("PUT", recoveryPath + "/client", recoveryRegistration)).status).toBe(409);
+    expect(await repositories.clientRepository.findByClientId(recoveryId)).toEqual(stableRow);
+
+    const stableSlug = `byoc-i1-${"c".repeat(48)}`;
+    const otherStableSlug = `byoc-i1-${"b".repeat(48)}`;
+    const stableId = `${stableSlug}-web`;
+    const stablePath = `/admin/self-host-deliveries/${stableSlug}`;
+    const stableAudience = `urn:surreal-ck:installation:${stableSlug}`;
+    const stableClient = { ...client, client_id: stableId, app_domain: "new-app.example.test" };
+    expect((await api("PUT", stablePath)).status).toBe(200);
+    expect((await api("PUT", `${stablePath}/client`, stableClient)).status).toBe(400);
+    expect((await api("PUT", `${stablePath}/client`, { ...stableClient, installation_audience: stableAudience }, readBearer)).status).toBe(403);
+    for (const wrong of [`urn:surreal-ck:installation:${otherStableSlug}`, "surreal-ck", "https://new-app.example.test", "urn:example:arbitrary"]) {
+      expect((await api("PUT", `${stablePath}/client`, { ...stableClient, installation_audience: wrong })).status).toBe(400);
+    }
+    expect(await repositories.clientRepository.findByClientId(stableId)).toBeNull();
+    // A privileged client writer may have used this string before it was reserved for delivery.
+    await repositories.clientRepository.update({ ...beforeRollback, accessTokenAudience: stableAudience });
+    const registerStable = () => api("PUT", `${stablePath}/client`, { ...stableClient, installation_audience: stableAudience });
+    expect((await registerStable()).status).toBe(409);
+    expect(await repositories.clientRepository.findByClientId(stableId)).toBeNull();
+    await repositories.clientRepository.update(stableRow);
+    for (const response of await Promise.all([registerStable(), registerStable()])) {
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(JSON.stringify({ client_id: stableId }));
+    }
+    for (const wrong of [`urn:surreal-ck:installation:${otherStableSlug}`, "surreal-ck", "https://new-app.example.test"]) {
+      expect((await api("PUT", `${stablePath}/client`, {
+        ...stableClient, installation_audience: wrong
+      })).status).toBe(409);
+    }
+    expect((await api("PUT", `${stablePath}/client`, stableClient)).status).toBe(409);
+    expect((await api("PUT", `${stablePath}/client`, {
+      ...stableClient, app_domain: "another-app.example.test", installation_audience: stableAudience
+    })).status).toBe(409);
+    expect(await repositories.clientRepository.findByClientId(stableId)).toMatchObject({
+      tenantId: stableSlug, clientId: stableId, accessTokenAudience: stableAudience,
+      redirectUris: ["https://new-app.example.test/auth/callback"],
+      claimHookUrl: "https://new-app.example.test/api/internal/idp/default-scope"
+    });
+    expect(await repositories.clientRepository.findByClientId(clientId)).toEqual(storedClient);
+
+    expect((await api("PUT", `${path}/client`, {
+      ...client, installation_audience: stableAudience
+    })).status).toBe(409);
     await repositories.tenantRepository.update(slug, { status: "disabled" });
     await expect((await api("GET", path, undefined, readBearer)).json()).resolves.toMatchObject({ id: slug, status: "disabled" });
     expect((await api("PUT")).status).toBe(409);
     expect((await api("PUT", `${path}/client`, client)).status).toBe(409);
     expect((await api("PUT", `${path}/administrator`, administrator)).status).toBe(409);
+
   } finally {
     await platform.dispose();
   }

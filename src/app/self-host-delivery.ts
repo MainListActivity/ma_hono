@@ -13,7 +13,9 @@ import { provisionUser } from "../domain/users/provision-user";
 import type { UserRepository } from "../domain/users/repository";
 import { sha256Base64Url } from "../lib/hash";
 
-const slugSchema = z.string().regex(/^byoc-[a-f0-9]{40}$/);
+const installationSlug = /^byoc-i1-[a-f0-9]{48}$/;
+const slugSchema = z.string().regex(/^byoc-(?:[a-f0-9]{40}|i1-[a-f0-9]{48})$/);
+const audiencePrefix = "urn:surreal-ck:installation:";
 const appDomain = z.string().max(253)
   .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/);
 const credential = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -23,6 +25,7 @@ const hookClaim = <T extends string>(name: T) => z.strictObject({
 
 const clientSchema = z.strictObject({
   app_domain: appDomain,
+  installation_audience: z.string().min(1).max(128).optional(),
   client_id: z.string(),
   client_secret: credential,
   claim_hook_auth_header_value: z.string().regex(/^Bearer [A-Za-z0-9_-]{43}$/),
@@ -162,6 +165,16 @@ export function createSelfHostDeliveryRoutes({
       return context.json({ error: "conflict" }, 409);
     }
     const appOrigin = `https://${data.app_domain}`;
+    const stableAudience = installationSlug.test(slug) ? audiencePrefix + slug : undefined;
+    if (data.installation_audience !== stableAudience) {
+      const registered = await clientRepository.findByClientId(data.client_id);
+      return registered ? context.json({ error: "conflict" }, 409) : context.json({ error: "invalid_request" }, 400);
+    }
+    // Only the scoped delivery service can provision this tenant; that service verifies the paid order.
+    // Reject a value already in use by a different client, without changing general client administration.
+    if (stableAudience && await clientRepository.hasOtherAccessTokenAudience(stableAudience, data.client_id)) {
+      return context.json({ error: "conflict" }, 409);
+    }
     const expected: Client = {
       id: crypto.randomUUID(),
       tenantId: tenant.id,
@@ -176,7 +189,7 @@ export function createSelfHostDeliveryRoutes({
       grantTypes: ["authorization_code"],
       responseTypes: ["code"],
       redirectUris: [`${appOrigin}/auth/callback`],
-      accessTokenAudience: appOrigin,
+      accessTokenAudience: stableAudience ?? appOrigin,
       initiateLoginUri: null,
       claimHookUrl: `${appOrigin}/api/internal/idp/default-scope`,
       claimHookAuthHeaderName: "authorization",
