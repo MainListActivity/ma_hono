@@ -8,19 +8,18 @@
 #   auth.{ROOT_DOMAIN}/api/*  → Worker 路由（覆盖 Pages，处理所有 Hono API）
 #   o.{ROOT_DOMAIN}/*         → Worker 路由（OIDC 协议端点专用子域名）
 #
-# ROOT_DOMAIN 优先级：
-#   1. 环境变量 ROOT_DOMAIN（GitHub Actions variable 或本地设置）
-#   2. Cloudflare 账号下的第一个已激活 Zone 的域名
+# 本脚本只发布现有生产 Worker。根域名由仓库中的生产目标固定；
+# 可选的 ROOT_DOMAIN 只用于核对，不能改变发布目标。
 
 set +x
 set -euo pipefail
 
-if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-  echo "[error] CLOUDFLARE_ACCOUNT_ID 未设置" >&2
+if ! [[ "${CLOUDFLARE_ACCOUNT_ID:-}" =~ ^[a-fA-F0-9]{32}$ ]]; then
+  echo "[error] CLOUDFLARE_ACCOUNT_ID 缺失或格式无效" >&2
   exit 1
 fi
-if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-  echo "[error] CLOUDFLARE_API_TOKEN 未设置" >&2
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [[ "$CLOUDFLARE_API_TOKEN" =~ [[:space:][:cntrl:]] ]]; then
+  echo "[error] CLOUDFLARE_API_TOKEN 缺失或格式无效" >&2
   exit 1
 fi
 
@@ -44,6 +43,74 @@ LEGACY_CRONS='["17 19 * * *"]'
 export MA_AUTH_SYNC_W5_CRON=0
 KV_NAMES=("ADMIN_SESSIONS_KV" "USER_SESSIONS_KV" "REGISTRATION_TOKENS_KV")
 node "$SCRIPT_DIR/ma-auth-deploy-plan.mjs" validate-template "$TEMPLATE"
+
+refuse_target() {
+  printf 'ma_auth_deploy stage=production_target status=refused reason=%s\n' "$1" >&2
+  exit 1
+}
+
+read_metadata() {
+  printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -q --fail --silent --show-error --no-location --retry 0 --max-time 15 --proto '=https' \
+      --header @- --request GET "$1"
+}
+
+# This metadata call is read-only and returns the currently active deployment first.
+# Require a single 100% version, not the most recent uploaded Worker version.
+read_active_version() {
+  read_metadata "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/deployments" |
+    jq -er --arg uuid "$UUID" '
+      select(.success == true) | .result.deployments[0].versions
+      | select(type == "array" and length == 1 and .[0].percentage == 100)
+      | .[0].version_id | strings | select(test($uuid))
+    '
+}
+
+# Verify the domain and its uniquely matched active Zone before migrations,
+# provider provisioning, Worker upload, routes, or Pages writes.
+if ! PINNED_ROOT_DOMAIN=$(jq -er '.rootDomain | strings | select(length > 0)' "$SCRIPT_DIR/ma-auth-production-target.json" 2>/dev/null); then
+  refuse_target missing_repository_root_domain
+fi
+if [ "$PINNED_ROOT_DOMAIN" != 'maplayer.top' ]; then
+  refuse_target repository_root_domain_mismatch
+fi
+if [ "${ROOT_DOMAIN+x}" = x ] && [ "$ROOT_DOMAIN" != "$PINNED_ROOT_DOMAIN" ]; then
+  refuse_target supplied_root_domain_mismatch
+fi
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse_target not_main_release
+elif [ "${ROOT_DOMAIN:-}" != "$PINNED_ROOT_DOMAIN" ]; then
+  # Do not turn a local invocation without an explicit target into a production deploy.
+  refuse_target manual_production_target_not_confirmed
+fi
+ROOT_DOMAIN="$PINNED_ROOT_DOMAIN"
+AUTH_DOMAIN="auth.${ROOT_DOMAIN}"
+OIDC_DOMAIN="o.${ROOT_DOMAIN}"
+if ! ZONE_ID=$(read_metadata "$CF_API/zones?account.id=$CLOUDFLARE_ACCOUNT_ID&name=$ROOT_DOMAIN&status=active&match=all" |
+    jq -er --arg domain "$ROOT_DOMAIN" --arg account "$CLOUDFLARE_ACCOUNT_ID" '
+      select(.success == true and (.result_info.total_pages // 1) == 1) | .result
+      | select(type == "array")
+      | map(select(.name == $domain and .status == "active" and .account.id == $account))
+      | select(length == 1) | .[0].id | strings | select(test("^[a-fA-F0-9]{32}$"))
+    '); then
+  refuse_target no_unique_active_zone
+fi
+printf 'ma_auth_deploy stage=production_target status=verified domain=%s\n' "$ROOT_DOMAIN"
+
+UUID='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+if ! ROLLBACK_VERSION=$(read_active_version); then
+  printf 'ma_auth_deploy stage=rollback_preflight status=refused reason=no_verified_single_active_version\n' >&2
+  exit 1
+fi
+printf 'ma_auth_deploy stage=rollback_preflight status=verified rollback_version=%s\n' "$ROLLBACK_VERSION"
+
+report_public_readback_failure() {
+  local reason="$1" http="$2" active
+  if ! [[ "$http" =~ ^[0-9]{3}$ ]]; then http=unknown; fi
+  if ! active=$(read_active_version); then active=unknown; fi
+  printf 'ma_auth_deploy stage=w5_public_readback status=%s http=%s active_version=%s rollback_version=%s\n' \
+    "$reason" "$http" "$active" "$ROLLBACK_VERSION" >&2
+}
 
 report_provider_failure() {
   local stage="$1" file="$2"
@@ -86,28 +153,6 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
     export MA_AUTH_SYNC_W5_CRON=1
   fi
 fi
-
-# --- 解析 ROOT_DOMAIN ---
-echo "[domain] 解析根域名 ..."
-if [ -n "${ROOT_DOMAIN:-}" ]; then
-  echo "[domain] 使用环境变量 ROOT_DOMAIN=$ROOT_DOMAIN"
-else
-  echo "[domain] ROOT_DOMAIN 未设置，从 Cloudflare 账号获取第一个已激活 Zone ..."
-  ROOT_DOMAIN=$(curl -s \
-    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-    "https://api.cloudflare.com/client/v4/zones?account.id=$CLOUDFLARE_ACCOUNT_ID&status=active&per_page=1" \
-    | jq -r '.result[0].name // empty')
-  if [ -z "$ROOT_DOMAIN" ]; then
-    echo "[error] 无法从 Cloudflare 获取域名，请手动设置 ROOT_DOMAIN 环境变量" >&2
-    exit 1
-  fi
-  echo "[domain] 自动检测到 ROOT_DOMAIN=$ROOT_DOMAIN"
-fi
-
-AUTH_DOMAIN="auth.${ROOT_DOMAIN}"
-OIDC_DOMAIN="o.${ROOT_DOMAIN}"
-echo "[domain] AUTH_DOMAIN=$AUTH_DOMAIN"
-echo "[domain] OIDC_DOMAIN=$OIDC_DOMAIN"
 
 # --- D1: resolve exact names independently; no lookup/create on failed listing ---
 refresh_d1_inventory() {
@@ -244,11 +289,15 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
     esac
   fi
 fi
+if ! before_upload=$(read_active_version) || [ "$before_upload" != "$ROLLBACK_VERSION" ]; then
+  printf 'ma_auth_deploy stage=rollback_preflight status=refused reason=active_version_changed_or_unknown\n' >&2
+  exit 1
+fi
 if ! pnpm exec wrangler deploy --config "$BOUND_CONFIG" > "$STATE/worker-upload" 2>&1; then
   report_provider_failure worker_deploy "$STATE/worker-upload"
   exit 1
 fi
-if ! version=$(awk '$1=="Current" && $2=="Version" && $3=="ID:" { id=$4; n++ } END { if (n==1) print id; else exit 1 }' "$STATE/worker-upload") || ! [[ "$version" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+if ! version=$(awk '$1=="Current" && $2=="Version" && $3=="ID:" { id=$4; n++ } END { if (n==1) print id; else exit 1 }' "$STATE/worker-upload") || ! [[ "$version" =~ $UUID ]]; then
   echo "ma_auth_deploy stage=worker_deploy status=unconfirmed reason=no_single_uploaded_version" >&2
   exit 1
 fi
@@ -286,47 +335,36 @@ fi
 # Worker 路由让 auth.{domain}/api/* 和 o.{domain}/* 优先于 Pages
 echo "[routes] 配置 Worker 路由 ..."
 
-# 获取 ROOT_DOMAIN 对应的 Zone ID
-ZONE_ID=$(curl -s \
-  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-  "https://api.cloudflare.com/client/v4/zones?name=$ROOT_DOMAIN&account.id=$CLOUDFLARE_ACCOUNT_ID" \
-  | jq -r '.result[0].id // empty')
-
-if [ -z "$ZONE_ID" ]; then
-  echo "[warn] 未找到 $ROOT_DOMAIN 对应的 Zone，跳过路由配置。请确保域名已托管在此 Cloudflare 账号下。"
-else
-  echo "[routes] Zone ID=$ZONE_ID"
-
-  # 获取已部署 Worker 的 script name（即 WORKER_NAME）
-  configure_worker_route() {
-    local PATTERN="$1"
-    local DESCRIPTION="$2"
-    echo "[routes] 配置路由: $PATTERN ..."
-    # 检查是否已存在
-    EXISTING=$(curl -s \
+# Reuse the already verified Zone; never discover a different target after upload.
+# 获取已部署 Worker 的 script name（即 WORKER_NAME）
+configure_worker_route() {
+  local PATTERN="$1"
+  local DESCRIPTION="$2"
+  echo "[routes] 配置路由: $PATTERN ..."
+  # 检查是否已存在
+  EXISTING=$(curl -s \
+    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+    "$CF_API/zones/$ZONE_ID/workers/routes" \
+    | jq -r ".result[] | select(.pattern==\"$PATTERN\") | .id // empty")
+  if [ -z "$EXISTING" ]; then
+    RESULT=$(curl -s -X POST \
       -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-      "$CF_API/zones/$ZONE_ID/workers/routes" \
-      | jq -r ".result[] | select(.pattern==\"$PATTERN\") | .id // empty")
-    if [ -z "$EXISTING" ]; then
-      RESULT=$(curl -s -X POST \
-        -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-        -H "Content-Type: application/json" \
-        -d "{\"pattern\": \"$PATTERN\", \"script\": \"$WORKER_NAME\"}" \
-        "$CF_API/zones/$ZONE_ID/workers/routes")
-      SUCCESS=$(echo "$RESULT" | jq -r '.success')
-      if [ "$SUCCESS" = "true" ]; then
-        echo "[routes] $DESCRIPTION 路由已创建: $PATTERN"
-      else
-        echo "[warn] $DESCRIPTION 路由创建失败: $(echo "$RESULT" | jq -r '.errors')"
-      fi
+      -H "Content-Type: application/json" \
+      -d "{\"pattern\": \"$PATTERN\", \"script\": \"$WORKER_NAME\"}" \
+      "$CF_API/zones/$ZONE_ID/workers/routes")
+    SUCCESS=$(echo "$RESULT" | jq -r '.success')
+    if [ "$SUCCESS" = "true" ]; then
+      echo "[routes] $DESCRIPTION 路由已创建: $PATTERN"
     else
-      echo "[routes] $DESCRIPTION 路由已存在: $PATTERN (id=$EXISTING)"
+      echo "[warn] $DESCRIPTION 路由创建失败: $(echo "$RESULT" | jq -r '.errors')"
     fi
-  }
+  else
+    echo "[routes] $DESCRIPTION 路由已存在: $PATTERN (id=$EXISTING)"
+  fi
+}
 
-  configure_worker_route "${AUTH_DOMAIN}/api/*" "API (auth subdomain)"
-  configure_worker_route "${OIDC_DOMAIN}/*" "OIDC protocol (o subdomain)"
-fi
+configure_worker_route "${AUTH_DOMAIN}/api/*" "API (auth subdomain)"
+configure_worker_route "${OIDC_DOMAIN}/*" "OIDC protocol (o subdomain)"
 
 # --- 创建或更新 Cloudflare Pages 项目 ---
 echo "[Pages] 检查 Pages 项目 $PAGES_PROJECT ..."
@@ -356,43 +394,45 @@ else
 fi
 
 # --- 配置 Pages 自定义域名 ---
-if [ -n "$ZONE_ID" ]; then
-  echo "[Pages] 检查自定义域名 $AUTH_DOMAIN ..."
-  DOMAIN_EXISTS=$(curl -s \
-    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-    "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/domains" \
-    | jq -r ".result[] | select(.name==\"$AUTH_DOMAIN\") | .name // empty")
+echo "[Pages] 检查自定义域名 $AUTH_DOMAIN ..."
+DOMAIN_EXISTS=$(curl -s \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/domains" \
+  | jq -r ".result[] | select(.name==\"$AUTH_DOMAIN\") | .name // empty")
 
-  if [ -z "$DOMAIN_EXISTS" ]; then
-    echo "[Pages] 添加自定义域名 $AUTH_DOMAIN ..."
-    DOMAIN_RESULT=$(curl -s -X POST \
-      -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-      -H "Content-Type: application/json" \
-      -d "{\"name\": \"$AUTH_DOMAIN\"}" \
-      "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/domains")
-    DOMAIN_SUCCESS=$(echo "$DOMAIN_RESULT" | jq -r '.success')
-    if [ "$DOMAIN_SUCCESS" = "true" ]; then
-      echo "[Pages] 自定义域名已添加: $AUTH_DOMAIN"
-    else
-      echo "[warn] 自定义域名添加失败: $(echo "$DOMAIN_RESULT" | jq -r '.errors')"
-    fi
+if [ -z "$DOMAIN_EXISTS" ]; then
+  echo "[Pages] 添加自定义域名 $AUTH_DOMAIN ..."
+  DOMAIN_RESULT=$(curl -s -X POST \
+    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{\"name\": \"$AUTH_DOMAIN\"}" \
+    "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/domains")
+  DOMAIN_SUCCESS=$(echo "$DOMAIN_RESULT" | jq -r '.success')
+  if [ "$DOMAIN_SUCCESS" = "true" ]; then
+    echo "[Pages] 自定义域名已添加: $AUTH_DOMAIN"
   else
-    echo "[Pages] 自定义域名已存在: $AUTH_DOMAIN"
+    echo "[warn] 自定义域名添加失败: $(echo "$DOMAIN_RESULT" | jq -r '.errors')"
   fi
+else
+  echo "[Pages] 自定义域名已存在: $AUTH_DOMAIN"
 fi
 
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
-  if ! curl --fail --silent --show-error --retry 0 --max-time 15 \
-      "https://$OIDC_DOMAIN/t/ck/scope-receipt/status" > "$STATE/live-w5-status"; then
-    echo "ma_auth_deploy stage=w5_public_readback status=unavailable" >&2
+  if ! public_http=$(curl -q --fail --silent --show-error --no-location --retry 0 --max-time 15 \
+      --output "$STATE/live-w5-status" --write-out '%{http_code}' \
+      "https://$OIDC_DOMAIN/t/ck/scope-receipt/status"); then
+    report_public_readback_failure unavailable "$public_http"
     exit 1
   fi
-  jq -ec '
+  if [ "$public_http" != 200 ] || ! jq -ec '
     select(.protocol == "workspace-scope-receipt/v1"
       and (.mode == "off" or .mode == "prepared" or .mode == "enabled")
       and (.bindingsReady | type) == "boolean")
     | {event:"w5_public_readback", mode, bindingsReady}
-  ' "$STATE/live-w5-status"
+  ' "$STATE/live-w5-status"; then
+    report_public_readback_failure invalid_response "$public_http"
+    exit 1
+  fi
 fi
 
 echo ""
