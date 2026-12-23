@@ -6,6 +6,7 @@ export interface ClientRepository {
   deleteByClientId(clientId: string): Promise<void>;
   findDbClientByTenantId(tenantId: string): Promise<Client | null>;
   findByClientId(clientId: string): Promise<Client | null>;
+  hasOtherAccessTokenAudience(audience: string, clientId: string): Promise<boolean>;
   listByTenantId(tenantId: string): Promise<Client[]>;
 }
 
