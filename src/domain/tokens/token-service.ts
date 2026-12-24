@@ -87,7 +87,7 @@ export interface WorkspaceScopeReceiptOptions {
   revocations: Pick<AccessTokenRevocationRepository, "isRevoked">;
   readCurrentWorkspaceRevision(input: {
     tenant: string; subject: string; db: string; access: "admin" | "participant";
-  }): Promise<string | null>;
+  }): Promise<string | { revision: string; workspaceReadOnly: true } | null>;
   now?: () => number;
 }
 
@@ -681,7 +681,8 @@ const resolveConfiguredAccessTokenClaims = async ({
   tenantId,
   user,
   userRepository,
-  userId
+  userId,
+  workspaceClaims
 }: {
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   claimHookFetcher?: ClaimHookFetcher;
@@ -690,6 +691,7 @@ const resolveConfiguredAccessTokenClaims = async ({
   user?: User;
   userRepository: UserRepository;
   userId: string;
+  workspaceClaims?: Record<string, unknown>;
 }): Promise<Record<string, unknown> | null> => {
   const customClaimConfigs = await accessTokenClaimsRepository.listByClientIdAndTenantId(
     client.id,
@@ -697,7 +699,7 @@ const resolveConfiguredAccessTokenClaims = async ({
   );
 
   if (customClaimConfigs.length === 0) {
-    return {};
+    return workspaceClaims ?? {};
   }
 
   const resolvedUser = user ?? (await userRepository.findUserById(tenantId, userId));
@@ -720,7 +722,7 @@ const resolveConfiguredAccessTokenClaims = async ({
         }
       : undefined;
 
-  return await resolveCustomClaims(customClaimConfigs, resolvedUser, claimHook);
+  return await resolveCustomClaims(customClaimConfigs, resolvedUser, claimHook, workspaceClaims);
 };
 
 export const issueClientAccessToken = async ({
@@ -1196,17 +1198,18 @@ export const issueScopeToken = async ({
       };
     }
 
-    const configuredClaims = await resolveConfiguredAccessTokenClaims({
+    const extraClaims = await resolveConfiguredAccessTokenClaims({
       accessTokenClaimsRepository,
       client,
       tenantId: issuerContext.tenant.id,
       user,
       userRepository,
       userId,
-      claimHookFetcher
+      claimHookFetcher,
+      workspaceClaims
     });
 
-    if (configuredClaims === null) {
+    if (extraClaims === null) {
       return {
         kind: "error",
         clientId,
@@ -1234,7 +1237,6 @@ export const issueScopeToken = async ({
       };
     }
 
-    const extraClaims = { ...configuredClaims, ...workspaceClaims };
     if (!isAllowedWorkspaceDatabaseGrant(extraClaims, contentReaderPolicy?.allowedContentDatabases ?? [])) {
       return {
         kind: "error", clientId, error: "invalid_scope", mode: scopeMode,
@@ -1270,7 +1272,8 @@ export const issueScopeToken = async ({
         const { db, ac, RL } = workspaceClaims;
         if (clientId !== client.clientId || typeof db !== "string" || !/^ws_[a-z0-9_]+$/u.test(db)
             || (ac !== "admin" && ac !== "participant") || Object.keys(workspaceClaims).length !== 3
-            || !Array.isArray(RL) || RL.length !== 1 || RL[0] !== (ac === "admin" ? "Owner" : "Editor")) {
+            || !Array.isArray(RL) || RL.length !== 1
+            || (ac === "admin" ? RL[0] !== "Owner" && RL[0] !== "Viewer" : RL[0] !== "Editor")) {
           return rejected(400);
         }
         const tenant = issuerContext.tenant.id;
@@ -1278,8 +1281,19 @@ export const issueScopeToken = async ({
         const account = { revision: user.updatedAt, email: user.email, emailVerified: user.emailVerified };
         const originalHash = await sha256Base64Url(request.subjectToken);
         if (await workspaceReceipt.revocations.isRevoked(originalHash)) return rejected(400);
-        const revision = await workspaceReceipt.readCurrentWorkspaceRevision(lookup);
-        if (revision === null || !/^[a-zA-Z0-9._:-]{1,128}$/u.test(revision)) return rejected(400);
+        // Old authorities return only a revision. A Viewer receipt requires
+        // an explicit read-only verdict from the linked Origin on every use.
+        const readMatchingRevision = async () => {
+          const proof = await workspaceReceipt.readCurrentWorkspaceRevision(lookup);
+          if (proof === null) return null;
+          const readOnly = typeof proof !== "string";
+          if (readOnly && (proof.workspaceReadOnly !== true || ac !== "admin")) return null;
+          const role = readOnly ? "Viewer" : ac === "admin" ? "Owner" : "Editor";
+          const value = readOnly ? proof.revision : proof;
+          return role === RL[0] && /^[a-zA-Z0-9._:-]{1,128}$/u.test(value) ? value : null;
+        };
+        const revision = await readMatchingRevision();
+        if (revision === null) return rejected(400);
         const retried = await runWorkspaceScopeReceipt({
           envelope: workspaceReceipt.envelope,
           store: workspaceReceipt.store,
@@ -1300,7 +1314,7 @@ export const issueScopeToken = async ({
               && latest.updatedAt === account.revision
               && latest.email === account.email && latest.emailVerified === account.emailVerified
               && !await workspaceReceipt.revocations.isRevoked(originalHash)
-              && await workspaceReceipt.readCurrentWorkspaceRevision(lookup) === revision;
+              && await readMatchingRevision() === revision;
           },
           mint,
           verify: async (issued) => {

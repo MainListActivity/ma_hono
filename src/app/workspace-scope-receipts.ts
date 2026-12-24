@@ -30,12 +30,14 @@ const body = z.strictObject({
   claims: z.strictObject({
     db: z.string().regex(/^ws_[a-z0-9_]{1,74}$/u),
     ac: z.enum(["admin", "participant"]),
-    RL: z.tuple([z.enum(["Owner", "Editor"])]),
+    RL: z.tuple([z.enum(["Owner", "Editor", "Viewer"])]),
   }),
   operation_id: z.string().regex(/^[1-9]\d{12}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
   proof: z.string().regex(/^[a-zA-Z0-9_-]{43}$/u),
   recover_only: z.literal(true).optional(),
-}).refine(({ claims }) => claims.RL[0] === (claims.ac === "admin" ? "Owner" : "Editor"));
+}).refine(({ claims }) => claims.ac === "admin"
+  ? claims.RL[0] === "Owner" || claims.RL[0] === "Viewer"
+  : claims.RL[0] === "Editor");
 
 type ListenerMode = "off" | "prepared" | "enabled";
 export type WorkspaceScopeReceiptRuntime = {
@@ -208,8 +210,12 @@ export function createWorkspaceScopeReceiptRuntime({
             const verdict = z.strictObject({
               protocol: z.literal(WORKSPACE_RECEIPT_PROTOCOL),
               revision: z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/u),
+              workspace_read_only: z.literal(true).optional(),
             }).safeParse(await response.json());
-            return verdict.success ? verdict.data.revision : null;
+            if (!verdict.success) return null;
+            return verdict.data.workspace_read_only === true
+              ? { revision: verdict.data.revision, workspaceReadOnly: true }
+              : verdict.data.revision;
           } catch {
             return null;
           }

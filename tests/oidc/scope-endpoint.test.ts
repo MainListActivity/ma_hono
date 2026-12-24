@@ -272,17 +272,19 @@ const callScopeEndpoint = async ({
 const createScopeTestApp = async ({
   clients = [createClient()],
   users = [baseUser],
+  claimHookFetcher,
   accessTokenClaimsRepository = new MemoryAccessTokenClaimsRepository()
 }: {
   clients?: Client[];
   users?: User[];
   accessTokenClaimsRepository?: MemoryAccessTokenClaimsRepository;
+  claimHookFetcher?: Parameters<typeof createApp>[0]["claimHookFetcher"];
 } = {}) => {
   const { material, signer } = await createSigner();
   const auditRepository = new MemoryAuditRepository();
   const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
   const app = createApp({
-    accessTokenClaimsRepository,
+    claimHookFetcher, accessTokenClaimsRepository,
     contentReaderPolicy: { allowedClientIds: [], allowedTenantIds: [], allowedContentDatabases: ["synthetic_content"], maxTtlSeconds: 60 },
     adminBootstrapPasswordHash: "",
     adminWhitelist: [],
@@ -304,6 +306,33 @@ const createScopeTestApp = async ({
 };
 
 describe("Scope endpoint", () => {
+  it("applies the trusted read-only decision only to the bound administrator workspace on switch", async () => {
+    const client = { ...createClient(), claimHookUrl: "https://fixture.example.test/default-scope" };
+    const repo = new MemoryAccessTokenClaimsRepository();
+    const timestamp = new Date().toISOString();
+    await repo.createMany(["db", "ac"].map(field => ({ id: field, clientId: client.id, tenantId: client.tenantId,
+      claimName: field, sourceType: "hook", fixedValue: null, userField: null, hookField: field,
+      createdAt: timestamp, updatedAt: timestamp })));
+    const { app, authorizationCodeRepository, material } = await createScopeTestApp({
+      clients: [client], accessTokenClaimsRepository: repo,
+      claimHookFetcher: async () => ({ db: "ws_read", ac: "admin", workspace_read_only: true }),
+    });
+    const issuer = "https://idp.example.test/t/acme", code = "fixture-switch-viewer";
+    await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer });
+    const original = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: issuer + "/token" });
+    const key = await importJWK(material.key.publicJwk as JWK, "RS256");
+    for (const [db, ac, requested, expected] of [
+      ["ws_read", "admin", "Owner", "Viewer"], ["ws_other", "admin", "Owner", "Owner"],
+      ["ws_read", "participant", "Editor", "Editor"], ["ws_other", "admin", "Viewer", "Viewer"],
+    ]) {
+      const response = await callScopeEndpoint({ app, subjectToken: original.access_token, claims: { db, ac, RL: [requested] } });
+      expect(response.status).toBe(200);
+      const { access_token } = await response.json() as { access_token: string };
+      const { payload } = await jwtVerify(access_token, key, { issuer });
+      expect(payload).toMatchObject({ db, ac, RL: [expected], sub: baseUser.id });
+    }
+  });
+
   it.each([
     ["db", "ws_default", "_system", 400],
     ["db", "ws_default", "PLATFORM_CONTENT", 400],

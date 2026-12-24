@@ -72,7 +72,8 @@ export interface ResolveCustomClaimsHookDeps {
 export const resolveCustomClaims = async (
   claims: AccessTokenCustomClaim[],
   user: User,
-  hookDeps?: ResolveCustomClaimsHookDeps
+  hookDeps?: ResolveCustomClaimsHookDeps,
+  workspaceClaims?: Record<string, unknown>
 ): Promise<Record<string, unknown>> => {
   const result: Record<string, unknown> = {};
 
@@ -115,5 +116,22 @@ export const resolveCustomClaims = async (
     }
   }
 
-  return result;
+  // A configured default-scope hook may attenuate *its own* workspace grant.
+  // Apply this after authenticated scope overrides, never to another database,
+  // participant, or arbitrary permission set. Unmarked clients are unchanged.
+  const effective = workspaceClaims === undefined ? result : { ...result, ...workspaceClaims };
+  if (hookResult !== null && hookResult.workspace_read_only !== undefined && hookResult.workspace_read_only !== false
+      && typeof result.db === "string"
+      && /^ws_[a-z0-9_]{1,74}$/u.test(result.db) && hookResult.db === result.db
+      && hookResult.ac === "admin" && result.ac === "admin"
+      && effective.db === result.db && effective.ac === "admin") {
+    if (hookResult.workspace_read_only !== true) throw new Error("Invalid workspace read-only decision");
+    const roles = effective.RL;
+    if (roles !== undefined && (!Array.isArray(roles) || roles.length === 0
+        || !roles.every(role => role === "Owner" || role === "Editor" || role === "Viewer"))) {
+      throw new Error("Invalid workspace administrator role configuration");
+    }
+    effective.RL = ["Viewer"];
+  }
+  return effective;
 };

@@ -6,6 +6,7 @@ import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
 import { MemoryMfaPasskeyChallengeRepository } from "../../src/adapters/db/memory/memory-mfa-passkey-challenge-repository";
+import { MemoryRefreshTokenRepository } from "../../src/adapters/db/memory/memory-refresh-token-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
 import { MemoryTotpRepository } from "../../src/adapters/db/memory/memory-totp-repository";
 import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-repository";
@@ -264,6 +265,17 @@ describe("resolveCustomClaims", () => {
     });
   });
 
+  it("rejects malformed read-only decisions and never turns an empty role set into a grant", async () => {
+    const claims = ["db", "ac"].map(field => makeClaim({ id: field, claimName: field, sourceType: "hook", hookField: field }));
+    const deps = (flag: unknown) => ({ config: hookConfig, fetcher: async () => ({
+      db: "ws_fixture", ac: "admin", workspace_read_only: flag,
+    }) });
+    await expect(resolveCustomClaims(claims, baseUser, deps("true"))).rejects.toThrow("read-only decision");
+    await expect(resolveCustomClaims(claims, baseUser, deps(true), { RL: [] })).rejects.toThrow("role configuration");
+    expect(await resolveCustomClaims(claims, baseUser, deps(true))).toEqual({ ac: "admin", db: "ws_fixture", RL: ["Viewer"] });
+    expect(await resolveCustomClaims(claims, baseUser, deps(false))).toEqual({ ac: "admin", db: "ws_fixture" });
+  });
+
   it("calls the hook at most once for multiple hook claims", async () => {
     let calls = 0;
     const fetcher = async () => {
@@ -506,6 +518,7 @@ const createTokenTestApp = async ({
       adminWhitelist: [],
       auditRepository: new MemoryAuditRepository(),
       authorizationCodeRepository,
+      refreshTokenRepository: new MemoryRefreshTokenRepository(),
       clientRepository: new MemoryClientRepository([client]),
       managementApiToken: "",
       oidcHost: "idp.example.test",
@@ -523,6 +536,50 @@ const createTokenTestApp = async ({
 };
 
 describe("Token endpoint with custom claims", () => {
+  it("keeps the business administrator and lifetime; trusted read-only mode is reapplied on login and refresh", async () => {
+    const client = await createClient({ clientId: "workspace_viewer_fixture", accessTokenAudience: "https://app.example.test",
+      claimHookUrl: "https://fixture.example.test/default-scope" });
+    let readOnly = false;
+    const { app, authorizationCodeRepository } = await createTokenTestApp({
+      client, claims: [
+        ...["db", "ac"].map(field => makeClaim({ id: field, clientId: client.id, claimName: field, sourceType: "hook", hookField: field })),
+        makeClaim({ id: "role", clientId: client.id, claimName: "RL", sourceType: "fixed", fixedValue: '["Owner"]', valueType: "json" }),
+      ],
+      claimHookFetcher: async () => ({ db: "ws_fixture", ac: "admin", ...(readOnly ? { workspace_read_only: true } : {}) }),
+    });
+    const login = async (code: string) => {
+      await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, userId: baseUser.id });
+      const res = await exchangeCode({ app, clientId: client.clientId, code });
+      expect(res.status).toBe(200);
+      return await res.json() as { access_token: string; id_token: string; refresh_token: string };
+    };
+    const refresh = async (token: string) => {
+      const res = await app.request("https://idp.example.test/t/tenant-1/token", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: client.clientId, grant_type: "refresh_token", refresh_token: token }),
+      });
+      expect(res.status).toBe(200);
+      return await res.json() as { access_token: string; refresh_token: string };
+    };
+    const ordinary = decodeJwt((await login("baseline")).access_token);
+    expect(ordinary).toMatchObject({ ac: "admin", db: "ws_fixture", RL: ["Owner"] });
+    readOnly = true;
+    const restricted = await login("viewing");
+    const assertTicket = (value: string, role: string) => {
+      const jwt = decodeJwt(value);
+      expect(Object.keys(jwt).sort()).toEqual(Object.keys(ordinary).sort());
+      expect(jwt).toMatchObject({ sub: ordinary.sub, aud: ordinary.aud, iss: ordinary.iss, db: ordinary.db,
+        ac: "admin", scope: ordinary.scope, client_id: ordinary.client_id, RL: [role] });
+      expect(jwt.exp! - jwt.iat!).toBe(ordinary.exp! - ordinary.iat!);
+    };
+    expect(decodeJwt(restricted.id_token)).not.toHaveProperty("RL");
+    assertTicket(restricted.access_token, "Viewer");
+    const renewed = await refresh(restricted.refresh_token);
+    assertTicket(renewed.access_token, "Viewer");
+    readOnly = false;
+    assertTicket((await refresh(renewed.refresh_token)).access_token, "Owner");
+  });
+
   it("includes configured audience in access token", async () => {
     const client = await createClient({
       clientId: "spa_client_aud",
