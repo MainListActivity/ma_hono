@@ -163,6 +163,36 @@ describe("IdP receipt transport is separate from OAuth and fails closed", () => 
     } finally { internet.mockRestore(); await h.close(); }
   });
 
+  it("accepts admin Viewer only on the authenticated route and reads the explicit decision from the bound service", async () => {
+    const h = await localDb();
+    try {
+      const runtime = createWorkspaceScopeReceiptRuntime({
+        env: { ...envFor("enabled", h.db), ...bound(async () => Response.json({
+          protocol: WORKSPACE_RECEIPT_PROTOCOL, revision: "rev-local", workspace_read_only: true,
+        })) }, platformRoot: "maplayer.top", identityDb: h.identityDb,
+        clients: new MemoryClientRepository([goodClient]), revocations: { isRevoked: async () => false },
+      });
+      const app = new Hono(); let verified = 0;
+      mountWorkspaceScopeReceiptRoutes(app, { runtime, oidcHost, resolveTenant: async () => "ck-test", record() {},
+        issue: async (_c, _r, options) => {
+          expect(await options.readCurrentWorkspaceRevision({
+            tenant: "ck-test", subject: "fixture-user", db: "ws_local", access: "admin",
+          })).toEqual({ revision: "rev-local", workspaceReadOnly: true });
+          verified++;
+          return { kind: "success", clientId: goodClient.clientId, mode: "workspace", tenantId: "ck-test", userId: "fixture-user",
+            receiptSource: "minted", response: { access_token: "synthetic-result", scope: "openid", token_type: "Bearer", expires_in: 7 } };
+        },
+      });
+      const post = (ac: string, checkHeaders = headers) => app.request(root + path, { method: "POST", headers: checkHeaders,
+        body: JSON.stringify({ ...wire, claims: { db: "ws_local", ac, RL: ["Viewer"] } }) });
+      expect((await post("participant")).status).toBe(400);
+      expect((await post("admin", { ...headers, Authorization: "Bearer browser-token" })).status).toBe(401);
+      expect(verified).toBe(0);
+      expect((await post("admin")).status).toBe(200);
+      expect(verified).toBe(1);
+    } finally { await h.close(); }
+  });
+
   it("dials only the linked Origin, with no redirect or source token/proof in the proof request", async () => {
     const h = await localDb();
     try {

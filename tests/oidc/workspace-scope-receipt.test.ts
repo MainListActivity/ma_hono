@@ -107,7 +107,7 @@ async function fixture(clientPatch: Partial<Client> = {}) {
   const revoked = new Set<string>();
   let secret: string | null = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
   let mintCount = 0;
-  let revision: string | null = "rev-1";
+  let revision: string | { revision: string; workspaceReadOnly: true } | null = "rev-1";
   let signingHook = async () => {};
   let allowTicketKey = true;
   let clockShift = 0;
@@ -139,7 +139,7 @@ async function fixture(clientPatch: Partial<Client> = {}) {
     original,
     user: users[0]!,
     mintCount: () => mintCount,
-    setRevision: (next: string | null) => { revision = next; },
+    setRevision: (next: typeof revision) => { revision = next; },
     setSigningHook: (hook: () => Promise<void>) => { signingHook = hook; },
     revokeTicketKey: () => { allowTicketKey = false; },
     setClockShift: (delta: number) => { clockShift = delta; },
@@ -428,6 +428,39 @@ describe("dormant workspace scope receipts on real local D1, with genuine synthe
       }
     } finally { await h.close(); }
   }, 10_000);
+
+  it("issues and recovers a Viewer receipt only for the current trusted administrator decision", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture(), source = await f.original(), ownerOp = envelope(), viewerOp = envelope();
+      const admin = (role: string) => ({ claims: { db: claims.db, ac: "admin", RL: [role] } });
+      success(await f.call(h.store, ownerOp, source, admin("Owner")));
+      expect(verdict(await f.call(h.store, viewerOp, source, admin("Viewer")))).toMatchObject({ status: 400 });
+      // A role change is significant even when membership revision did not change.
+      f.setRevision({ revision: "rev-1", workspaceReadOnly: true });
+      expect(verdict(await f.call(h.store, { ...ownerOp, recoveryOnly: true }, source, admin("Owner")))).toMatchObject({ status: 400 });
+      const viewer = success(await f.call(h.store, viewerOp, source, admin("Viewer")));
+      expect(decodeJwt(viewer.response.access_token)).toMatchObject({ ac: "admin", db: claims.db, RL: ["Viewer"] });
+      const replay = success(await f.call(h.store, { ...viewerOp, recoveryOnly: true }, source, admin("Viewer")));
+      expect(replay.receiptSource).toBe("replayed");
+      expect(replay.response.access_token === viewer.response.access_token).toBe(true);
+      expect(verdict(await f.call(h.store, envelope(), source))).toMatchObject({ status: 400 });
+      f.setRevision("rev-1");
+      expect(verdict(await f.call(h.store, { ...viewerOp, recoveryOnly: true }, source, admin("Viewer")))).toMatchObject({ status: 400 });
+      expect(decodeJwt(success(await f.call(h.store, envelope(), source, admin("Owner"))).response.access_token).RL).toEqual(["Owner"]);
+    } finally { await h.close(); }
+  }, 10_000);
+
+  it("checks the database role again before handing over a newly signed receipt", async () => {
+    const h = await localD1();
+    try {
+      const f = await fixture(), source = await f.original();
+      f.setSigningHook(async () => { f.setRevision({ revision: "rev-1", workspaceReadOnly: true }); });
+      expect(verdict(await f.call(h.store, envelope(), source, {
+        claims: { db: claims.db, ac: "admin", RL: ["Owner"] },
+      }))).toMatchObject({ status: 400 });
+    } finally { await h.close(); }
+  });
 
   it("does not recover an Owner ticket after live authority falls back to a participant", async () => {
     const h = await localD1();
