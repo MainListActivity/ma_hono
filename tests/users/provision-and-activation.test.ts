@@ -1120,7 +1120,7 @@ describe("user provisioning and activation routes", () => {
     expect(body).toContain('type="text" id="invitation_token"');
   });
 
-  it("activates a provisioned account through the browser form post (urlencoded → html)", async () => {
+  it.each(["zh", "en"] as const)("activation form and completion retain the chosen %s display language", async (locale) => {
     const userRepository = new MemoryUserRepository({ policies: [tenantPolicy] });
     const auditRepository = new MemoryAuditRepository();
     const app = createApp({
@@ -1144,11 +1144,27 @@ describe("user provisioning and activation routes", () => {
       displayName: "Browser Form"
     });
 
+    const invitationUrl = new URL("https://idp.example.test/activate-account");
+    invitationUrl.searchParams.set("token", provisioned.invitationToken);
+    invitationUrl.searchParams.set("lang", locale);
+    const opposite = locale === "zh" ? "en-US" : "zh-CN";
+    const firstPage = await app.request(invitationUrl.href, { headers: { "accept-language": opposite } });
+    const form = await firstPage.text();
+    expect(firstPage.status).toBe(200);
+    expect(form).toContain(`lang="${locale === "zh" ? "zh-CN" : "en"}"`);
+    expect(form).toContain(locale === "zh" ? "激活账号" : "Activate account");
+    const hidden = /name="ui_locales" value="(zh|en)"/u.exec(form);
+    expect(hidden?.[1]).toBe(locale);
+    // This wording is unconditional and the page does not disclose the account.
+    expect(form).toContain(locale === "zh" ? "如果已经激活" : "If you have already activated your account");
+    expect(form).not.toContain("browser-form@acme.test");
+
     const response = await app.request("https://idp.example.test/activate-account", {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", "accept-language": opposite },
       body: new URLSearchParams({
         invitation_token: provisioned.invitationToken,
+        ui_locales: hidden![1],
         email: "browser-form@acme.test",
         password: "CorrectHorseBatteryStaple!42",
         password_confirm: "CorrectHorseBatteryStaple!42"
@@ -1158,9 +1174,16 @@ describe("user provisioning and activation routes", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("text/html");
     const body = await response.text();
-    expect(body).toContain("账号已激活");
-    expect(body).toContain('href="https://app.example.test/?lang=zh"');
-    expect(body).toContain("进入工作区");
+    expect(body).toContain(`lang="${locale === "zh" ? "zh-CN" : "en"}"`);
+    expect(body).toContain(locale === "zh" ? "账号已激活" : "Your account is active");
+    expect(body).toContain(`href="https://app.example.test/?lang=${locale}"`);
+    expect(body).toContain(locale === "zh" ? "进入工作区" : "Enter workspace");
+    expect(body).toContain(locale === "zh" ? "如果进入的不是你的工作区，请切换账号。" : "If you do not enter your own workspace, switch accounts.");
+    expect(body).not.toContain("browser-form@acme.test");
+    // A GET request never discloses the consumed invitation state or account.
+    const reopened = await app.request(invitationUrl.href, { headers: { "accept-language": opposite } });
+    expect(reopened.status).toBe(200);
+    expect(await reopened.text()).toBe(form);
     expect(userRepository.listUsers()[0]).toMatchObject({ status: "active", emailVerified: true });
     expect(userRepository.listInvitations()[0]?.consumedAt).not.toBeNull();
     expect(auditRepository.listEvents().map((event) => event.eventType)).toContain(
