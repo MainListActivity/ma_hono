@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
+import { activationAppEntry, renderActivationDone } from "../../src/app/activation-page";
+import type { Client } from "../../src/domain/clients/types";
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
@@ -49,6 +52,47 @@ const tenantPolicy: TenantAuthMethodPolicy = {
     enabled: false
   }
 };
+
+const activationClient = (overrides: Partial<Client> = {}): Client => ({
+  id: "activation_app", tenantId: "tenant_acme", clientId: "activation-app",
+  clientName: "Application", applicationType: "web", clientProfile: "web",
+  grantTypes: ["authorization_code"], responseTypes: ["code"],
+  redirectUris: ["https://app.example.test/auth/callback"],
+  tokenEndpointAuthMethod: "none", clientSecretHash: null,
+  trustLevel: "first_party_trusted", consentPolicy: "skip",
+  accessTokenAudience: "https://app.example.test",
+  ...overrides
+});
+
+describe("activation completion navigation", () => {
+  it("uses only the unique registered browser application origin, not callback details", async () => {
+    const clients = [activationClient(),
+      activationClient({ redirectUris: ["https://other.example.test/auth/callback"], tenantId: "other" }),
+      activationClient({ redirectUris: ["https://third-party.example.test/auth/callback"], trustLevel: "third_party" }),
+      activationClient({ redirectUris: ["https://other.example.test/auth/callback"], clientProfile: "db" })];
+    expect(activationAppEntry(clients, "tenant_acme", "zh")).toBe("https://app.example.test/?lang=zh");
+    expect(activationAppEntry(clients, "tenant_acme", "en")).toBe("https://app.example.test/?lang=en");
+    const body = String(await renderActivationDone("en", activationAppEntry(clients, "tenant_acme", "en")));
+    expect(body).toContain('lang="en"');
+    expect(body).toContain('href="https://app.example.test/?lang=en"');
+    expect(body).toContain("Enter workspace");
+  });
+
+  it("does not guess when absent, ambiguous or not an HTTPS application callback", async () => {
+    for (const clients of [
+      [],
+      [activationClient(), activationClient({ redirectUris: ["https://second.example.test/auth/callback"] })],
+      [activationClient({ redirectUris: ["javascript:alert(1)", "http://app.example.test/auth/callback",
+        "https://app.example.test/other", "https://app.example.test/auth/callback?other=1"] })]
+    ]) {
+      const entry = activationAppEntry(clients, "tenant_acme", "zh");
+      expect(entry).toBeUndefined();
+      const body = String(await renderActivationDone("zh", entry));
+      expect(body).not.toContain("<a class=");
+      expect(body).toContain("请回到应用页面");
+    }
+  });
+});
 
 const createTenantRepositoryWithAcmeTenant = () =>
   new MemoryTenantRepository([
@@ -1083,6 +1127,7 @@ describe("user provisioning and activation routes", () => {
       adminBootstrapPasswordHash: "",
       adminWhitelist: [],
       auditRepository,
+      clientRepository: new MemoryClientRepository([activationClient()]),
       managementApiToken: "",
       oidcHost: "idp.example.test", authDomain: "auth.example.test",
       tenantRepository: createTenantRepositoryWithAcmeTenant(),
@@ -1114,6 +1159,8 @@ describe("user provisioning and activation routes", () => {
     expect(response.headers.get("content-type")).toContain("text/html");
     const body = await response.text();
     expect(body).toContain("账号已激活");
+    expect(body).toContain('href="https://app.example.test/?lang=zh"');
+    expect(body).toContain("进入工作区");
     expect(userRepository.listUsers()[0]).toMatchObject({ status: "active", emailVerified: true });
     expect(userRepository.listInvitations()[0]?.consumedAt).not.toBeNull();
     expect(auditRepository.listEvents().map((event) => event.eventType)).toContain(

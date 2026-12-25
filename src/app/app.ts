@@ -22,6 +22,7 @@ import type { AuthRateLimiter } from "../domain/security/auth-rate-limit";
 
 import {
   ACTIVATION_PAGE_HEADERS,
+  activationAppEntry,
   renderActivationDone,
   renderActivationForm
 } from "./activation-page";
@@ -6552,9 +6553,14 @@ export const createApp = (options: AppOptions) => {
       payload: null
     });
 
-    return browserForm
-      ? activationHtml(context, renderActivationDone())
-      : context.json({
+    if (browserForm) {
+      const locale = resolveUiLocale(undefined, context.req.header("accept-language"));
+      // Activation has already succeeded. A temporary client-directory error
+      // must not turn this completed action into a failed activation.
+      const clients = await clientRepository.listByTenantId(result.user.tenantId).catch(() => []);
+      return activationHtml(context, renderActivationDone(locale, activationAppEntry(clients, result.user.tenantId, locale)));
+    }
+    return context.json({
           user: {
             id: result.user.id,
             tenant_id: result.user.tenantId,
