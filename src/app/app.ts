@@ -6425,8 +6425,10 @@ export const createApp = (options: AppOptions) => {
   };
 
   app.get("/activate-account", (context) => {
-    const token = new URL(context.req.url).searchParams.get("token")?.trim() ?? "";
-    return activationHtml(context, renderActivationForm({ token }));
+    const query = new URL(context.req.url).searchParams;
+    const token = query.get("token")?.trim() ?? "";
+    const locale = resolveUiLocale(query.get("ui_locales") ?? query.get("lang"), context.req.header("accept-language"));
+    return activationHtml(context, renderActivationForm({ token, locale }));
   });
 
   app.post("/activate-account", async (context) => {
@@ -6435,6 +6437,12 @@ export const createApp = (options: AppOptions) => {
     const fields = browserForm
       ? ((await context.req.parseBody()) as Record<string, unknown>)
       : ((await context.req.json().catch(() => ({}))) as Record<string, unknown>);
+    // This is a presentation preference only; the activation contract and
+    // invitation verification do not depend on it.
+    const locale = resolveUiLocale(
+      browserForm && typeof fields.ui_locales === "string" ? fields.ui_locales : undefined,
+      context.req.header("accept-language")
+    );
     const invitationTokenFromBody = String(fields.invitation_token ?? "").trim();
     const invitationTokenFromQuery = new URL(context.req.url).searchParams.get("token")?.trim() ?? "";
     const invitationToken =
@@ -6446,7 +6454,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: "", error: "缺少激活码，请从邀请链接打开本页。" }),
+            renderActivationForm({ token: "", locale, error: "missingToken" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6456,7 +6464,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, error: "请输入收到邀请的邮箱。" }),
+            renderActivationForm({ token: invitationToken, locale, error: "missingEmail" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6466,7 +6474,7 @@ export const createApp = (options: AppOptions) => {
     if (browserForm && password !== String(fields.password_confirm ?? "")) {
       return activationHtml(
         context,
-        renderActivationForm({ token: invitationToken, error: "两次输入的密码不一致，请重新输入。" }),
+        renderActivationForm({ token: invitationToken, locale, error: "differentPasswords" }),
         400
       );
     }
@@ -6475,7 +6483,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, error: "密码至少需要 8 位。" }),
+            renderActivationForm({ token: invitationToken, locale, error: "shortPassword" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6505,7 +6513,7 @@ export const createApp = (options: AppOptions) => {
         return browserForm
           ? activationHtml(
               context,
-              renderActivationForm({ token: invitationToken, error: "邮箱与邀请不匹配，请确认输入的是收到邀请的邮箱。" }),
+              renderActivationForm({ token: invitationToken, locale, error: "emailMismatch" }),
               403
             )
           : context.json({ error: result.reason }, 403);
@@ -6515,7 +6523,7 @@ export const createApp = (options: AppOptions) => {
         return browserForm
           ? activationHtml(
               context,
-              renderActivationForm({ token: invitationToken, error: "激活链接无效或已过期，请联系邀请方重新签发。" }),
+              renderActivationForm({ token: invitationToken, locale, error: "invalidInvitation" }),
               400
             )
           : context.json({ error: result.reason }, 400);
@@ -6527,7 +6535,7 @@ export const createApp = (options: AppOptions) => {
               context,
               renderActivationForm({
                 token: invitationToken,
-                error: "此激活链接已被使用或账号已激活，请直接用邮箱和密码登录。"
+                locale, error: "usedInvitation"
               }),
               409
             )
@@ -6537,7 +6545,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, error: "账号已停用，无法激活，请联系邀请方。" }),
+            renderActivationForm({ token: invitationToken, locale, error: "disabled" }),
             403
           )
         : context.json({ error: result.reason }, 403);
@@ -6554,7 +6562,6 @@ export const createApp = (options: AppOptions) => {
     });
 
     if (browserForm) {
-      const locale = resolveUiLocale(undefined, context.req.header("accept-language"));
       // Activation has already succeeded. A temporary client-directory error
       // must not turn this completed action into a failed activation.
       const clients = await clientRepository.listByTenantId(result.user.tenantId).catch(() => []);
