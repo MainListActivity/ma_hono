@@ -753,7 +753,11 @@ describe("content_reader scope issuance", () => {
   it("rejects arbitrary claim injection and disallowed content databases", async () => {
     const client = createClient();
     const { app, authorizationCodeRepository } = await createContentReaderTestApp({
-      clients: [client]
+      clients: [client],
+      contentReaderPolicy: createContentReaderIssuancePolicy({
+        allowedClientIds: ["scope_client"],
+        allowedContentDatabases: ["platform_content", "_system"]
+      })
     });
     await seedAuthorizationCode({
       clientId: client.clientId,
@@ -780,6 +784,12 @@ describe("content_reader scope issuance", () => {
     expect(injected.status).toBe(400);
     expect(await injected.json()).toEqual({ error: "invalid_request" });
 
+    const invalidTarget = await callScopeEndpoint({
+      app, subjectToken: tokenBody.access_token, claims: contentReaderClaims({ db: "_system" })
+    });
+    expect(invalidTarget.status).toBe(400);
+    expect(await invalidTarget.json()).toEqual({ error: "invalid_scope" });
+
     const wrongDb = await callScopeEndpoint({
       app,
       subjectToken: tokenBody.access_token,
@@ -787,6 +797,39 @@ describe("content_reader scope issuance", () => {
     });
     expect(wrongDb.status).toBe(400);
     expect(await wrongDb.json()).toEqual({ error: "invalid_scope" });
+  });
+
+  it("checks a database name from the login hook before issuing tokens", async () => {
+    const client = createClient();
+    client.claimHookUrl = "https://hook.example.test/scope";
+    const { app, authorizationCodeRepository } = await createContentReaderTestApp({
+      clients: [client], users: [baseUser],
+      customClaims: [{
+        id: "claim_db", clientId: client.id, tenantId: client.tenantId, claimName: "db",
+        sourceType: "hook", fixedValue: null, userField: null, hookField: "db",
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
+      }],
+      claimHookFetcher: async () => ({ db: "_system" })
+    });
+    await seedAuthorizationCode({
+      clientId: client.clientId, code: "code-configuration",
+      codeRepository: authorizationCodeRepository, issuer: "https://idp.example.test/t/acme"
+    });
+    const exchangeResponse = await app.request("https://idp.example.test/t/acme/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${btoa(`${client.clientId}:${scopeClientSecret}`)}`
+      },
+      body: new URLSearchParams({
+        code: "code-configuration",
+        code_verifier: "verifier-123456",
+        grant_type: "authorization_code",
+        redirect_uri: "https://app.acme.test/callback"
+      }).toString()
+    });
+    expect(exchangeResponse.status).toBe(400);
+    expect(await exchangeResponse.json()).toMatchObject({ error: "invalid_grant" });
   });
 
   it("does not let configured/hook claims override content_reader purpose claims", async () => {

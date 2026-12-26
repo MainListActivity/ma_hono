@@ -343,20 +343,21 @@ describe("Scope endpoint", () => {
     // The resolver canonicalizes the short prefixed db; the long form is guarded here.
     ["https://surrealdb.com/db", "_system", "ws_alpha", 200],
     ["https://surrealdb.com/database", "_system", "ws_alpha", 400]
-  ] as const)("validates effective workspace DB: %s=%s, overlay=%s", async (key, fixed, target, status) => {
+  ] as const)("validates effective workspace DB (%#)", async (key, fixed, target, status) => {
     const client = createClient();
     const repo = new MemoryAccessTokenClaimsRepository();
-    await repo.createMany([{
-      id: "test-claim", clientId: client.id, tenantId: client.tenantId, claimName: key,
-      sourceType: "fixed", fixedValue: fixed, userField: null, hookField: null,
-      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
-    }]);
     const { app, authorizationCodeRepository, material } = await createScopeTestApp({
       clients: [client], accessTokenClaimsRepository: repo
     });
     const code = "synthetic-workspace-scope";
     await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer: "https://idp.example.test/t/acme" });
     const token = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: "https://idp.example.test/t/acme/token" });
+    // Configure the exchange independently of the initial grant.
+    await repo.createMany([{
+      id: "test-claim", clientId: client.id, tenantId: client.tenantId, claimName: key,
+      sourceType: "fixed", fixedValue: fixed, userField: null, hookField: null,
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
+    }]);
     const response = await callScopeEndpoint({ app, subjectToken: token.access_token,
       claims: { ac: "admin", ...(target === null ? {} : { db: target }) }
     });
