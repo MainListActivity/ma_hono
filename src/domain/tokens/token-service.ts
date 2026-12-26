@@ -406,17 +406,14 @@ const authenticateClient = async ({
 };
 
 const createSignedJwt = async ({
-  readerDatabase,
   claims,
   signer,
   tenantId
 }: {
-  readerDatabase?: string;
   claims: Record<string, unknown>;
   signer: SigningKeySigner;
   tenantId: string;
 }) => {
-  if (!validSigningDatabase(claims, readerDatabase)) throw new OwnerGrantDenied();
   const signingKeyMaterial = await signer.ensureActiveSigningKeyMaterial(tenantId);
   const privateKey = await importJWK(signingKeyMaterial.privateJwk, signingKeyMaterial.key.alg);
 
@@ -477,24 +474,22 @@ const mutableWorkspaceScopeClaimNames = new Map([
 // Inspect the effective grant after fixed/user/hook claims and request overrides.
 // Alternative SurrealDB database spellings cannot coexist with the canonical
 // workspace grant: consumers may reject duplicates or resolve them differently.
-const validSigningDatabase = (
+const isAllowedWorkspaceDatabaseGrant = (
   claims: Record<string, unknown>,
-  readerDatabase?: string,
-  contentDatabases: readonly string[] = []
+  contentDatabases: readonly string[]
 ): boolean => {
   for (const key of Object.keys(claims)) {
-    const name = key.toLowerCase().replace(/^(?:https?:\/\/)?surrealdb\.com\/(?:claims\/)?/u, "");
-    if (key !== "db" && (name === "db" || name === "database")) return false;
-    if (readerDatabase !== undefined && key !== "ac" && (name === "ac" || name === "access")) return false;
+    if (key !== "db" && /^(?:db|(?:https?:\/\/)?surrealdb\.com\/(?:claims\/)?(?:db|database))$/i.test(key)) {
+      return false;
+    }
   }
-  if (!Object.hasOwn(claims, "db")) return readerDatabase === undefined;
+  if (!Object.hasOwn(claims, "db")) return true;
   const db = claims.db;
   if (typeof db !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(db)) return false;
   const target = db.toLowerCase();
-  if (target === "_system") return false;
-  // Only the policy-checked exchange supplies this argument, never client claims.
-  if (readerDatabase !== undefined) return claims.ac === "content_reader" && db === readerDatabase;
-  return target !== "platform_content" && !contentDatabases.some(name => name.toLowerCase() === target);
+  return !["_system", "platform_content", ...contentDatabases].some(
+    (name) => name.toLowerCase() === target
+  );
 };
 
 const contentReaderScopeClaimNames = new Set([
@@ -730,7 +725,7 @@ const resolveConfiguredAccessTokenClaims = async ({
   return await resolveCustomClaims(customClaimConfigs, resolvedUser, claimHook, workspaceClaims);
 };
 
-const mintClientAccessToken = async ({
+export const issueClientAccessToken = async ({
   client,
   extraClaims = {},
   issuer,
@@ -752,7 +747,7 @@ const mintClientAccessToken = async ({
   tenantId: string;
   ttlSeconds?: number;
   username?: string;
-}, readerDatabase?: string): Promise<string> => {
+}): Promise<string> => {
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const resolvedAudience = client.accessTokenAudience ?? client.clientId;
   const accessTokenClaims = buildAccessTokenClaims({
@@ -773,14 +768,11 @@ const mintClientAccessToken = async ({
   // All direct mint paths are machine, delegated, template or re-scope paths, never owner web login.
   if (isCompanyOwnerGrant(accessTokenClaims)) throw new OwnerGrantDenied();
   return await createSignedJwt({
-    readerDatabase,
     claims: accessTokenClaims,
     signer,
     tenantId
   });
 };
-
-export const issueClientAccessToken = (input: Parameters<typeof mintClientAccessToken>[0]) => mintClientAccessToken(input);
 
 const resolveTokenTtlSeconds = async ({
   authMethod,
@@ -966,7 +958,6 @@ const issueTokenSet = async ({
     if (!principal || principal.id !== userId || principal.tenantId !== tenantId || principal.kind !== "human"
       || principal.status !== "active" || isUserExpired(principal, now)) throw new OwnerGrantDenied();
   }
-  if (!validSigningDatabase(accessTokenClaims)) throw new OwnerGrantDenied();
   const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
@@ -1246,7 +1237,7 @@ export const issueScopeToken = async ({
       };
     }
 
-    if (!validSigningDatabase(extraClaims, undefined, contentReaderPolicy?.allowedContentDatabases)) {
+    if (!isAllowedWorkspaceDatabaseGrant(extraClaims, contentReaderPolicy?.allowedContentDatabases ?? [])) {
       return {
         kind: "error", clientId, error: "invalid_scope", mode: scopeMode,
         status: 400, tenantId: issuerContext.tenant.id, userId
@@ -1396,7 +1387,7 @@ export const issueScopeToken = async ({
 
   const policy = contentReaderPolicy!;
 
-  if (contentClaims.db.toLowerCase() === "_system" || !policy.allowedContentDatabases.includes(contentClaims.db)) {
+  if (!policy.allowedContentDatabases.includes(contentClaims.db)) {
     return {
       kind: "error",
       clientId,
@@ -1461,7 +1452,7 @@ export const issueScopeToken = async ({
   }
 
   try {
-    const accessToken = await mintClientAccessToken({
+    const accessToken = await issueClientAccessToken({
       client,
       extraClaims: mergeContentReaderClaims({
         configuredClaims,
@@ -1479,7 +1470,7 @@ export const issueScopeToken = async ({
       subject: userId,
       tenantId: issuerContext.tenant.id,
       ttlSeconds: ttl.ttlSeconds
-    }, contentClaims.db);
+    });
 
     return {
       kind: "success",
@@ -1556,13 +1547,9 @@ const issueClientCredentialsToken = async ({
     client.id,
     issuerContext.tenant.id
   );
-  const extraClaims = resolveFixedCustomClaims(claimConfigs);
-  if (!validSigningDatabase(extraClaims)) {
-    return { kind: "error", clientId: client.clientId, error: "invalid_grant", status: 400 };
-  }
   const accessToken = await issueClientAccessToken({
     client,
-    extraClaims,
+    extraClaims: resolveFixedCustomClaims(claimConfigs),
     issuer: issuerContext.issuer,
     scope: "",
     signer,
@@ -2288,7 +2275,6 @@ const redeemAgentToken = async ({
     );
   }
 
-  if (!validSigningDatabase(fixedClaims)) return fail("invalid_grant", taskId);
   const accessToken = await issueClientAccessToken({
     client,
     // task and act are written last so no configured claim can shadow them.
