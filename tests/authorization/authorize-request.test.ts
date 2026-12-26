@@ -490,6 +490,13 @@ describe("/authorize", () => {
         user_id: "user_123"
       }
     });
+
+    const forced = await app.request(
+      `https://idp.example.test/t/acme/authorize?${authorizeQuery}&prompt=login`,
+      { headers: { "x-user-id": "user_123" } }
+    );
+    expect(forced.headers.get("location")).toContain("/login/acme");
+    expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(1);
   });
 
   it("audits and defers when the client requires consent review", async () => {

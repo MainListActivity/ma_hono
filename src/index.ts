@@ -45,6 +45,10 @@ const createKvBrowserSessionRepository = (
   db: D1Database,
   loginTiming?: RequestTiming
 ): BrowserSessionRepository => ({
+  async deleteByTokenHash(tokenHash: string) {
+    await kv.delete(userSessionPrefix + tokenHash);
+  },
+
   async create(session: BrowserSession): Promise<void> {
     const expirationTtl = Math.max(
       60,

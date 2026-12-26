@@ -282,6 +282,8 @@ class EmptyAuthenticationLoginChallengeRepository
 }
 
 class EmptyBrowserSessionRepository implements BrowserSessionRepository {
+  async deleteByTokenHash(): Promise<void> { return; }
+
   async create(): Promise<void> {
     return;
   }
@@ -1309,7 +1311,8 @@ export const createApp = (options: AppOptions) => {
     }
 
     const url = new URL(context.req.url);
-    const resolvedSession = await authorizeSessionResolver(context);
+    const prompts = (url.searchParams.get("prompt") ?? "").split(/\s+/u);
+    const resolvedSession = prompts.includes("login") ? null : await authorizeSessionResolver(context);
     const session =
       resolvedSession !== null && resolvedSession.tenantId !== issuerContext.tenant.id
         ? null
@@ -1332,7 +1335,7 @@ export const createApp = (options: AppOptions) => {
         codeChallengeMethod: url.searchParams.get("code_challenge_method")
       },
       session,
-      promptNone: (url.searchParams.get("prompt") ?? "").split(/\s+/u).includes("none"),
+      promptNone: prompts.includes("none"),
       resourcePolicy: mcpResourcePolicyFor(issuerContext)
     });
 
@@ -3740,6 +3743,48 @@ export const createApp = (options: AppOptions) => {
   app.post("/mfa/totp/enroll/finish", handleMfaTotpEnrollFinish);
 
   // OIDC protocol routes (host = o.{domain})
+  // Only the browser host receives the host-only session cookie. Native apps
+  // navigate here via the issuer and confirm locally. GET never signs out.
+  app.get("/t/:tenant/logout", async (context) => {
+    if (new URL(context.req.url).hostname !== authDomain) return context.notFound();
+    const slug = context.req.param("tenant");
+    if (!await tenantRepository.findBySlug(slug)) return context.notFound();
+    context.header("Cache-Control", "no-store");
+    context.header("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+    context.header("Referrer-Policy", "same-origin");
+    return context.html('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>退出登录 / Sign out</title><form method="post"><button>退出认证中心 / Sign out of the identity service</button></form>');
+  });
+
+  app.post("/t/:tenant/logout", async (context) => {
+    const host = "https://" + authDomain;
+    if (new URL(context.req.url).origin !== host) return context.notFound();
+    context.header("Cache-Control", "no-store");
+    const origin = context.req.header("Origin");
+    if (!origin || origin === "null") return context.body(null, 403);
+    const tenant = await tenantRepository.findBySlug(context.req.param("tenant"));
+    if (!tenant) return context.notFound();
+    if (origin !== host) {
+      const clients = await clientRepository.listByTenantId(tenant.id);
+      const trusted = clients.some(client => {
+        const entry = activationAppEntry([client], tenant.id, "en");
+        return entry && new URL(entry).origin === origin;
+      });
+      if (!trusted) return context.body(null, 403);
+    }
+    const sessionToken = getCookie(context, browserSessionCookieName);
+    if (sessionToken) {
+      const tokenHash = await sha256Base64Url(sessionToken);
+      const session = await browserSessionRepository.findByTokenHash(tokenHash);
+      if (!session || session.tenantId === tenant.id) {
+        await browserSessionRepository.deleteByTokenHash(tokenHash);
+        context.header("Set-Cookie", browserSessionCookieName + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+      }
+    }
+    return origin === host
+      ? context.text("已退出登录，可关闭此页。 / Signed out. You can close this page.")
+      : context.redirect(origin + "/auth/login?signedOut=1", 303);
+  });
+
   app.get("/authorize", handleAuthorize);
   app.get("/t/:tenant/authorize", handleAuthorize);
   app.get("/consent", handleConsentGet);
@@ -6565,7 +6610,12 @@ export const createApp = (options: AppOptions) => {
       // Activation has already succeeded. A temporary client-directory error
       // must not turn this completed action into a failed activation.
       const clients = await clientRepository.listByTenantId(result.user.tenantId).catch(() => []);
-      return activationHtml(context, renderActivationDone(locale, activationAppEntry(clients, result.user.tenantId, locale)));
+      const entry = activationAppEntry(clients, result.user.tenantId, locale);
+      // A per-activation account check, never an authentication credential.
+      // The fragment stays in the browser. No email or subject in the URL.
+      const nonce = crypto.randomUUID();
+      const digest = await sha256Base64Url(nonce + ":" + result.user.id);
+      return activationHtml(context, renderActivationDone(locale, entry && entry + "#activated=" + nonce + "." + digest));
     }
     return context.json({
           user: {
