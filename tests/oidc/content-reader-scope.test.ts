@@ -753,7 +753,11 @@ describe("content_reader scope issuance", () => {
   it("rejects arbitrary claim injection and disallowed content databases", async () => {
     const client = createClient();
     const { app, authorizationCodeRepository } = await createContentReaderTestApp({
-      clients: [client]
+      clients: [client],
+      contentReaderPolicy: createContentReaderIssuancePolicy({
+        allowedClientIds: ["scope_client"],
+        allowedContentDatabases: ["platform_content", "_system"]
+      })
     });
     await seedAuthorizationCode({
       clientId: client.clientId,
@@ -780,6 +784,12 @@ describe("content_reader scope issuance", () => {
     expect(injected.status).toBe(400);
     expect(await injected.json()).toEqual({ error: "invalid_request" });
 
+    const invalidTarget = await callScopeEndpoint({
+      app, subjectToken: tokenBody.access_token, claims: contentReaderClaims({ db: "_system" })
+    });
+    expect(invalidTarget.status).toBe(400);
+    expect(await invalidTarget.json()).toEqual({ error: "invalid_scope" });
+
     const wrongDb = await callScopeEndpoint({
       app,
       subjectToken: tokenBody.access_token,
@@ -787,6 +797,85 @@ describe("content_reader scope issuance", () => {
     });
     expect(wrongDb.status).toBe(400);
     expect(await wrongDb.json()).toEqual({ error: "invalid_scope" });
+  });
+
+  it.each([
+    ["workspace", "db", { db: "ws_a123", ac: "admin", can_create_workspace: true }],
+    ["participant", "db", { db: "ws_a123", ac: "participant", can_create_workspace: false }],
+    ["onboarding", "db", { can_create_workspace: true }],
+    ["legacy", "DB", { db: "ws_a123", ac: "admin", can_create_workspace: true }],
+  ] as const)("application login via confidential code exchange: %s", async (_, databaseKey, hook) => {
+    const client = createClient();
+    client.claimHookUrl = "https://hook.example.test/api/internal/idp/default-scope";
+    const customClaims = [ "ns", databaseKey, "ac", "can_create_workspace", "RL", "email" ].map(
+      (claimName): AccessTokenCustomClaim => {
+        const fixed = claimName === "ns" || claimName === "RL";
+        const field = claimName === "email";
+        return {
+          id: "field_" + claimName, clientId: client.id, tenantId: client.tenantId, claimName,
+          sourceType: fixed ? "fixed" : field ? "user_field" : "hook",
+          fixedValue: claimName === "ns" ? "main" : claimName === "RL" ? '["Owner"]' : null,
+          valueType: claimName === "RL" ? "json" : "string",
+          userField: field ? "email" : null, hookField: field || fixed ? null : claimName.toLowerCase(),
+          createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
+        };
+      }
+    );
+    const { app, authorizationCodeRepository, material } = await createContentReaderTestApp({
+      clients: [client], customClaims, claimHookFetcher: async () => hook
+    });
+    const issuer = "https://idp.example.test/t/acme";
+    const code = "app-code";
+    await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer });
+    const login = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: issuer + "/token" });
+    const key = await importJWK(material.key.publicJwk as JWK, "RS256");
+    const { payload } = await jwtVerify(login.access_token, key, { issuer });
+    expect(payload).not.toHaveProperty("DB");
+    expect(payload).toMatchObject({ ...hook, ns: "main", email: baseUser.email });
+    if (!("db" in hook)) {
+      expect(payload).not.toHaveProperty("db");
+      expect(payload).not.toHaveProperty("ac");
+      return;
+    }
+    const reader = await callScopeEndpoint({ app, subjectToken: login.access_token, claims: contentReaderClaims({ workspaceId: hook.db }) });
+    expect(reader.status).toBe(200);
+    const token = (await reader.json()) as { access_token: string };
+    const verified = await jwtVerify(token.access_token, key, { issuer });
+    expect(verified.payload).toMatchObject({ db: "platform_content", ac: "content_reader" });
+    expect(verified.payload).not.toHaveProperty("RL");
+  });
+
+  it("checks a database name from the login hook before issuing tokens", async () => {
+    const client = createClient();
+    client.claimHookUrl = "https://hook.example.test/scope";
+    const { app, authorizationCodeRepository } = await createContentReaderTestApp({
+      clients: [client], users: [baseUser],
+      customClaims: [{
+        id: "claim_db", clientId: client.id, tenantId: client.tenantId, claimName: "db",
+        sourceType: "hook", fixedValue: null, userField: null, hookField: "db",
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
+      }],
+      claimHookFetcher: async () => ({ db: "_system" })
+    });
+    await seedAuthorizationCode({
+      clientId: client.clientId, code: "code-configuration",
+      codeRepository: authorizationCodeRepository, issuer: "https://idp.example.test/t/acme"
+    });
+    const exchangeResponse = await app.request("https://idp.example.test/t/acme/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${btoa(`${client.clientId}:${scopeClientSecret}`)}`
+      },
+      body: new URLSearchParams({
+        code: "code-configuration",
+        code_verifier: "verifier-123456",
+        grant_type: "authorization_code",
+        redirect_uri: "https://app.acme.test/callback"
+      }).toString()
+    });
+    expect(exchangeResponse.status).toBe(400);
+    expect(await exchangeResponse.json()).toMatchObject({ error: "invalid_grant" });
   });
 
   it("does not let configured/hook claims override content_reader purpose claims", async () => {

@@ -307,6 +307,19 @@ describe("client_credentials grant", () => {
     expect(payload.sub).toBe(client.clientId);
   });
 
+  it.each([
+    ["db", "_system"], ["db", "PLATFORM_CONTENT"], ["DB", "_SYSTEM"],
+    ["database", "platform_content"], ["https://surrealdb.com/db", "_system"]
+  ])("checks the configured database name (%#)", async (claimName, fixedValue) => {
+    const client = await createMachineClient();
+    const { app } = await createTestApp({
+      client, claims: [makeClaim({ clientId: client.id, claimName, fixedValue })]
+    });
+    const response = await requestToken({ app, basic: { clientId: client.clientId, secret: "runner-secret" } });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_grant" });
+  });
+
   it("includes fixed claims, parsing json values into arrays", async () => {
     const client = await createMachineClient();
     const { app, material } = await createTestApp({
