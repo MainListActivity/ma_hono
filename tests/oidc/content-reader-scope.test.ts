@@ -1,3 +1,4 @@
+import { platformClaims } from "./platform-claims";
 import { exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT, type JWK } from "jose";
 import { describe, expect, it } from "vitest";
 
@@ -799,45 +800,52 @@ describe("content_reader scope issuance", () => {
     expect(await wrongDb.json()).toEqual({ error: "invalid_scope" });
   });
 
-  it.each([
-    ["workspace", "db", { db: "ws_a123", ac: "admin", can_create_workspace: true }],
-    ["participant", "db", { db: "ws_a123", ac: "participant", can_create_workspace: false }],
-    ["onboarding", "db", { can_create_workspace: true }],
-    ["legacy", "DB", { db: "ws_a123", ac: "admin", can_create_workspace: true }],
-  ] as const)("application login via confidential code exchange: %s", async (_, databaseKey, hook) => {
+  it.each(["web", "native", "legacy"] as const)("application login via fixed claims: %s", async profile => {
     const client = createClient();
-    client.claimHookUrl = "https://hook.example.test/api/internal/idp/default-scope";
-    const customClaims = [ "ns", databaseKey, "ac", "can_create_workspace", "RL", "email" ].map(
-      (claimName): AccessTokenCustomClaim => {
-        const fixed = claimName === "ns" || claimName === "RL";
-        const field = claimName === "email";
-        return {
-          id: "field_" + claimName, clientId: client.id, tenantId: client.tenantId, claimName,
-          sourceType: fixed ? "fixed" : field ? "user_field" : "hook",
-          fixedValue: claimName === "ns" ? "main" : claimName === "RL" ? '["Owner"]' : null,
-          valueType: claimName === "RL" ? "json" : "string",
-          userField: field ? "email" : null, hookField: field || fixed ? null : claimName.toLowerCase(),
-          createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
-        };
-      }
-    );
+    if (profile === "native") {
+      client.applicationType = "native";
+      client.clientProfile = "native";
+      client.tokenEndpointAuthMethod = "none";
+      client.clientSecretHash = null;
+    }
+    const customClaims = platformClaims(client, profile !== "native");
+    if (profile === "legacy") {
+      for (const c of customClaims) if (c.sourceType === "fixed") c.claimName = "https://surrealdb.com/" + c.claimName;
+    }
     const { app, authorizationCodeRepository, material } = await createContentReaderTestApp({
-      clients: [client], customClaims, claimHookFetcher: async () => hook
+      clients: [client], customClaims
     });
     const issuer = "https://idp.example.test/t/acme";
     const code = "app-code";
     await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer });
-    const login = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: issuer + "/token" });
+    const response = await app.request(issuer + "/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        ...(profile !== "native" ? { authorization: `Basic ${btoa(client.clientId + ":" + scopeClientSecret)}` } : {})
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code, code_verifier: "verifier-123456",
+        redirect_uri: client.redirectUris[0]!,
+        ...(profile === "native" ? { client_id: client.clientId } : {})
+      }).toString()
+    });
+    expect(response.status).toBe(200);
+    const login = await response.json() as { access_token: string };
     const key = await importJWK(material.key.publicJwk as JWK, "RS256");
     const { payload } = await jwtVerify(login.access_token, key, { issuer });
-    expect(payload).not.toHaveProperty("DB");
-    expect(payload).toMatchObject({ ...hook, ns: "main", email: baseUser.email });
-    if (!("db" in hook)) {
-      expect(payload).not.toHaveProperty("db");
-      expect(payload).not.toHaveProperty("ac");
-      return;
+    expect(payload).toMatchObject({ [profile === "legacy" ? "https://surrealdb.com/ns" : "ns"]: "main", db: "_system", ac: "madocs", email: baseUser.email });
+    if (profile === "web") expect(payload.email_verified).toBe(true);
+    if (profile === "native") return;
+    for (const db of ["_system", "platform_content"]) {
+      const denied = await callScopeEndpoint({ app, subjectToken: login.access_token, claims: { db, ac: "admin", RL: ["Owner"] } });
+      expect(denied.status).toBe(400);
     }
-    const reader = await callScopeEndpoint({ app, subjectToken: login.access_token, claims: contentReaderClaims({ workspaceId: hook.db }) });
+    const workspace = await callScopeEndpoint({ app, subjectToken: login.access_token, claims: { db: "ws_alpha", ac: "admin", RL: ["Owner"] } });
+    expect(workspace.status).toBe(200);
+    const scoped = await workspace.json() as { access_token: string };
+    expect((await jwtVerify(scoped.access_token, key, { issuer })).payload).toMatchObject({ db: "ws_alpha", ac: "admin" });
+    const reader = await callScopeEndpoint({ app, subjectToken: scoped.access_token, claims: contentReaderClaims() });
     expect(reader.status).toBe(200);
     const token = (await reader.json()) as { access_token: string };
     const verified = await jwtVerify(token.access_token, key, { issuer });
@@ -845,16 +853,40 @@ describe("content_reader scope issuance", () => {
     expect(verified.payload).not.toHaveProperty("RL");
   });
 
-  it("checks a database name from the login hook before issuing tokens", async () => {
+  it.each(["agent", "runner", "gateway", "automation", "migrator", "viewer"])(
+    "keeps configured application roles on code exchange (%#)", async ac => {
+      const client = createClient();
+      const customClaims = platformClaims(client).filter(c => c.sourceType === "fixed");
+      const values: Record<string, string> = { ns: "company", db: "main", ac };
+      for (const claim of customClaims) claim.fixedValue = values[claim.claimName]!;
+      const { app, authorizationCodeRepository, material } = await createContentReaderTestApp({ clients: [client], customClaims });
+      const issuer = "https://idp.example.test/t/acme";
+      const code = "app-role";
+      await seedAuthorizationCode({ clientId: client.clientId, code, codeRepository: authorizationCodeRepository, issuer });
+      const login = await exchangeCode({ app, clientId: client.clientId, code, requestUrl: issuer + "/token" });
+      const key = await importJWK(material.key.publicJwk as JWK, "RS256");
+      expect((await jwtVerify(login.access_token, key, { issuer })).payload).toMatchObject(values);
+    }
+  );
+
+  it.each(["hook", "user", "role", "access", "namespace", "alias", "content"])("checks claim provenance (%#)", async mode => {
     const client = createClient();
-    client.claimHookUrl = "https://hook.example.test/scope";
+    const customClaims = platformClaims(client);
+    const database = customClaims.find(c => c.claimName === "db")!;
+    if (mode === "hook") {
+      client.claimHookUrl = "https://hook.example.test/scope";
+      Object.assign(database, { sourceType: "hook", fixedValue: null, hookField: "db" });
+    }
+    if (mode === "user") Object.assign(database, { sourceType: "user_field", fixedValue: null, userField: "username" });
+    if (mode === "role" || mode === "alias") customClaims.push({
+      ...database, id: "extra", claimName: mode === "role" ? "RL" : "AC",
+      fixedValue: mode === "role" ? "Owner" : "admin"
+    });
+    if (mode === "content") database.fixedValue = "platform_content";
+    if (mode === "access") customClaims.find(c => c.claimName === "ac")!.fixedValue = "admin";
+    if (mode === "namespace") customClaims.find(c => c.claimName === "ns")!.fixedValue = "other";
     const { app, authorizationCodeRepository } = await createContentReaderTestApp({
-      clients: [client], users: [baseUser],
-      customClaims: [{
-        id: "claim_db", clientId: client.id, tenantId: client.tenantId, claimName: "db",
-        sourceType: "hook", fixedValue: null, userField: null, hookField: "db",
-        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z"
-      }],
+      clients: [client], users: [{ ...baseUser, username: "_system" }], customClaims,
       claimHookFetcher: async () => ({ db: "_system" })
     });
     await seedAuthorizationCode({

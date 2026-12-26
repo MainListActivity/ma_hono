@@ -88,13 +88,8 @@ export const resolveCustomClaims = async (
     });
   }
 
-  // Only a single, explicit workspace hook mapping can use this legacy spelling.
-  // Keep conflicting spellings visible to the signing guard.
-  const canonicalDbConfigured = claims.some(claim => normalizeCustomClaimName(claim.claimName) === "db");
   for (const claim of claims) {
-    const claimName = !canonicalDbConfigured && claim.sourceType === "hook"
-      && claim.hookField === "db" && claim.claimName === "DB"
-      ? "db" : normalizeCustomClaimName(claim.claimName);
+    const claimName = normalizeCustomClaimName(claim.claimName);
 
     if (claim.sourceType === "fixed") {
       if (claim.fixedValue !== null) {

@@ -406,17 +406,19 @@ const authenticateClient = async ({
 };
 
 const createSignedJwt = async ({
+  fixedPlatform = false,
   readerDatabase,
   claims,
   signer,
   tenantId
 }: {
+  fixedPlatform?: boolean;
   readerDatabase?: string;
   claims: Record<string, unknown>;
   signer: SigningKeySigner;
   tenantId: string;
 }) => {
-  if (!validSigningDatabase(claims, readerDatabase)) throw new OwnerGrantDenied();
+  if (!validSigningDatabase(claims, readerDatabase, [], fixedPlatform)) throw new OwnerGrantDenied();
   const signingKeyMaterial = await signer.ensureActiveSigningKeyMaterial(tenantId);
   const privateKey = await importJWK(signingKeyMaterial.privateJwk, signingKeyMaterial.key.alg);
 
@@ -480,7 +482,8 @@ const mutableWorkspaceScopeClaimNames = new Map([
 const validSigningDatabase = (
   claims: Record<string, unknown>,
   readerDatabase?: string,
-  contentDatabases: readonly string[] = []
+  contentDatabases: readonly string[] = [],
+  fixedPlatform = false
 ): boolean => {
   for (const key of Object.keys(claims)) {
     const name = key.toLowerCase().replace(/^(?:https?:\/\/)?surrealdb\.com\/(?:claims\/)?/u, "");
@@ -491,7 +494,13 @@ const validSigningDatabase = (
   const db = claims.db;
   if (typeof db !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(db)) return false;
   const target = db.toLowerCase();
-  if (target === "_system") return false;
+  if (target === "_system") {
+    const nsKey = Object.hasOwn(claims, "ns") ? "ns" : "https://surrealdb.com/ns";
+    return fixedPlatform && readerDatabase === undefined && db === "_system"
+      && claims[nsKey] === "main" && claims.ac === "madocs"
+      && Object.keys(claims).every(key => !/^(?:(?:https?:\/\/)?surrealdb\.com\/(?:claims\/)?)?(ns|namespace|ac|access|rl|roles|id)$/i.test(key)
+        || key === nsKey || key === "ac");
+  }
   // Only the policy-checked exchange supplies this argument, never client claims.
   if (readerDatabase !== undefined) return claims.ac === "content_reader" && db === readerDatabase;
   return target !== "platform_content" && !contentDatabases.some(name => name.toLowerCase() === target);
@@ -697,14 +706,14 @@ const resolveConfiguredAccessTokenClaims = async ({
   userRepository: UserRepository;
   userId: string;
   workspaceClaims?: Record<string, unknown>;
-}): Promise<Record<string, unknown> | null> => {
+}): Promise<{ claims: Record<string, unknown>; fixedPlatform: boolean } | null> => {
   const customClaimConfigs = await accessTokenClaimsRepository.listByClientIdAndTenantId(
     client.id,
     tenantId
   );
 
   if (customClaimConfigs.length === 0) {
-    return workspaceClaims ?? {};
+    return { claims: workspaceClaims ?? {}, fixedPlatform: false };
   }
 
   const resolvedUser = user ?? (await userRepository.findUserById(tenantId, userId));
@@ -727,7 +736,14 @@ const resolveConfiguredAccessTokenClaims = async ({
         }
       : undefined;
 
-  return await resolveCustomClaims(customClaimConfigs, resolvedUser, claimHook, workspaceClaims);
+  const claims = await resolveCustomClaims(customClaimConfigs, resolvedUser, claimHook, workspaceClaims);
+  // Provenance must come from the same configuration snapshot as the resolved claims.
+  const fixedPlatform = workspaceClaims === undefined && claims.db === "_system"
+    && Object.entries({ ns: "main", db: "_system", ac: "madocs" }).every(([key, value]) => {
+      const entries = customClaimConfigs.filter(c => c.claimName.replace(/^https:\/\/surrealdb\.com\//u, "") === key);
+      return entries.length === 1 && entries[0]?.sourceType === "fixed" && entries[0].fixedValue === value;
+    });
+  return { claims, fixedPlatform };
 };
 
 const mintClientAccessToken = async ({
@@ -914,7 +930,7 @@ const issueTokenSet = async ({
   userRepository: UserRepository;
   claimHookFetcher?: ClaimHookFetcher;
 }): Promise<OidcTokenSuccessResponse | null> => {
-  const extraClaims = await resolveConfiguredAccessTokenClaims({
+  const resolved = await resolveConfiguredAccessTokenClaims({
     accessTokenClaimsRepository,
     client,
     tenantId,
@@ -923,10 +939,11 @@ const issueTokenSet = async ({
     claimHookFetcher
   });
 
-  if (extraClaims === null) {
+  if (resolved === null) {
     return null;
   }
 
+  const { claims: extraClaims, fixedPlatform } = resolved;
   const ttlSeconds = ttlSecondsOverride ?? await resolveTokenTtlSeconds({
     authMethod,
     client,
@@ -966,7 +983,7 @@ const issueTokenSet = async ({
     if (!principal || principal.id !== userId || principal.tenantId !== tenantId || principal.kind !== "human"
       || principal.status !== "active" || isUserExpired(principal, now)) throw new OwnerGrantDenied();
   }
-  if (!validSigningDatabase(accessTokenClaims)) throw new OwnerGrantDenied();
+  if (!validSigningDatabase(accessTokenClaims, undefined, [], fixedPlatform)) throw new OwnerGrantDenied();
   const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
   const [idToken, accessToken, refresh] = await Promise.all([
     createSignedJwt({
@@ -976,6 +993,7 @@ const issueTokenSet = async ({
     }),
     createSignedJwt({
       claims: accessTokenClaims,
+      fixedPlatform,
       signer,
       tenantId
     }),
@@ -1207,7 +1225,7 @@ export const issueScopeToken = async ({
       };
     }
 
-    const extraClaims = await resolveConfiguredAccessTokenClaims({
+    const resolved = await resolveConfiguredAccessTokenClaims({
       accessTokenClaimsRepository,
       client,
       tenantId: issuerContext.tenant.id,
@@ -1218,7 +1236,7 @@ export const issueScopeToken = async ({
       workspaceClaims
     });
 
-    if (extraClaims === null) {
+    if (resolved === null) {
       return {
         kind: "error",
         clientId,
@@ -1246,6 +1264,7 @@ export const issueScopeToken = async ({
       };
     }
 
+    const extraClaims = resolved.claims;
     if (!validSigningDatabase(extraClaims, undefined, contentReaderPolicy?.allowedContentDatabases)) {
       return {
         kind: "error", clientId, error: "invalid_scope", mode: scopeMode,
@@ -1464,7 +1483,7 @@ export const issueScopeToken = async ({
     const accessToken = await mintClientAccessToken({
       client,
       extraClaims: mergeContentReaderClaims({
-        configuredClaims,
+        configuredClaims: configuredClaims.claims,
         contentClaims: {
           ac: contentClaims.ac,
           db: contentClaims.db,

@@ -1,3 +1,5 @@
+import { platformClaims } from "./platform-claims";
+import { MemoryAccessTokenClaimsRepository } from "../../src/adapters/db/memory/memory-access-token-claims-repository";
 import { exportJWK, generateKeyPair, importJWK, jwtVerify, type JWK } from "jose";
 import { describe, expect, it } from "vitest";
 
@@ -181,7 +183,10 @@ const appWithSigner = async (options: Parameters<typeof buildApp>[0] = {}) => {
   const app = buildApp(options);
   void signer;
   // createApp 的 signer 选项无法后置注入：重建带 signer 的 app。
+  const accessTokenClaimsRepository = new MemoryAccessTokenClaimsRepository();
+  await accessTokenClaimsRepository.createMany(platformClaims(options?.client ?? remoteClient()));
   const app2 = createApp({
+    accessTokenClaimsRepository,
     auditRepository: new MemoryAuditRepository(),
     authorizationCodeRepository: new MemoryAuthorizationCodeRepository(),
     clientRepository: new MemoryClientRepository([options?.client ?? remoteClient()]),
@@ -204,6 +209,19 @@ const appWithSigner = async (options: Parameters<typeof buildApp>[0] = {}) => {
 };
 
 describe("remote grant token exchange", () => {
+  it("keeps configured claims on exchange and refresh", async () => {
+    const { app, material } = await appWithSigner({ grants: [await makeGrant()] });
+    const key = await importJWK(material.key.publicJwk as JWK, "RS256");
+    const check = async (response: Response) => {
+      expect(response.status).toBe(200);
+      const body = await response.json() as { access_token: string; refresh_token: string };
+      const { payload } = await jwtVerify(body.access_token, key, { issuer: "https://idp.example.test/t/acme" });
+      expect(payload).toMatchObject({ ns: "main", db: "_system", ac: "madocs", email: testUser().email });
+      return body.refresh_token;
+    };
+    await check(await refresh(app, await check(await redeem(app))));
+  });
+
   it("redeems a code for RFC 8693 fields with refresh bound to the grant", async () => {
     const grant = await makeGrant();
     const refreshRepository = new MemoryRefreshTokenRepository();
