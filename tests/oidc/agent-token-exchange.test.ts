@@ -260,6 +260,19 @@ const verifyAccessToken = async (material: SigningKeyMaterial, token: string) =>
 const runnerBasic = { clientId: "company_runner", secret: "runner-secret" };
 
 describe("agent token exchange", () => {
+  it("checks the database name supplied by the claim source", async () => {
+    const source = await createClient({ clientId: "company_agent_claims", authMethod: "none", secret: null, grantTypes: [] });
+    const caller = await createClient({ agentClaimSourceClientId: source.clientId });
+    const { app } = await createTestApp({
+      clients: [caller, source],
+      claims: [makeClaim({ clientId: source.id, claimName: "db", fixedValue: "platform_content" })],
+      users: [makeUser({ id: "agent_1" })]
+    });
+    const response = await requestAgentToken({ app, basic: runnerBasic });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_grant" });
+  });
+
   it("issues a task-bound token with the agent as subject and the claim source's fixed claims", async () => {
     const source = await createClient({
       clientId: "company_agent_claims",
