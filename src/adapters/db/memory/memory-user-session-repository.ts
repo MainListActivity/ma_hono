@@ -8,6 +8,11 @@ export class MemoryUserSessionRepository implements BrowserSessionRepository {
     this.sessions = [...initialSessions];
   }
 
+  async deleteByTokenHash(tokenHash: string): Promise<void> {
+    const index = this.sessions.findIndex(session => session.tokenHash === tokenHash);
+    if (index >= 0) this.sessions.splice(index, 1);
+  }
+
   async create(session: BrowserSession): Promise<void> {
     this.sessions.push(session);
   }

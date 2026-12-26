@@ -156,7 +156,7 @@ export function activationAppEntry(clients: readonly Client[], tenantId: string,
     }
   }
   if (origins.size !== 1) return undefined;
-  const entry = new URL("/", [...origins][0]);
+  const entry = new URL("/auth/login", [...origins][0]);
   entry.searchParams.set("lang", locale);
   return entry.href;
 }
@@ -166,13 +166,13 @@ const doneCopy = {
     title: "激活完成", heading: "账号已激活",
     summary: "请回到应用页面，用你的邮箱和刚设置的密码登录。此链接已失效，可关闭本页。",
     entry: "进入工作区",
-    switchReminder: "如果进入的不是你的工作区，请切换账号。"
+    switchReminder: "请使用刚激活的账号登录。"
   },
   en: {
     title: "Activation complete", heading: "Your account is active",
     summary: "Return to the application and sign in with your email and new password. This activation link has expired; you can close this page.",
     entry: "Enter workspace",
-    switchReminder: "If you do not enter your own workspace, switch accounts."
+    switchReminder: "Sign in with the account you just activated."
   }
 };
 

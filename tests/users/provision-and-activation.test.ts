@@ -70,11 +70,11 @@ describe("activation completion navigation", () => {
       activationClient({ redirectUris: ["https://other.example.test/auth/callback"], tenantId: "other" }),
       activationClient({ redirectUris: ["https://third-party.example.test/auth/callback"], trustLevel: "third_party" }),
       activationClient({ redirectUris: ["https://other.example.test/auth/callback"], clientProfile: "db" })];
-    expect(activationAppEntry(clients, "tenant_acme", "zh")).toBe("https://app.example.test/?lang=zh");
-    expect(activationAppEntry(clients, "tenant_acme", "en")).toBe("https://app.example.test/?lang=en");
+    expect(activationAppEntry(clients, "tenant_acme", "zh")).toBe("https://app.example.test/auth/login?lang=zh");
+    expect(activationAppEntry(clients, "tenant_acme", "en")).toBe("https://app.example.test/auth/login?lang=en");
     const body = String(await renderActivationDone("en", activationAppEntry(clients, "tenant_acme", "en")));
     expect(body).toContain('lang="en"');
-    expect(body).toContain('href="https://app.example.test/?lang=en"');
+    expect(body).toContain('href="https://app.example.test/auth/login?lang=en"');
     expect(body).toContain("Enter workspace");
   });
 
@@ -1176,9 +1176,13 @@ describe("user provisioning and activation routes", () => {
     const body = await response.text();
     expect(body).toContain(`lang="${locale === "zh" ? "zh-CN" : "en"}"`);
     expect(body).toContain(locale === "zh" ? "账号已激活" : "Your account is active");
-    expect(body).toContain(`href="https://app.example.test/?lang=${locale}"`);
+    const entry = new URL(body.match(/href="(https:\/\/app[^"]+)"/u)![1]!);
+    expect(entry.pathname + entry.search).toBe(`/auth/login?lang=${locale}`);
+    const [nonce, digest] = entry.hash.slice("#activated=".length).split(".");
+    expect(nonce).toMatch(/^[a-f0-9-]{36}$/u);
+    expect(digest).toBe(await sha256Base64Url(nonce + ":" + userRepository.listUsers()[0]!.id));
     expect(body).toContain(locale === "zh" ? "进入工作区" : "Enter workspace");
-    expect(body).toContain(locale === "zh" ? "如果进入的不是你的工作区，请切换账号。" : "If you do not enter your own workspace, switch accounts.");
+    expect(body).toContain(locale === "zh" ? "请使用刚激活的账号登录。" : "Sign in with the account you just activated.");
     expect(body).not.toContain("browser-form@acme.test");
     // A GET request never discloses the consumed invitation state or account.
     const reopened = await app.request(invitationUrl.href, { headers: { "accept-language": opposite } });
@@ -1504,5 +1508,47 @@ describe("reissue activation route", () => {
       { method: "POST" }
     );
     expect(response.status).toBe(401);
+  });
+});
+
+describe("tenant browser sign-out", () => {
+  const endpoint = "https://auth.example.test/t/acme/logout";
+  async function fixture(tenantId = "tenant_acme") {
+    const sessions = new MemoryUserSessionRepository();
+    const { sessionToken } = await createBrowserSession({ sessionRepository: sessions, tenantId, userId: "previous" });
+    const app = createApp({
+      adminBootstrapPasswordHash: "", adminWhitelist: [], managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test",
+      tenantRepository: createTenantRepositoryWithAcmeTenant(),
+      browserSessionRepository: sessions, clientRepository: new MemoryClientRepository([activationClient()]),
+      totpRepository: new MemoryTotpRepository(), mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32)
+    });
+    const request = (origin: string, method = "POST") => app.request(endpoint + "?next=https://other.example.test", {
+      method, headers: { origin, cookie: "user_session=" + sessionToken }
+    });
+    return { request, read: () => authenticateBrowserSession({sessionRepository: sessions, sessionToken}) };
+  }
+  it("expires the browser cookie and invalidates the server session, with a fixed return path", async () => {
+    const { request, read } = await fixture();
+    expect((await request("https://other.example.test")).status).toBe(403);
+    expect(await read()).not.toBeNull();
+    const response = await request("https://app.example.test");
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("https://app.example.test/auth/login?signedOut=1");
+    expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(await read()).toBeNull();
+  });
+  it("requires confirmation for native browser navigation", async () => {
+    const { request, read } = await fixture();
+    expect(await (await request("", "GET")).text()).toContain("<form");
+    expect(await read()).not.toBeNull();
+    expect((await request("https://auth.example.test")).status).toBe(200);
+    expect(await read()).toBeNull();
+  });
+  it("preserves another tenant's login", async () => {
+    const { request, read } = await fixture("other");
+    expect((await request("https://app.example.test")).headers.has("set-cookie")).toBe(false);
+    expect(await read()).not.toBeNull();
   });
 });

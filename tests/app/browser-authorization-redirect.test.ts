@@ -11,3 +11,10 @@ it("moves browser authorization to the session host without changing OAuth param
   expect(browserAuthorizationRedirect(new Request(location), "o.example.test", "auth.example.test")).toBeNull();
   expect(browserAuthorizationRedirect(new Request("https://custom.example.test/authorize"), "o.example.test", "auth.example.test")).toBeNull();
 });
+
+it("moves desktop sign-out to the browser session host without redirecting POSTs", () => {
+  const url = "https://o.example.test/t/acme/logout";
+  const redirect = (method: string) => browserAuthorizationRedirect(new Request(url, { method }), "o.example.test", "auth.example.test");
+  expect(redirect("GET")?.headers.get("location")).toBe("https://auth.example.test/api/t/acme/logout");
+  expect(redirect("POST")).toBeNull();
+});
