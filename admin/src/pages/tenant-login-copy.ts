@@ -220,16 +220,19 @@ const withErrorAndMethodLabels = (messages: typeof chinese) => ({
     too_many_requests: messages.tooManyAttempts
   } as Record<string, string>,
   registerErrors: {
+    temporarily_unavailable: messages.signInTemporarilyUnavailable,
     email_already_exists: messages.emailExists,
     invalid_login_challenge: messages.expiredSession,
     invalid_request: messages.expiredSession
   } as Record<string, string>,
   passkeyLoginErrors: {
+    temporarily_unavailable: messages.signInTemporarilyUnavailable,
     invalid_credentials: messages.passkeyFailed,
     invalid_request: messages.expiredSession,
     passkey_disabled: messages.passkeyDisabled
   } as Record<string, string>,
   passkeyEnrollmentErrors: {
+    temporarily_unavailable: messages.signInTemporarilyUnavailable,
     authentication_required: messages.enrollmentRequiresSignIn,
     duplicate_credential: messages.duplicatePasskey,
     invalid_ceremony: messages.expiredEnrollment,

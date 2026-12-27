@@ -6,6 +6,7 @@ import {
 } from "./transactional-email";
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
 import { Hono, type Context } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { checkAuthLimit, recordAuthLimit } from "../lib/auth-availability";
 import { getCookie } from "hono/cookie";
 import { routePath } from "hono/route";
@@ -70,7 +71,7 @@ import type { AuthenticationLoginChallengeRepository } from "../domain/authentic
 import {
   findActiveLoginChallengeForTenant as findActiveLoginChallengeForTenantDomain
 } from "../domain/authentication/login-challenge";
-import type { BrowserSessionRepository } from "../domain/authentication/repository";
+import { BrowserSessionUnavailable, type BrowserSessionRepository } from "../domain/authentication/repository";
 import {
   authenticateBrowserSession,
   browserSessionCookieName,
@@ -282,7 +283,7 @@ class EmptyAuthenticationLoginChallengeRepository
 }
 
 class EmptyBrowserSessionRepository implements BrowserSessionRepository {
-  async deleteByTokenHash(): Promise<void> { return; }
+  async endCurrent(): Promise<never> { throw new BrowserSessionUnavailable(); }
 
   async create(): Promise<void> {
     return;
@@ -624,6 +625,25 @@ function basicAuthorizationClientId(header: string | undefined): string {
   }
 }
 
+// Session storage uncertainty has a distinct, non-redirecting retry response.
+// Do not pass an unconfirmed identity into any authorization flow.
+async function withBrowserSessionAvailability<T>(context: Context, run: () => Promise<T> | T): Promise<T> {
+  try { return await run(); }
+  catch (error) {
+    if (!(error instanceof BrowserSessionUnavailable)) throw error;
+    const page = context.req.method === "GET" || context.req.path.endsWith("/logout");
+    const headers = {
+      "Cache-Control": "no-store",
+      "Retry-After": "3",
+      "Content-Type": page ? "text/html; charset=utf-8" : "application/json; charset=utf-8"
+    };
+    const body = page
+      ? '<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>请稍后重试 / Try again</title><main><h1>暂时无法确认登录状态</h1><p>请稍后重试，或返回原应用重新打开登录。</p><p lang="en">Sign-in could not be confirmed. Try again later, or restart sign-in from the original app.</p></main></html>'
+      : JSON.stringify({ error: "temporarily_unavailable" });
+    throw new HTTPException(503, { res: new Response(body, { status: 503, headers }) });
+  }
+}
+
 export const createApp = (options: AppOptions) => {
   const app = new Hono();
 
@@ -715,9 +735,17 @@ export const createApp = (options: AppOptions) => {
   const consentChallengeRepository =
     options.consentChallengeRepository ?? new EmptyConsentChallengeRepository();
   const consentUiEnabled = options.consentChallengeRepository !== undefined;
-  const authorizeSessionResolver = options.authorizeSessionResolver ?? (async () => null);
+  const resolveAuthorizeSession = options.authorizeSessionResolver ?? (async () => null);
+  const authorizeSessionResolver = (context: Context) =>
+    withBrowserSessionAvailability(context, () => resolveAuthorizeSession(context));
   const browserSessionRepository =
     options.browserSessionRepository ?? new EmptyBrowserSessionRepository();
+  const issueBrowserSession = (context: Context, tenantId: string, userId: string) =>
+    withBrowserSessionAvailability(context, () => createBrowserSession({
+      sessionRepository: browserSessionRepository,
+      currentSessionToken: getCookie(context, browserSessionCookieName),
+      tenantId, userId
+    }));
   const accessTokenClaimsRepository =
     options.accessTokenClaimsRepository ?? new EmptyAccessTokenClaimsRepository();
   const clientAuthMethodPolicyRepository =
@@ -919,10 +947,10 @@ export const createApp = (options: AppOptions) => {
   // Returns the user behind the user_session cookie when the session belongs to this tenant.
   // Eligibility of the user itself (active, human, not expired) is checked by the passkey service.
   const resolveSessionUserId = async (context: Context, tenantId: string): Promise<string | null> => {
-    const session = await authenticateBrowserSession({
+    const session = await withBrowserSessionAvailability(context, () => authenticateBrowserSession({
       sessionRepository: browserSessionRepository,
       sessionToken: getCookie(context, browserSessionCookieName) ?? ""
-    });
+    }));
 
     return session !== null && session.tenantId === tenantId ? session.userId : null;
   };
@@ -1879,11 +1907,7 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: browserSessionRepository,
-      tenantId: result.user.tenantId,
-      userId: result.user.id
-    });
+    const { session, sessionToken } = await issueBrowserSession(context, result.user.tenantId, result.user.id);
 
     await recordAuditEventBestEffort({
       actorType: "end_user",
@@ -2173,11 +2197,7 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: browserSessionRepository,
-      tenantId: result.user.tenantId,
-      userId: result.user.id
-    });
+    const { session, sessionToken } = await issueBrowserSession(context, result.user.tenantId, result.user.id);
 
     await recordAuditEventBestEffort({
       actorType: "end_user",
@@ -2537,11 +2557,7 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
 
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: browserSessionRepository,
-      tenantId: result.user.tenantId,
-      userId: result.user.id
-    });
+    const { session, sessionToken } = await issueBrowserSession(context, result.user.tenantId, result.user.id);
 
     await recordAuditEventBestEffort({
       actorType: "end_user",
@@ -2675,11 +2691,7 @@ export const createApp = (options: AppOptions) => {
     challenge: import("../domain/authorization/types").LoginChallenge,
     userId: string
   ): Promise<Response> => {
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: browserSessionRepository,
-      tenantId: challenge.tenantId,
-      userId
-    });
+    const { session, sessionToken } = await issueBrowserSession(context, challenge.tenantId, userId);
 
     context.header(
       "Set-Cookie",
@@ -3774,9 +3786,9 @@ export const createApp = (options: AppOptions) => {
     const sessionToken = getCookie(context, browserSessionCookieName);
     if (sessionToken) {
       const tokenHash = await sha256Base64Url(sessionToken);
-      const session = await browserSessionRepository.findByTokenHash(tokenHash);
-      if (!session || session.tenantId === tenant.id) {
-        await browserSessionRepository.deleteByTokenHash(tokenHash);
+      const ended = await withBrowserSessionAvailability(context, () =>
+        browserSessionRepository.endCurrent(tokenHash, tenant.id, "logout"));
+      if (ended !== "foreign") {
         context.header("Set-Cookie", browserSessionCookieName + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
       }
     }
@@ -4344,11 +4356,7 @@ export const createApp = (options: AppOptions) => {
     });
     await userRepository.upsertPasswordCredential(credential);
 
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: browserSessionRepository,
-      tenantId: newUser.tenantId,
-      userId: newUser.id
-    });
+    const { session, sessionToken } = await issueBrowserSession(context, newUser.tenantId, newUser.id);
 
     await recordAuditEventBestEffort({
       actorType: "end_user",

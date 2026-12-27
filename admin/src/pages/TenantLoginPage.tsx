@@ -602,7 +602,9 @@ function MfaTotpVerifyView({
         error?: string; remaining_attempts?: number; redirect_uri?: string
       };
       if (body.redirect_uri) { window.location.href = body.redirect_uri; return; }
-      if (body.error === "challenge_invalidated") {
+      if (body.error === "temporarily_unavailable") {
+        setError(copy.signInTemporarilyUnavailable);
+      } else if (body.error === "challenge_invalidated") {
         setError(copy.tooManyAttempts);
       } else {
         setError(copy.invalidCode(body.remaining_attempts));
@@ -649,7 +651,9 @@ function MfaPasskeyStepUpView({
       const res = await mfaPasskeyFinish(tenantSlug, loginChallenge, start.options.challenge, credential);
       const body = await res.json().catch(() => ({})) as { error?: string; redirect_uri?: string };
       if (body.redirect_uri) { window.location.href = body.redirect_uri; return; }
-      if (body.error === "challenge_invalidated") {
+      if (body.error === "temporarily_unavailable") {
+        setError(copy.signInTemporarilyUnavailable);
+      } else if (body.error === "challenge_invalidated") {
         setError(copy.tooManyAttempts);
       } else {
         setError(copy.passkeyRetry);
@@ -719,7 +723,9 @@ function MfaEnrollTotpView({
       const res = await mfaEnrollFinish(tenantSlug, loginChallenge, code);
       const body = await res.json().catch(() => ({})) as { error?: string; redirect_uri?: string };
       if (body.redirect_uri) { window.location.href = body.redirect_uri; return; }
-      if (body.error === "challenge_invalidated") {
+      if (body.error === "temporarily_unavailable") {
+        setError(copy.signInTemporarilyUnavailable);
+      } else if (body.error === "challenge_invalidated") {
         setError(copy.tooManyAttempts);
       } else {
         setError(copy.invalidCodeRetry);
@@ -794,7 +800,7 @@ function MagicLinkConsuming({
   token: string;
 }) {
   const copy = useContext(LoginCopyContext);
-  const [error, setError] = useState<"expiredMagicLink" | "magicLinkVerificationFailed" | null>(null);
+  const [error, setError] = useState<"expiredMagicLink" | "magicLinkVerificationFailed" | "signInTemporarilyUnavailable" | null>(null);
 
   useEffect(() => {
     consumeMagicLink(tenantSlug, token).then(async res => {
@@ -802,7 +808,7 @@ function MagicLinkConsuming({
         const body = await res.json().catch(() => ({})) as { redirect_uri?: string };
         if (body.redirect_uri) { window.location.href = body.redirect_uri; return; }
       }
-      setError("expiredMagicLink");
+      setError(res.status === 503 ? "signInTemporarilyUnavailable" : "expiredMagicLink");
     }).catch(() => {
       setError("magicLinkVerificationFailed");
     });
@@ -811,7 +817,7 @@ function MagicLinkConsuming({
   if (error) {
     return (
       <div style={{ textAlign: "center", padding: "24px 0" }}>
-        <h3 className="font-serif" style={{ margin: "0 0 8px", fontWeight: 600, fontSize: "18px", color: "var(--accent-orange)" }}>{copy.invalidLink}</h3>
+        <h3 className="font-serif" style={{ margin: "0 0 8px", fontWeight: 600, fontSize: "18px", color: "var(--accent-orange)" }}>{error === "signInTemporarilyUnavailable" ? copy.signInFailed : copy.invalidLink}</h3>
         <p style={{ fontSize: "13px", color: "var(--text-secondary)" }}>{copy[error]}</p>
       </div>
     );
