@@ -1,5 +1,5 @@
 import { sha256Base64Url } from "../../lib/hash";
-import type { BrowserSessionRepository } from "./repository";
+import { BrowserSessionUnavailable, type BrowserSessionRepository } from "./repository";
 import type { BrowserSession } from "./types";
 
 export const browserSessionCookieName = "user_session";
@@ -35,12 +35,14 @@ export const createBrowserSession = async ({
   lifetimeMs = defaultBrowserSessionLifetimeMs,
   now = new Date(),
   sessionRepository,
+  currentSessionToken,
   tenantId,
   userId
 }: {
   lifetimeMs?: number;
   now?: Date;
   sessionRepository: BrowserSessionRepository;
+  currentSessionToken?: string;
   tenantId: string;
   userId: string;
 }): Promise<{
@@ -57,6 +59,12 @@ export const createBrowserSession = async ({
     createdAt: now.toISOString()
   };
 
+  if (currentSessionToken) {
+    const result = await sessionRepository.endCurrent(
+      await sha256Base64Url(currentSessionToken), tenantId, "replace"
+    );
+    if (result === "alreadyEnded") throw new BrowserSessionUnavailable();
+  }
   await sessionRepository.create(session);
 
   return {

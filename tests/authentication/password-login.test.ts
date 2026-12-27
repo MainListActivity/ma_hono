@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { getCookie } from "hono/cookie";
+import { authenticateBrowserSession, browserSessionCookieName } from "../../src/domain/authentication/session-service";
+import { BrowserSessionUnavailable } from "../../src/domain/authentication/repository";
+import { provisionUser } from "../../src/domain/users/provision-user";
+import { activateUser } from "../../src/domain/users/activate-user";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
@@ -1050,5 +1055,231 @@ describe("password login", () => {
     expect(authorizationCodeRepository.listAuthorizationCodes()[0]).toMatchObject({
       userId: "user_named"
     });
+  });
+});
+
+describe("normal browser-session replacement", () => {
+  it("keeps the unrelated browser and the newly signed-in account", async () => {
+    const now = new Date().toISOString();
+    const exampleUsers = ["example-a", "example-b"].map(username => ({
+      id: username, tenantId: "tenant_acme", email: username + "@example.invalid",
+      emailVerified: true, username, displayName: username, status: "active" as const,
+      createdAt: now, updatedAt: now,
+    }));
+    const examplePasswords = exampleUsers.map(() => "Example fixture only " + crypto.randomUUID());
+    const sessionRepository = new MemoryUserSessionRepository();
+    const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
+    const loginChallengeRepository = new TestLoginChallengeRepository(
+      await Promise.all(["example-other", "example-first", "example-next"].map(token => buildChallenge({ token })))
+    );
+    const userRepository = new MemoryUserRepository({
+      policies: [{ tenantId: "tenant_acme", password: { enabled: true },
+        emailMagicLink: { enabled: true }, passkey: { enabled: true } }],
+      users: exampleUsers,
+      passwordCredentials: await Promise.all(exampleUsers.map(async (user, i) => ({
+        id: "example-credential-" + i, tenantId: user.tenantId, userId: user.id,
+        passwordHash: await hashPassword(examplePasswords[i]), createdAt: now, updatedAt: now,
+      }))),
+    });
+    const app = createApp({
+      authorizationCodeRepository, browserSessionRepository: sessionRepository,
+      clientRepository: new MemoryClientRepository(clients),
+      loginChallengeLookupRepository: loginChallengeRepository, loginChallengeRepository,
+      adminBootstrapPasswordHash: "", adminWhitelist: [], managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test", tenantRepository,
+      totpRepository: new MemoryTotpRepository(), mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32), userRepository,
+    });
+
+    // The isolated browser transport accepts the normal Set-Cookie response
+    // and sends only its current cookie on the next ordinary sign-in. No
+    // cookie value is returned to the test or retained after replacement.
+    function browser() {
+      let currentCookie: string | undefined;
+      return async (index: number, challenge: string) => {
+        const response = await app.request("https://idp.example.test/login/acme/password", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded",
+            ...(currentCookie ? { cookie: currentCookie } : {}) },
+          body: new URLSearchParams({
+            login_challenge: challenge, username: exampleUsers[index].username,
+            password: examplePasswords[index],
+          }),
+        });
+        expect(response.status).toBe(200);
+        const cookie = response.headers.get("set-cookie");
+        expect(Boolean(cookie)).toBe(true);
+        currentCookie = cookie?.split(";", 1)[0];
+      };
+    }
+    const otherBrowser = browser();
+    const currentBrowser = browser();
+    await otherBrowser(0, "example-other");
+    const other = sessionRepository.listSessions().map(({ id, userId }) => ({ id, userId }));
+    expect(other).toHaveLength(1);
+    await currentBrowser(0, "example-first");
+    expect(sessionRepository.listSessions()).toHaveLength(2);
+    await currentBrowser(1, "example-next");
+    const summaries = sessionRepository.listSessions().map(({ id, userId }) => ({ id, userId }));
+    // Report only counts and boolean metadata, never old credentials.
+    expect(summaries.some(row => row.id === other[0].id)).toBe(true);
+    expect(summaries.filter(row => row.userId === "example-a").length).toBe(1);
+    expect(summaries.filter(row => row.userId === "example-b").length).toBe(1);
+    expect(summaries.length).toBe(2);
+  });
+});
+
+describe("normal client sign-in and sign-out contracts", () => {
+  it.each(["native", "operations", "owner"] as const)("preserves the registered %s client's normal lifecycle", async profile => {
+    const userRepository = new MemoryUserRepository({
+      policies: [{ tenantId: "tenant_acme", password: { enabled: true },
+        emailMagicLink: { enabled: true }, passkey: { enabled: true } }],
+    });
+    const provision = (label: string) => provisionUser({
+      tenantId: "tenant_acme", email: label + "@example.invalid", username: label,
+      displayName: "Example account", userRepository
+    });
+    const first = await provision("example-first");
+    const next = await provision("example-next");
+    const password = "Example fixture only " + crypto.randomUUID();
+    const activate = async (entry: typeof first) => {
+      const result = await activateUser({
+        email: entry.user.email, invitationToken: entry.invitationToken, password, userRepository
+      });
+      expect(result.ok).toBe(true);
+    };
+    await activate(first);
+
+    const callback = profile === "native" ? "http://127.0.0.1:43123/callback"
+      : "https://" + profile + ".example.invalid/auth/callback";
+    const client: Client = {
+      ...clients[0], id: "example-client-record", clientId: "example-client",
+      clientName: "Example client", applicationType: profile === "native" ? "native" : "web",
+      clientProfile: profile === "native" ? "native" : "web", redirectUris: [callback],
+      tokenEndpointAuthMethod: "none", clientSecretHash: null,
+    };
+    const sessions = new MemoryUserSessionRepository();
+    const authorizationCodes = new MemoryAuthorizationCodeRepository();
+    const challengeRepository = new TestLoginChallengeRepository();
+    const origin = "https://auth.example.test";
+    let unavailable = false;
+    const app = createApp({
+      browserSessionRepository: sessions, authorizationCodeRepository: authorizationCodes,
+      clientRepository: new MemoryClientRepository([client]), loginChallengeLookupRepository: challengeRepository,
+      loginChallengeRepository: challengeRepository, userRepository, tenantRepository,
+      ownerPolicy: profile === "owner"
+        ? { tenant: "tenant_acme", client: client.clientId, subjects: new Set([first.user.id, next.user.id]) }
+        : undefined,
+      authorizeSessionResolver: async context => {
+        if (unavailable) throw new BrowserSessionUnavailable();
+        const session = await authenticateBrowserSession({
+          sessionRepository: sessions, sessionToken: getCookie(context, browserSessionCookieName) ?? ""
+        });
+        return session ? { tenantId: session.tenantId, userId: session.userId } : null;
+      },
+      adminBootstrapPasswordHash: "", adminWhitelist: [], managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test",
+      totpRepository: new MemoryTotpRepository(), mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32),
+    });
+
+    // The normal synthetic browser transport keeps only the current cookie.
+    // No previous cookie or authorization code is returned to assertions.
+    function browser() {
+      let current: string | undefined;
+      async function request(path: string, init: RequestInit = {}) {
+        const headers = new Headers(init.headers);
+        if (current) headers.set("cookie", current);
+        const response = await app.request(origin + path, { ...init, headers });
+        const cookie = response.headers.get("set-cookie");
+        if (cookie) current = cookie.includes("Max-Age=0") ? undefined : cookie.split(";", 1)[0];
+        return response;
+      }
+      const auth = (prompt?: string) => request("/t/acme/authorize?" + new URLSearchParams({
+        client_id: client.clientId, redirect_uri: callback, response_type: "code",
+        scope: "openid", code_challenge: "a".repeat(43), code_challenge_method: "S256",
+        ...(prompt ? { prompt } : {})
+      }));
+      async function begin() {
+        const response = await auth("login");
+        expect(response.status).toBe(302);
+        const target = new URL(response.headers.get("location")!);
+        expect(target.origin + target.pathname).toBe(origin + "/login/acme");
+        return target.searchParams.get("login_challenge")!;
+      }
+      const finish = (challenge: string, entry: typeof first) => request("/login/acme/password", {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ login_challenge: challenge, username: entry.user.username!, password }),
+      });
+      async function signIn(entry: typeof first) {
+        const response = await finish(await begin(), entry);
+        expect(response.status).toBe(200);
+        const target = new URL((await response.json() as { redirect_uri: string }).redirect_uri);
+        expect(target.origin + target.pathname).toBe(callback);
+        expect(target.searchParams.has("code")).toBe(true);
+      }
+      async function confirm(entry: typeof first, prompt?: string) {
+        const response = await auth(prompt);
+        expect(response.status).toBe(302);
+        const target = new URL(response.headers.get("location")!);
+        expect(target.origin + target.pathname).toBe(callback);
+        expect(target.searchParams.has("code")).toBe(true);
+        expect(authorizationCodes.listAuthorizationCodes().at(-1)?.userId === entry.user.id).toBe(true);
+      }
+      const signOut = () => request("/t/acme/logout", { method: "POST",
+        headers: { origin: profile === "native" ? origin : new URL(callback).origin } });
+      return { request, auth, begin, finish, signIn, confirm, signOut };
+    }
+
+    const other = browser(), current = browser();
+    await other.signIn(first);
+    await current.signIn(first);
+    expect(sessions.listSessions().length).toBe(2);
+    await activate(next);
+    expect(sessions.listSessions().length).toBe(2);
+
+    // Two concurrently initiated normal sign-ins from this one browser.
+    // Only the winning lifecycle operation may report success.
+    const challenges = await Promise.all([current.begin(), current.begin()]);
+    const results = await Promise.all(challenges.map(challenge => current.finish(challenge, next)));
+    expect(results.map(response => response.status).sort()).toEqual([200, 503]);
+    const retry = results.find(response => response.status === 503)!;
+    expect(retry.headers.get("set-cookie")).toBeNull();
+    expect(await retry.json()).toEqual({ error: "temporarily_unavailable" });
+    expect(sessions.listSessions().filter(row => row.userId === first.user.id).length).toBe(1);
+    expect(sessions.listSessions().filter(row => row.userId === next.user.id).length).toBe(1);
+
+    await current.confirm(next); // normal new view
+    await current.confirm(next); // ordinary refreshed entry
+    await current.confirm(next, "none"); // normal silent authorization
+    await other.confirm(first, "none");
+
+    unavailable = true;
+    const before = authorizationCodes.listAuthorizationCodes().length;
+    const unavailableResponse = await current.auth();
+    expect(unavailableResponse.status).toBe(503);
+    expect(unavailableResponse.headers.get("location")).toBeNull();
+    expect(await unavailableResponse.text()).toContain("Try again");
+    expect(authorizationCodes.listAuthorizationCodes().length).toBe(before);
+    unavailable = false;
+
+    const signedOut = await current.signOut();
+    if (profile === "native") {
+      expect(signedOut.status).toBe(200);
+      expect(signedOut.headers.get("location")).toBeNull();
+    } else {
+      expect(signedOut.status).toBe(303);
+      expect(signedOut.headers.get("location")).toBe(new URL(callback).origin + "/auth/login?signedOut=1");
+    }
+    // Cancellation leaves a signed-out browser. Silent continuation may not
+    // silently sign back in; a new ordinary sign-in remains available.
+    const cancelled = await current.auth("none");
+    expect(cancelled.status).toBe(302);
+    const cancelledTarget = new URL(cancelled.headers.get("location")!);
+    expect(cancelledTarget.searchParams.get("error")).toBe("login_required");
+    expect(cancelledTarget.searchParams.has("code")).toBe(false);
+    await current.signIn(next);
+    await current.confirm(next, "none");
+    await other.confirm(first, "none");
   });
 });

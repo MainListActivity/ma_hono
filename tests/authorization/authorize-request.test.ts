@@ -1113,9 +1113,10 @@ describe("worker entrypoint wiring", () => {
       mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository()
     }));
     const totpKeyBytes3 = new Uint8Array(32).fill(0);
+    const sessionDb = { prepare: vi.fn(() => ({bind: () => ({ first: async () => null })})) } as unknown as D1Database;
     const readRuntimeConfig = vi.fn(() => ({
       adminSessionsKv: {} as KVNamespace,
-      db: {} as D1Database,
+      db: sessionDb,
       keyMaterialBucket: {
         get: vi.fn(async (key: string) =>
           key === "totp-encryption-key"

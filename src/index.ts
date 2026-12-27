@@ -18,13 +18,11 @@ import {
   loadPlatformConfig,
   loadTestUserDisableEmailPattern
 } from "./config/platform-config";
-import type { BrowserSessionRepository } from "./domain/authentication/repository";
+import { createKvBrowserSessionRepository, pruneBrowserSessionEndings } from "./domain/authentication/browser-session-lifecycle";
 import {
   browserSessionCookieName
 } from "./domain/authentication/session-service";
-import type { BrowserSession } from "./domain/authentication/types";
 import { sha256Base64Url } from "./lib/hash";
-import { isAccountEmailSessionCurrent } from "./domain/messaging/account-email";
 import { receiveDelivery } from "./domain/transactional-email/delivery";
 import { resolveMailOptions, unavailableMailSetupTenants } from "./app/mail-policy";
 import { runMailSmoke } from "./domain/transactional-email/smoke";
@@ -37,45 +35,7 @@ import { createD1AuthRateLimiter } from "./domain/security/auth-rate-limit";
 
 type RuntimeEnv = Record<string, unknown>;
 
-const userSessionPrefix = "user_session:";
 let requestMetricsRecorder: RequestMetricsRecorder | undefined;
-
-const createKvBrowserSessionRepository = (
-  kv: KVNamespace,
-  db: D1Database,
-  loginTiming?: RequestTiming
-): BrowserSessionRepository => ({
-  async deleteByTokenHash(tokenHash: string) {
-    await kv.delete(userSessionPrefix + tokenHash);
-  },
-
-  async create(session: BrowserSession): Promise<void> {
-    const expirationTtl = Math.max(
-      60,
-      Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000)
-    );
-
-    const put = () => kv.put(`${userSessionPrefix}${session.tokenHash}`, JSON.stringify(session), { expirationTtl });
-    await (loginTiming ? loginTiming.measure("io.session.kv.write", put, "private") : put());
-  },
-
-  async findByTokenHash(tokenHash: string): Promise<BrowserSession | null> {
-    const get = () => kv.get(`${userSessionPrefix}${tokenHash}`);
-    const storedSession = await (loginTiming ? loginTiming.measure("io.session.kv.read", get, "private") : get());
-
-    if (storedSession === null) {
-      return null;
-    }
-
-    try {
-      const parsed = JSON.parse(storedSession) as BrowserSession;
-      const check = () => isAccountEmailSessionCurrent(db, parsed);
-      return await (loginTiming ? loginTiming.measure("io.session.d1.check", check, "private") : check()) ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-});
 
 const getCookieValue = (cookieHeader: string | null | undefined, name: string) => {
   if (cookieHeader === undefined || cookieHeader === null) {
@@ -377,6 +337,8 @@ const runtime = {
         await runtimeConfig.db.prepare("DELETE FROM request_metrics_minute WHERE minute_ts < ?")
           .bind(Date.now() - 7 * 24 * 3600 * 1000)
           .run();
+        try { await pruneBrowserSessionEndings(runtimeConfig.db); }
+        catch { console.warn("Browser session ending maintenance delayed"); }
         await drainMailAlerts(runtimeConfig.db, readMailAlertConfig(env));
         await beforeUserPurge();
         const repositories = await createRuntimeRepositories(runtimeConfig);
