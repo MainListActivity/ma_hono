@@ -3495,11 +3495,13 @@ export const createApp = (options: AppOptions) => {
     }
 
     const result = await introspectAccessToken({
+      accessTokenClaimsRepository,
       accessTokenIssuanceRepository,
       accessTokenRevocationRepository,
       clientRepository,
       cloudAgentRepository,
       issuerContext,
+      managedMcpResourcePolicy: mcpResourcePolicyFor(issuerContext),
       request: {
         authorizationHeader: context.req.header("authorization"),
         requestedClientId: formData.get("client_id")?.toString() ?? null,
@@ -3517,7 +3519,7 @@ export const createApp = (options: AppOptions) => {
     }
 
     return context.json(
-      { active: result.active },
+      { active: result.active, ...(result.active && result.sessionId !== undefined ? { session_id: result.sessionId } : {}) },
       200
     );
   };

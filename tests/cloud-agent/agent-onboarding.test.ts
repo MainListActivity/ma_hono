@@ -2,6 +2,7 @@ import { exportJWK, generateKeyPair } from "jose";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 
+import { MemoryAccessTokenClaimsRepository } from "../../src/adapters/db/memory/memory-access-token-claims-repository";
 import { MemoryAccessTokenRevocationRepository } from "../../src/adapters/db/memory/memory-access-token-revocation-repository";
 import { MemoryAdminRepository } from "../../src/adapters/db/memory/memory-admin-repository";
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
@@ -197,6 +198,31 @@ export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
       claimHookAuthHeaderValue: null
     }
   ]);
+  // Matches Operations' existing machineClientSpec(gateway): confidential,
+  // first-party client_credentials only, aud=company, admin-fixed ac=gateway.
+  const genericIntrospector = await clientRepository.findByClientId("introspect-client");
+  await clientRepository.create({
+    ...genericIntrospector!,
+    id: "client_record_company_gateway",
+    clientId: "company-gateway",
+    clientName: "Company gateway",
+    accessTokenAudience: "company",
+    clientSecretHash: await sha256Base64Url("gateway-fixture-secret")
+  });
+  const accessTokenClaimsRepository = new MemoryAccessTokenClaimsRepository();
+  await accessTokenClaimsRepository.createMany([{
+    id: "company_gateway_access_claim",
+    clientId: "client_record_company_gateway",
+    tenantId: "tenant_company",
+    claimName: "ac",
+    sourceType: "fixed",
+    fixedValue: "gateway",
+    valueType: "string",
+    userField: null,
+    hookField: null,
+    createdAt: now,
+    updatedAt: now
+  }]);
   const cloudAgentRepository = new MemoryCloudAgentRepository();
   const accessTokenIssuanceRepository =
     options.accessTokenIssuanceRepository ?? new MemoryAccessTokenIssuanceRepository();
@@ -214,6 +240,7 @@ export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
     tenantRepository,
     userRepository,
     clientRepository,
+    accessTokenClaimsRepository,
     clientAuthMethodPolicyRepository: new MemoryClientAuthMethodPolicyRepository(),
     authorizationCodeRepository,
     loginChallengeRepository: new MemoryLoginChallengeRepository(),
@@ -347,6 +374,7 @@ export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
     auditRepository,
     userRepository,
     clientRepository,
+    accessTokenClaimsRepository,
     tenantRepository,
     cloudAgentRepository,
     accessTokenIssuanceRepository,
