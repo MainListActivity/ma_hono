@@ -22,6 +22,24 @@ export type ClientAuthMethodName =
 
 export const DEFAULT_TOKEN_TTL_SECONDS = 60 * 60;
 export const REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS = 60 * 24 * 60 * 60;
+/** 仅 MCP OAuth（受管资源客户端）默认刷新期下限：90 天。 */
+export const MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS = 90 * 24 * 60 * 60;
+
+/**
+ * 受管资源（运维 MCP 与公司 MCP）的受保护资源标识：它们所在主机的 `/api/.../mcp`
+ * 路径。只按 HTTPS + 主机 + 路径前缀判断，不依赖某个部署域名，便于测试与多环境一致。
+ */
+export const isManagedResourceAudience = (audience: string | null | undefined): boolean => {
+  if (audience === null || audience === undefined) {
+    return false;
+  }
+  try {
+    const url = new URL(audience);
+    return url.protocol === "https:" && url.pathname.startsWith("/api/") && url.pathname.endsWith("/mcp");
+  } catch {
+    return false;
+  }
+};
 
 /** Hard ceiling for machine (client_credentials) and agent access tokens. */
 export const MACHINE_TOKEN_MAX_TTL_SECONDS = 15 * 60;

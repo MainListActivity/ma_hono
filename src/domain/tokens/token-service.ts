@@ -19,8 +19,11 @@ import {
   CLIENT_CREDENTIALS_GRANT_TYPE,
   DEFAULT_TOKEN_TTL_SECONDS,
   MACHINE_TOKEN_MAX_TTL_SECONDS,
-  REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS
+  MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS,
+  REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS,
+  isManagedResourceAudience
 } from "../clients/types";
+import type { AccessTokenIssuanceRepository, CloudAgentRepository } from "../cloud-agent/repository";
 import type { SigningKeySigner } from "../keys/signer";
 import type { ResolvedIssuerContext } from "../tenants/types";
 import type { UserRepository } from "../users/repository";
@@ -449,17 +452,51 @@ const verifyTenantSignedJwt = async (
 };
 
 const verifyTenantAccessToken = async ({
+  accessTokenIssuanceRepository,
+  accessTokenRevocationRepository,
+  cloudAgentRepository,
   issuerContext,
   signer,
   tenantId,
   token
 }: {
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
+  accessTokenRevocationRepository?: Pick<AccessTokenRevocationRepository, "isRevoked">;
+  cloudAgentRepository?: CloudAgentRepository;
   issuerContext: ResolvedIssuerContext;
   signer: SigningKeySigner | undefined;
   tenantId: string;
   token: string;
 }): Promise<Record<string, unknown> | null> => {
   if (signer === undefined) return null;
+
+  // 已签发访问令牌的即时吊销：撤销名单命中，或签发台账所在浏览器会话已吊销/过期。
+  // （自包含 JWT 只有经在线校验的资源端才受此约束；离线验签方仍依赖短 TTL。）
+  try {
+    const tokenHash = await sha256Base64Url(token);
+    if (
+      accessTokenRevocationRepository !== undefined &&
+      await accessTokenRevocationRepository.isRevoked(tokenHash)
+    ) {
+      return null;
+    }
+    if (accessTokenIssuanceRepository?.findByTokenHash !== undefined) {
+      const issuance = await accessTokenIssuanceRepository.findByTokenHash(tokenHash);
+      if (issuance !== null && issuance !== undefined) {
+        if (issuance.expiresAt !== null && Date.parse(issuance.expiresAt) <= Date.now()) return null;
+        if (issuance.browserSessionId !== null && issuance.browserSessionId !== undefined
+            && cloudAgentRepository !== undefined) {
+          const session = await cloudAgentRepository.findSession(issuance.tenantId, issuance.browserSessionId);
+          if (session === null || session.revokedAt !== null || Date.parse(session.expiresAt) <= Date.now()) {
+            return null;
+          }
+        }
+      }
+    }
+  } catch {
+    // fail closed：无法核实吊销状态时视为无效。
+    return null;
+  }
 
   try {
     const verification = await verifyTenantSignedJwt(signer, tenantId, token, issuerContext.issuer);
@@ -837,6 +874,7 @@ const resolveTokenTtlSeconds = async ({
 
 const issueRefreshToken = async ({
   authMethod,
+  browserSessionId,
   client,
   issuer,
   now,
@@ -848,6 +886,7 @@ const issueRefreshToken = async ({
   tenantId,
   userId
 }: {
+  browserSessionId?: string | null;
   refreshAbsoluteExpiresAt?: string;
   remoteGrantId?: string | null;
   authMethod: ClientAuthMethodName | null;
@@ -872,12 +911,13 @@ const issueRefreshToken = async ({
     authMethod,
     tokenHash: await sha256Base64Url(refreshToken),
     absoluteExpiresAt:
-    refreshAbsoluteExpiresAt
-    ?? new Date(now.getTime() + REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS * 1000).toISOString(),
-  remoteGrantId: remoteGrantId ?? null,
+      refreshAbsoluteExpiresAt
+      ?? new Date(now.getTime() + resolveRefreshTokenAbsoluteTtlSeconds(client) * 1000).toISOString(),
+    remoteGrantId: remoteGrantId ?? null,
     consumedAt: null,
     parentTokenId: null,
     replacedByTokenId: null,
+    browserSessionId: browserSessionId ?? null,
     createdAt: now.toISOString()
   };
 
@@ -889,8 +929,19 @@ const issueRefreshToken = async ({
   };
 };
 
+/**
+ * 受管 MCP 资源客户端（access token audience 命中托管资源策略，含 company 独立资源）
+ * 的默认刷新期至少 90 天；其余客户端保持原有 60 天默认，旧客户端语义不变。
+ */
+const resolveRefreshTokenAbsoluteTtlSeconds = (client: Client): number =>
+  isManagedResourceAudience(client.accessTokenAudience)
+    ? Math.max(REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS, MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS)
+    : REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS;
+
 const issueTokenSet = async ({
   accessTokenClaimsRepository,
+  accessTokenIssuanceRepository,
+  browserSessionId,
   client,
   clientAuthMethodPolicyRepository,
   issuer,
@@ -910,6 +961,8 @@ const issueTokenSet = async ({
   ownerPolicy,
   noRefreshTokenClientIds
 }: {
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
+  browserSessionId?: string | null;
   remoteGrant?: { id: string; expiresAt: string };
   ttlSecondsOverride?: number;
   ownerPolicy?: OwnerPolicy;
@@ -1000,6 +1053,7 @@ const issueTokenSet = async ({
     mayIssueRefreshToken
       ? issueRefreshToken({
           authMethod: authMethod ?? null,
+          browserSessionId: browserSessionId ?? null,
           client,
           issuer,
           now,
@@ -1014,6 +1068,24 @@ const issueTokenSet = async ({
         })
       : Promise.resolve(null)
   ]);
+
+  // 访问令牌签发台账：用于管理端按凭证/用户立即吊销时，令在线校验（introspect）拒绝。
+  if (accessTokenIssuanceRepository !== undefined) {
+    const tokenId = accessTokenClaims.jti;
+    await accessTokenIssuanceRepository
+      .record({
+        id: crypto.randomUUID(),
+        tenantId,
+        clientId: client.clientId,
+        userId,
+        browserSessionId: browserSessionId ?? null,
+        tokenHash: await sha256Base64Url(accessToken),
+        jti: typeof tokenId === "string" ? tokenId : "",
+        expiresAt: new Date((nowSeconds + ttlSeconds) * 1000).toISOString(),
+        createdAt: now.toISOString()
+      })
+      .catch(() => undefined);
+  }
 
   return {
     token_type: "Bearer",
@@ -1606,6 +1678,7 @@ const issueClientCredentialsToken = async ({
 export const exchangeAuthorizationCode = async ({
   authorizationCodeRepository,
   accessTokenClaimsRepository,
+  accessTokenIssuanceRepository,
   clientAuthMethodPolicyRepository,
   clientRepository,
   issuerContext,
@@ -1616,10 +1689,15 @@ export const exchangeAuthorizationCode = async ({
   userRepository,
   claimHookFetcher,
   ownerPolicy,
-  noRefreshTokenClientIds
+  noRefreshTokenClientIds,
+  cloudAgentRepository,
+  managedMcpResource
 }: {
+  cloudAgentRepository?: CloudAgentRepository;
+  managedMcpResource?: string | null;
   ownerPolicy?: OwnerPolicy;
   noRefreshTokenClientIds?: readonly string[];
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
   authorizationCodeRepository: AuthorizationCodeRepository;
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
@@ -1656,6 +1734,25 @@ export const exchangeAuthorizationCode = async ({
   if (target && request.grantType !== "authorization_code" && request.grantType !== "refresh_token") {
     return {kind:"error",clientId:authenticatedClient.client.clientId,error:"unauthorized_client",status:400};
   }
+  const browserSessionRevoked = async (
+    tenantId: string,
+    browserSessionId: string | null | undefined
+  ): Promise<boolean> => {
+    if (
+      browserSessionId === undefined ||
+      browserSessionId === null ||
+      browserSessionId.length === 0 ||
+      cloudAgentRepository === undefined
+    ) {
+      return false;
+    }
+    const session = await cloudAgentRepository.findSession(tenantId, browserSessionId);
+    return (
+      session === null ||
+      session.revokedAt !== null ||
+      Date.parse(session.expiresAt) <= Date.now()
+    );
+  };
 
   if (request.grantType === CLIENT_CREDENTIALS_GRANT_TYPE) {
     return await issueClientCredentialsToken({
@@ -1746,8 +1843,15 @@ export const exchangeAuthorizationCode = async ({
     if (target && (refreshTokenRecord.remoteGrantId || !listedOwner(ownerPolicy, refreshTokenRecord.tenantId, refreshTokenRecord.clientId, refreshTokenRecord.userId))) {
       return {kind:"error",clientId:authenticatedClient.client.clientId,error:"invalid_grant",status:400};
     }
-    const refreshResource = refreshTokenRecord?.resource ?? null;
-
+    // 会话级即时吊销：绑定到已吊销/不存在浏览器会话的 refresh 族一律拒绝。
+    if (await browserSessionRevoked(refreshTokenRecord.tenantId, refreshTokenRecord.browserSessionId)) {
+      return {
+        kind: "error",
+        clientId: authenticatedClient.client.clientId,
+        error: "invalid_grant",
+        status: 400
+      };
+    }
     // 所有 refresh：用户必须存在、active 且未到期。
     const refreshUser = refreshTokenRecord === null
       ? null
@@ -1770,6 +1874,21 @@ export const exchangeAuthorizationCode = async ({
       };
     }
 
+    // 经云 Agent 免密会话建立的 refresh 族只允许换受管 MCP 资源的票；旧客户端/旧主体语义不变。
+    if (
+      refreshTokenRecord.browserSessionId !== null &&
+      refreshTokenRecord.browserSessionId !== undefined &&
+      (authenticatedClient.client.accessTokenAudience ?? null) !== (managedMcpResource ?? null)
+    ) {
+      return {
+        kind: "error",
+        clientId: authenticatedClient.client.clientId,
+        error: "invalid_grant",
+        status: 400
+      };
+    }
+
+    const refreshResource = refreshTokenRecord?.resource ?? null;
     // remote grant 族：grant 必须 active 且未过期；resource 必须在允许列表内。
     let remoteGrantForRefresh: { id: string; expiresAt: string } | undefined;
     if (
@@ -1820,10 +1939,12 @@ export const exchangeAuthorizationCode = async ({
         ownerPolicy,
         noRefreshTokenClientIds,
         accessTokenClaimsRepository,
+        accessTokenIssuanceRepository,
         client: authenticatedClient.client,
         clientAuthMethodPolicyRepository,
         issuer: issuerContext.issuer,
         refreshTokenRepository,
+        browserSessionId: refreshTokenRecord.browserSessionId ?? null,
         resource: remoteGrantForRefresh === undefined
           ? refreshResource
           : request.resource ?? refreshResource,
@@ -1916,6 +2037,7 @@ export const exchangeAuthorizationCode = async ({
     return await redeemRemoteGrant({
       noRefreshTokenClientIds,
       accessTokenClaimsRepository,
+      accessTokenIssuanceRepository,
       client: authenticatedClient.client,
       clientAuthMethodPolicyRepository,
       issuerContext,
@@ -2022,6 +2144,22 @@ export const exchangeAuthorizationCode = async ({
   // 失败即拒（dot 复核 2026-12-11）：授权码兑换在铸票前必须核实用户存在、
   // active 且未到期——authorize 到 exchange 之间账号可能已被停用；缺行或
   // 读库异常一律 invalid_grant，不为无法核实状态的身份签票。
+  // 经云 Agent 免密会话建立的授权码：会话必须仍未吊销/过期，且 client 的 audience
+  // 必须是受管 MCP 资源；旧授权码（无 browserSessionId）语义不变。
+  if (codeRecord.browserSessionId !== undefined && codeRecord.browserSessionId !== null) {
+    if (
+      authenticatedClient.client.accessTokenAudience === null ||
+      authenticatedClient.client.accessTokenAudience !== managedMcpResource ||
+      await browserSessionRevoked(codeRecord.tenantId, codeRecord.browserSessionId)
+    ) {
+      return {
+        kind: "error",
+        clientId: authenticatedClient.client.clientId,
+        error: "invalid_grant",
+        status: 400
+      };
+    }
+  }
   let exchangeUser: Awaited<ReturnType<UserRepository["findUserById"]>> = null;
   try {
     exchangeUser = await userRepository.findUserById(codeRecord.tenantId, codeRecord.userId);
@@ -2060,7 +2198,11 @@ export const exchangeAuthorizationCode = async ({
       nonce: codeRecord.nonce,
       now,
       userRepository,
-      claimHookFetcher
+      claimHookFetcher,
+      ...(codeRecord.browserSessionId !== undefined && codeRecord.browserSessionId !== null
+        ? { browserSessionId: codeRecord.browserSessionId }
+        : {}),
+      accessTokenIssuanceRepository
     });
 
     if (response === null) {
@@ -2163,13 +2305,17 @@ export const revokeToken = async ({
 
 /** RFC 7662-style minimal response for resource servers. */
 export const introspectAccessToken = async ({
+  accessTokenIssuanceRepository,
   accessTokenRevocationRepository,
   clientRepository,
+  cloudAgentRepository,
   issuerContext,
   request,
   signer
 }: {
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
   accessTokenRevocationRepository: AccessTokenRevocationRepository;
+  cloudAgentRepository?: CloudAgentRepository;
   clientRepository: ClientRepository;
   issuerContext: ResolvedIssuerContext;
   request: TokenIntrospectionRequest;
@@ -2192,6 +2338,9 @@ export const introspectAccessToken = async ({
   if (token.length === 0) return { kind: "success", active: false };
 
   const payload = await verifyTenantAccessToken({
+    accessTokenIssuanceRepository,
+    accessTokenRevocationRepository,
+    cloudAgentRepository,
     issuerContext,
     signer,
     tenantId: authenticatedClient.client.tenantId,
@@ -2200,11 +2349,10 @@ export const introspectAccessToken = async ({
   if (payload === null || typeof payload.client_id !== "string") {
     return { kind: "success", active: false };
   }
-
-  return {
-    kind: "success",
-    active: !(await accessTokenRevocationRepository.isRevoked(await sha256Base64Url(token)))
-  };
+  if (await accessTokenRevocationRepository.isRevoked(await sha256Base64Url(token))) {
+    return { kind: "success", active: false };
+  }
+  return { kind: "success", active: true };
 };
 
 /**
@@ -2343,6 +2491,7 @@ const redeemAgentToken = async ({
 const redeemRemoteGrant = async ({
   noRefreshTokenClientIds,
   accessTokenClaimsRepository,
+  accessTokenIssuanceRepository,
   client,
   clientAuthMethodPolicyRepository,
   issuerContext,
@@ -2354,6 +2503,7 @@ const redeemRemoteGrant = async ({
   userRepository,
   claimHookFetcher
 }: {
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
   noRefreshTokenClientIds?: readonly string[];
   accessTokenClaimsRepository: AccessTokenClaimsRepository;
   client: Client;
@@ -2439,6 +2589,7 @@ const redeemRemoteGrant = async ({
   const tokenSet = await issueTokenSet({
     noRefreshTokenClientIds,
     accessTokenClaimsRepository,
+    accessTokenIssuanceRepository,
     client,
     clientAuthMethodPolicyRepository,
     issuer: issuerContext.issuer,

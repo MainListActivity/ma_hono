@@ -44,7 +44,8 @@ trap cleanup EXIT
 d1() {
   local config_args=()
   if [ -n "${MA_AUTH_BOUND_CONFIG:-}" ]; then config_args=(--config "$MA_AUTH_BOUND_CONFIG"); fi
-  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json "${config_args[@]}" --command "$1"
+  # bash 3.2（macOS 自带）在 set -u 下展开空数组会报 unbound variable
+  pnpm exec wrangler d1 execute "$D1_NAME" --remote --json ${config_args[@]+"${config_args[@]}"} --command "$1"
 }
 
 if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then

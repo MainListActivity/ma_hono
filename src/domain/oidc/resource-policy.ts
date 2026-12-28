@@ -30,6 +30,11 @@ export const DEFAULT_MCP_SCOPES = [
 export interface ManagedResourcePolicy {
   resource: string;
   scopes: readonly string[];
+  /**
+   * 未显式请求 scope 时的默认授予集（必须 ⊆ scopes）。缺省等于全部 scopes；
+   * 公司租户用它保留旧客户端默认只拿 company.work 的语义，不扩大旧授权。
+   */
+  defaultScopes?: readonly string[];
 }
 
 const normalizeScopes = (scope: string): string[] =>
@@ -37,10 +42,12 @@ const normalizeScopes = (scope: string): string[] =>
 
 export const createManagedResourcePolicy = ({
   resource,
-  scopes = DEFAULT_MCP_SCOPES
+  scopes = DEFAULT_MCP_SCOPES,
+  defaultScopes
 }: {
   resource: string;
   scopes?: readonly string[];
+  defaultScopes?: readonly string[];
 }): ManagedResourcePolicy => {
   const normalizedResource = resource.trim();
 
@@ -58,9 +65,21 @@ export const createManagedResourcePolicy = ({
     throw new Error("managed resource scopes must be non-empty and must not redefine openid");
   }
 
+  let normalizedDefaultScopes: string[] | undefined;
+  if (defaultScopes !== undefined) {
+    normalizedDefaultScopes = [...new Set(defaultScopes.map((scope) => scope.trim()).filter(Boolean))];
+    if (
+      normalizedDefaultScopes.length === 0 ||
+      normalizedDefaultScopes.some((scope) => !normalizedScopes.includes(scope))
+    ) {
+      throw new Error("managed resource default scopes must be non-empty and within scopes");
+    }
+  }
+
   return {
     resource: normalizedResource,
-    scopes: normalizedScopes
+    scopes: normalizedScopes,
+    ...(normalizedDefaultScopes === undefined ? {} : { defaultScopes: normalizedDefaultScopes })
   };
 };
 

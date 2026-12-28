@@ -103,8 +103,16 @@ import {
   webauthnCredentials,
   passkeyCeremonies,
   totpCredentials,
-  mfaPasskeyChallenges
+  mfaPasskeyChallenges,
+  accessTokenIssuances,
+  cloudAgentIdentities,
+  cloudAgentLoginGrants,
+  cloudAgentSessions
 } from "./schema";
+import {
+  D1AccessTokenIssuanceRepository,
+  D1CloudAgentRepository
+} from "./cloud-agent-repository";
 import type { AdminServicePrincipal } from "../../../domain/admin-auth/types";
 
 const adminSessionPrefix = "admin_session:";
@@ -833,6 +841,7 @@ class D1AuthorizationCodeRepository implements AuthorizationCodeRepository {
       tokenHash: code.tokenHash,
       expiresAt: code.expiresAt,
       consumedAt: code.consumedAt,
+      browserSessionId: code.browserSessionId ?? null,
       createdAt: code.createdAt
     });
   }
@@ -869,6 +878,7 @@ class D1AuthorizationCodeRepository implements AuthorizationCodeRepository {
       tokenHash: row.tokenHash,
       expiresAt: row.expiresAt,
       consumedAt: row.consumedAt,
+      browserSessionId: row.browserSessionId,
       createdAt: row.createdAt
     };
   }
@@ -1748,6 +1758,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       parentTokenId: record.parentTokenId,
       remoteGrantId: record.remoteGrantId ?? null,
       replacedByTokenId: record.replacedByTokenId,
+      browserSessionId: record.browserSessionId ?? null,
       createdAt: record.createdAt
     });
   }
@@ -1780,6 +1791,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       consumedAt: row.consumedAt,
       parentTokenId: row.parentTokenId,
       replacedByTokenId: row.replacedByTokenId,
+      browserSessionId: row.browserSessionId,
       createdAt: row.createdAt
     };
   }
@@ -1798,6 +1810,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       tokenHash: row.tokenHash, absoluteExpiresAt: row.absoluteExpiresAt,
       remoteGrantId: row.remoteGrantId, consumedAt: row.consumedAt,
       parentTokenId: row.parentTokenId, replacedByTokenId: row.replacedByTokenId,
+      browserSessionId: row.browserSessionId,
       createdAt: row.createdAt
     };
   }
@@ -1817,6 +1830,44 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       .returning({ id: refreshTokens.id });
 
     return row !== undefined;
+  }
+
+  async consumeActiveByBrowserSessionId(
+    tenantId: string,
+    browserSessionId: string,
+    consumedAt: string
+  ): Promise<number> {
+    const rows = await this.db
+      .update(refreshTokens)
+      .set({ consumedAt, replacedByTokenId: null })
+      .where(
+        and(
+          eq(refreshTokens.tenantId, tenantId),
+          eq(refreshTokens.browserSessionId, browserSessionId),
+          isNull(refreshTokens.consumedAt)
+        )
+      )
+      .returning({ id: refreshTokens.id });
+    return rows.length;
+  }
+
+  async consumeActiveByUserId(
+    tenantId: string,
+    userId: string,
+    consumedAt: string
+  ): Promise<number> {
+    const rows = await this.db
+      .update(refreshTokens)
+      .set({ consumedAt, replacedByTokenId: null })
+      .where(
+        and(
+          eq(refreshTokens.tenantId, tenantId),
+          eq(refreshTokens.userId, userId),
+          isNull(refreshTokens.consumedAt)
+        )
+      )
+      .returning({ id: refreshTokens.id });
+    return rows.length;
   }
 }
 
@@ -2132,7 +2183,11 @@ const EXPIRED_USER_TABLES = [
   { table: emailLoginTokens, column: emailLoginTokens.userId },
   { table: loginChallenges, column: loginChallenges.authenticatedUserId },
   { table: passkeyCeremonies, column: passkeyCeremonies.userId },
-  { table: totpCredentials, column: totpCredentials.userId }
+  { table: totpCredentials, column: totpCredentials.userId },
+  { table: cloudAgentIdentities, column: cloudAgentIdentities.userId },
+  { table: cloudAgentLoginGrants, column: cloudAgentLoginGrants.userId },
+  { table: cloudAgentSessions, column: cloudAgentSessions.userId },
+  { table: accessTokenIssuances, column: accessTokenIssuances.userId }
 ];
 
 class D1ExpiredUserPurger implements ExpiredUserPurger {
@@ -2218,6 +2273,8 @@ export const createRuntimeRepositories = async (config: RuntimeConfig) => {
     ),
     refreshTokenRepository: new D1RefreshTokenRepository(db),
     remoteGrantRepository: new D1RemoteGrantRepository(db),
+    cloudAgentRepository: new D1CloudAgentRepository(db),
+    accessTokenIssuanceRepository: new D1AccessTokenIssuanceRepository(db),
     expiredUserPurger: new D1ExpiredUserPurger(db),
     tenantRepository,
     totpRepository: new D1TotpRepository(db),

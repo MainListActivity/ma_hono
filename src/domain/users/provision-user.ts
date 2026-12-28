@@ -103,6 +103,7 @@ export const provisionAgentUser = async ({
   now = new Date(),
   tenantId,
   testOrigin = null,
+  userId,
   userRepository,
   username
 }: {
@@ -112,12 +113,14 @@ export const provisionAgentUser = async ({
   now?: Date;
   tenantId: string;
   testOrigin?: string | null;
+  /** 服务端派生的稳定主体 id（合成 Agent 入职用）；缺省随机生成。 */
+  userId?: string;
   userRepository: UserRepository;
   username?: string | null;
 }): Promise<{ user: User }> => {
   const createdAt = now.toISOString();
   const user: User = {
-    id: crypto.randomUUID(),
+    id: userId ?? crypto.randomUUID(),
     tenantId,
     email: normalizeEmail(email),
     emailVerified: false,

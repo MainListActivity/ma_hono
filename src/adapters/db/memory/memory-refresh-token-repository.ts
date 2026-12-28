@@ -45,6 +45,44 @@ export class MemoryRefreshTokenRepository implements RefreshTokenRepository {
     return true;
   }
 
+  async consumeActiveByBrowserSessionId(
+    tenantId: string,
+    browserSessionId: string,
+    consumedAt: string
+  ): Promise<number> {
+    let count = 0;
+    for (const record of this.records) {
+      if (
+        record.tenantId === tenantId &&
+        record.browserSessionId === browserSessionId &&
+        record.consumedAt === null
+      ) {
+        record.consumedAt = consumedAt;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async consumeActiveByUserId(
+    tenantId: string,
+    userId: string,
+    consumedAt: string
+  ): Promise<number> {
+    let count = 0;
+    for (const record of this.records) {
+      if (
+        record.tenantId === tenantId &&
+        record.userId === userId &&
+        record.consumedAt === null
+      ) {
+        record.consumedAt = consumedAt;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   listRefreshTokens(): RefreshTokenRecord[] {
     return [...this.records];
   }

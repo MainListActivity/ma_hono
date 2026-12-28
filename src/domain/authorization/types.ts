@@ -5,6 +5,10 @@ export type PkceCodeChallengeMethod = "S256";
 export interface AuthorizeSession {
   tenantId: string;
   userId: string;
+  /** 仅限经单次免密登录网址建立的受控合成 agent 会话；用于把凭据族绑定到可吊销会话。 */
+  browserSessionId?: string | null;
+  /** 受控合成 agent 通道：允许 kind=agent 进入授权码流程。 */
+  cloudAgent?: boolean;
 }
 
 export interface AuthorizeRequestParameters {
@@ -73,6 +77,8 @@ export interface AuthorizationCode {
   tokenHash: string;
   expiresAt: string;
   consumedAt: string | null;
+  /** 合成 agent 经单次登录网址建立的浏览器会话；凭据可被该会话立即吊销。 */
+  browserSessionId?: string | null;
   createdAt: string;
 }
 
