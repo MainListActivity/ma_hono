@@ -478,6 +478,31 @@ describe("AC-1 无密码合成 Agent 用户", () => {
 });
 
 describe("AC-2 单次免密浏览器登录网址", () => {
+  it.each([false, true])("合成会话登记失败（是否已落库：%s）时拒绝交付并清理会话", async (written) => {
+    const fixture = await createCloudAgentFixture();
+    await fixture.provision("ops-agent-session-store-failure");
+    const issued = await fixture.issueLoginLink("ops-agent-session-store-failure", "https://company.example.test/continue");
+    const { login_url: loginUrl } = await issued.json() as { login_url: string };
+    const page = await fixture.openLoginPage(loginUrl);
+    const csrf = extractCookie(page, "agent_login_csrf")!;
+    const originalCreate = fixture.cloudAgentRepository.createSession.bind(fixture.cloudAgentRepository);
+    fixture.cloudAgentRepository.createSession = async (record) => {
+      if (written) await originalCreate(record);
+      throw new Error("synthetic store failure");
+    };
+    const args = { loginUrl, csrf, cookie: `agent_login_csrf=${csrf}` };
+    const failed = await fixture.consumeLoginPage(args);
+    expect({
+      status: failed.status,
+      hasBrowserCookie: extractCookie(failed, "user_session") !== null,
+      browserSessionCount: fixture.browserSessionRepository.listSessions().length,
+      activeRegistryCount: fixture.cloudAgentRepository.listSessions().filter((session) => session.revokedAt === null).length,
+      replayStatus: (await fixture.consumeLoginPage(args)).status,
+    }).toEqual({ status: 503, hasBrowserCookie: false, browserSessionCount: 0, activeRegistryCount: 0, replayStatus: 400 });
+    expect(await failed.json()).toEqual({ error: "temporarily_unavailable" });
+    expect(fixture.auditRepository.listEvents().some((event) => event.eventType === "cloud_agent.login_link.consumed")).toBe(false);
+  });
+
   it("600 秒单次消费后建立 auth 域会话；重复/并发/过期/伪造/跨租户/非批准跳转拒绝", async () => {
     const fixture = await createCloudAgentFixture();
     const agent = await fixture.provision("ops-agent-login");

@@ -24,7 +24,7 @@ import {
   createBrowserSession
 } from "../domain/authentication/session-service";
 import { getCookie } from "hono/cookie";
-import type { BrowserSessionRepository } from "../domain/authentication/repository";
+import { BrowserSessionUnavailable, type BrowserSessionRepository } from "../domain/authentication/repository";
 import type { TenantRepository } from "../domain/tenants/repository";
 import type { AccessTokenRevocationRepository } from "../domain/tokens/access-token-revocation-repository";
 import type { RefreshTokenRepository } from "../domain/tokens/refresh-token-repository";
@@ -393,16 +393,24 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
     }
 
     const { grant, user } = consumed;
-    const { session, sessionToken } = await createBrowserSession({
-      sessionRepository: deps.browserSessionRepository,
-      currentSessionToken: getCookie(context, browserSessionCookieName),
-      tenantId: grant.tenantId,
-      userId: user.id,
-      lifetimeMs: CLOUD_AGENT_BROWSER_SESSION_LIFETIME_MS,
-      now: now()
-    });
-    await deps.cloudAgentRepository
-      .createSession({
+    let created: Awaited<ReturnType<typeof createBrowserSession>>;
+    try {
+      created = await createBrowserSession({
+        sessionRepository: deps.browserSessionRepository,
+        currentSessionToken: getCookie(context, browserSessionCookieName),
+        tenantId: grant.tenantId,
+        userId: user.id,
+        lifetimeMs: CLOUD_AGENT_BROWSER_SESSION_LIFETIME_MS,
+        now: now()
+      });
+    } catch (error) {
+      if (!(error instanceof BrowserSessionUnavailable)) throw error;
+      context.header("Retry-After", "3");
+      return context.json({ error: "temporarily_unavailable" }, 503);
+    }
+    const { session, sessionToken } = created;
+    try {
+      await deps.cloudAgentRepository.createSession({
         id: session.id,
         tenantId: grant.tenantId,
         userId: user.id,
@@ -413,8 +421,17 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
         revokedAt: null,
         revokedBy: null,
         revokedReason: null
-      })
-      .catch(() => undefined);
+      });
+    } catch {
+      // 注册失败或结果不确定时不交付会话；若写入已经生效则作废该记录，并结束缓存会话。
+      // 登录授权码已单次消费，不恢复、不重放。仅返回通用错误，不暴露任何凭据。
+      await Promise.allSettled([
+        deps.cloudAgentRepository.revokeSession(grant.tenantId, session.id, now().toISOString(), user.id, "registration_failed"),
+        deps.browserSessionRepository.endCurrent(session.tokenHash, grant.tenantId, "logout")
+      ]);
+      context.header("Retry-After", "3");
+      return context.json({ error: "temporarily_unavailable" }, 503);
+    }
 
     await deps.audit({
       actorType: "cloud_agent",
