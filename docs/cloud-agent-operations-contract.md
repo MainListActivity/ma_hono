@@ -96,7 +96,7 @@
 
 ### 浏览器消费
 
-1. `GET /api/agent-login?code=...`：仅返回确认页（HTTP 200），**不消费**。链接预览/预取（GET/HEAD）不会消耗；响应带 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`、严格 CSP。
+1. `GET /api/agent-login?code=...`：仅返回确认页（HTTP 200），**不消费**。链接预览/预取（GET/HEAD）不会消耗；响应带 `Cache-Control: no-store`、严格 CSP；CSP `form-action` 放行 `'self'` 与签发白名单中的全部 https 源（Chromium 对表单提交后的整条 303 重定向链执行 form-action，必须放行目的地及其同站后续跳转；不泛放行 `https:`）。确认页 `Referrer-Policy: same-origin`：跨源消费与目的地跳转仍不带 Referer，同时保证表单提交携带合法 Origin（`no-referrer` 会使浏览器发送 `Origin: null` 而被消费校验拒绝）。
 2. `POST /api/agent-login/consume`（表单 `code`、`csrf`）：要求 GET 时下发的 `agent_login_csrf` HttpOnly、SameSite=Lax Cookie 与表单值一致，且 `Origin` 为同一源、非 cross-site。通过后以原子条件更新单次消费（`consumed_at IS NULL` 且未过期），在 `auth.maplayer.top` 建立浏览器会话并 303 跳转到签发时绑定的目的地。
 3. 拒绝：第二次、并发第二次、过期、伪造、跨租户、非批准目的地、缺少/不匹配 CSRF、跨站 Origin 均非 2xx；失败审计只记录原因类别（`csrf`/`invalid`/`expired`/`already_used`/`tenant_mismatch`/`user_unavailable`），不含码或会话凭据。
 

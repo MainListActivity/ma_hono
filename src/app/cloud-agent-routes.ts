@@ -271,9 +271,10 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
   // ── 浏览器打开登录网址：GET 仅渲染确认页（不消费，防预览误触） ────────────
   routes.get("/agent-login", async (context) => {
     context.header("Cache-Control", "no-store");
-    context.header("Referrer-Policy", "no-referrer");
+    // same-origin 而非 no-referrer：后者会让浏览器在提交确认表单时发送 Origin: null，
+    // 使下面的 Origin 校验拒绝合法提交。跨源请求（含 303 到目的地）仍不带 Referer。
+    context.header("Referrer-Policy", "same-origin");
     context.header("X-Content-Type-Options", "nosniff");
-    context.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
 
     const code = context.req.query("code") ?? "";
     const resolved = await resolveCloudAgentLoginLink({
@@ -284,6 +285,28 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
     if (resolved.kind !== "ok") {
       return context.json({ error: "invalid_login_link" }, 400);
     }
+    // Chromium 对表单提交后的整条 302/303 重定向链执行 form-action：只写 'self'
+    // 会让跨源跳转到已批准目的地（如 company./l./o. 域）被浏览器拦截。这里显式
+    // 放行签发白名单中的全部 https 源（目的地签发时已校验必须命中白名单），
+    // 以覆盖目的地应用内部的后续跳转；不写 https: 泛放行，也不放宽其它指令。
+    const destinationOrigin = new URL(resolved.grant.destination).origin;
+    const approvedFormActionOrigins = allowedOrigins
+      .map((origin: string) => {
+        try {
+          const url = new URL(origin);
+          return url.protocol === "https:" ? url.origin : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter((origin: string | null): origin is string => origin !== null);
+    const formAction = [
+      ...new Set(["'self'", destinationOrigin, ...approvedFormActionOrigins])
+    ].join(" ");
+    context.header(
+      "Content-Security-Policy",
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`
+    );
     const tenant = await deps.tenantRepository.findById(resolved.grant.tenantId);
     const csrfBytes = new Uint8Array(32);
     crypto.getRandomValues(csrfBytes);
@@ -298,7 +321,7 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
     context.header("Content-Type", "text/html; charset=utf-8");
     return context.html(`<!doctype html>
 <html lang="zh">
-<head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Continue sign in</title>
+<head><meta charset="utf-8"><meta name="referrer" content="same-origin"><title>Continue sign in</title>
 <style>body{font-family:system-ui,sans-serif;margin:3rem auto;max-width:28rem;padding:0 1rem}button{padding:.6rem 1.2rem;font-size:1rem}</style></head>
 <body>
 <h1>Cloud Agent sign in</h1>

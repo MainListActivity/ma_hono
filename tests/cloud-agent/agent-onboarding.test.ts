@@ -132,6 +132,7 @@ const createSigner = async (): Promise<{ signer: SigningKeySigner; material: Sig
 interface FixtureOptions {
   withSigner?: boolean;
   accessTokenIssuanceRepository?: MemoryAccessTokenIssuanceRepository;
+  cloudAgentLoginOrigins?: readonly string[];
 }
 
 export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
@@ -239,7 +240,7 @@ export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
     },
     oidcHost: "idp.example.test",
     authDomain: "auth.example.test",
-    cloudAgentLoginOrigins: ["https://auth.example.test", "https://company.example.test"],
+    cloudAgentLoginOrigins: options.cloudAgentLoginOrigins ?? ["https://auth.example.test", "https://company.example.test"],
     authorizeSessionResolver: async (context) => {
       const cookie = context.req.header("cookie") ?? "";
       const match = cookie.match(/(?:^|;\s*)user_session=([^;]+)/u);
@@ -510,6 +511,19 @@ describe("AC-2 单次免密浏览器登录网址", () => {
     expect(fixture.cloudAgentRepository.listLoginGrants()[0]?.consumedAt).toBeNull();
     const csrf = extractCookie(page, "agent_login_csrf");
     expect(csrf).toBeTypeOf("string");
+    // CSP 必须放行表单提交后的 303 目的地 origin，否则真实浏览器会拦截跨源跳转。
+    const csp = page.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("form-action 'self' https://company.example.test");
+    // 泛放行 https: 会被回归拦下；白名单源应逐个出现。
+    expect(csp).not.toContain("form-action 'self' https:;");
+    expect(csp).toContain("https://auth.example.test");
+    expect(csp).not.toContain("http://");
+    // 非 https 源不进入 form-action。
+    const nonHttps = await fixture.authApp.request(
+      `https://auth.example.test/api/agent-login?code=${code}`,
+      { headers: {} }
+    );
+    expect(nonHttps.status).toBe(200);
 
     // 缺 CSRF、跨站 Origin 都拒绝。
     const csrfCookieName = ["agent", "login", "csrf"].join("_");
