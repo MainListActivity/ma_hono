@@ -228,8 +228,8 @@ const runtime = {
         if (new Date(session.expiresAt).getTime() <= Date.now()) {
           return null;
         }
-
-        let sessionUser: { status: string; expiresAt?: string | null } | null = null;
+        // 合成 agent 会话可由管理端立即吊销：已吊销/不存在的登记会话不再被授权解析。
+        let sessionUser: { status: string; expiresAt?: string | null; kind?: string } | null = null;
         try {
           sessionUser = await repositories.userRepository.findUserById(
             session.tenantId,
@@ -247,10 +247,23 @@ const runtime = {
         ) {
           return null;
         }
+        const browserSessionId = session.id ?? null;
+        // 只有经单次免密登录网址登记过的合成 agent 会话才能进入受控授权码流程。
+        const cloudAgentSession = sessionUser.kind === "agent" && browserSessionId !== null
+          ? await rawRepositories.cloudAgentRepository.findSession(session.tenantId, browserSessionId)
+          : null;
+        if (sessionUser.kind === "agent" && cloudAgentSession === null) {
+          return null;
+        }
+        if (cloudAgentSession !== null && cloudAgentSession.revokedAt !== null) {
+          return null;
+        }
+        const isCloudAgentSession = cloudAgentSession !== null;
 
         return {
           tenantId: session.tenantId,
-          userId: session.userId
+          userId: session.userId,
+          ...(isCloudAgentSession ? { browserSessionId, cloudAgent: true } : {})
         };
       },
       clientAuthMethodPolicyRepository: repositories.clientAuthMethodPolicyRepository,
@@ -272,11 +285,13 @@ const runtime = {
       // OIDC audience used to validate its bearer token.  Codex and other MCP
       // clients require the metadata resource to match the URL they connect to.
       mcpResource: `https://l.${platformConfig.rootDomain}/api/ops/mcp`,
-      // company 租户挂独立 MCP 资源，scope 只有 company.work；其余租户沿用上面全局策略。
+      // company 租户挂独立 MCP 资源，精确支持三场景 scope 并兼容旧 company.work；
+      // 旧客户端的默认授予仍只有 company.work，其余租户沿用全局策略。
       mcpResourcesByTenant: {
         company: {
           resource: `https://company.${platformConfig.rootDomain}/api/mcp`,
-          scopes: ["company.work"]
+          scopes: ["company.work", "company.self_upgrade", "product.iterate", "product.ops"],
+          defaultScopes: ["company.work"]
         }
       },
       contentReaderPolicy: () =>
@@ -287,6 +302,21 @@ const runtime = {
       browserSessionRepository,
       registrationAccessTokenRepository: repositories.registrationAccessTokenRepository,
       accessTokenRevocationRepository: repositories.accessTokenRevocationRepository,
+      cloudAgentRepository: repositories.cloudAgentRepository,
+      accessTokenIssuanceRepository: repositories.accessTokenIssuanceRepository,
+      cloudAgentLoginOrigins: (() => {
+        const configured = typeof env.CLOUD_AGENT_LOGIN_ORIGINS === "string"
+          ? env.CLOUD_AGENT_LOGIN_ORIGINS.split(",").map((v) => v.trim()).filter((v) => v.length > 0)
+          : [];
+        return configured.length > 0
+          ? configured
+          : [
+              `https://${authDomain}`,
+              `https://${oidcHost}`,
+              `https://l.${platformConfig.rootDomain}`,
+              `https://company.${platformConfig.rootDomain}`
+            ];
+      })(),
       refreshTokenRepository: repositories.refreshTokenRepository,
       signer: repositories.signer,
       tenantRepository: repositories.tenantRepository,

@@ -455,6 +455,7 @@ export const authorizationCodes = sqliteTable(
     tokenHash: text("token_hash").notNull(),
     expiresAt: text("expires_at").notNull(),
     consumedAt: text("consumed_at"),
+    browserSessionId: text("browser_session_id"),
     createdAt: text("created_at").notNull()
   },
   (table) => ({
@@ -468,6 +469,7 @@ export const authorizationCodes = sqliteTable(
     }).onDelete("cascade"),
     tenantIdIdx: index("authorization_codes_tenant_id_idx").on(table.tenantId),
     userIdIdx: index("authorization_codes_user_id_idx").on(table.userId),
+    browserSessionIdx: index("authorization_codes_browser_session_idx").on(table.browserSessionId),
     tokenHashActiveUnique: uniqueIndex("authorization_codes_token_hash_active_unique")
       .on(table.tokenHash)
       .where(sql`${table.consumedAt} IS NULL`)
@@ -535,6 +537,7 @@ export const refreshTokens = sqliteTable(
     consumedAt: text("consumed_at"),
     parentTokenId: text("parent_token_id"),
     replacedByTokenId: text("replaced_by_token_id"),
+    browserSessionId: text("browser_session_id"),
     createdAt: text("created_at").notNull()
   },
   (table) => ({
@@ -549,6 +552,7 @@ export const refreshTokens = sqliteTable(
     tenantIdIdx: index("refresh_tokens_tenant_id_idx").on(table.tenantId),
     clientIdIdx: index("refresh_tokens_client_id_idx").on(table.clientId),
     userIdIdx: index("refresh_tokens_user_id_idx").on(table.userId),
+    browserSessionIdx: index("refresh_tokens_browser_session_idx").on(table.browserSessionId),
     tokenHashActiveUnique: uniqueIndex("refresh_tokens_token_hash_active_unique")
       .on(table.tokenHash)
       .where(sql`${table.consumedAt} IS NULL`)
@@ -695,5 +699,106 @@ export const remoteGrants = sqliteTable(
     }).onDelete("cascade"),
     codeHashUnique: uniqueIndex("remote_grants_code_hash_unique").on(table.codeHash),
     tenantUserIdx: index("remote_grants_tenant_user_idx").on(table.tenantId, table.userId)
+  })
+);
+
+export const cloudAgentIdentities = sqliteTable(
+  "cloud_agent_identities",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    identityKey: text("identity_key").notNull(),
+    userId: text("user_id").notNull(),
+    createdAt: text("created_at").notNull()
+  },
+  (table) => ({
+    primaryKey: primaryKey({ columns: [table.tenantId, table.identityKey] }),
+    tenantUserUnique: uniqueIndex("cloud_agent_identities_tenant_user_unique").on(
+      table.tenantId,
+      table.userId
+    )
+  })
+);
+
+export const cloudAgentLoginGrants = sqliteTable(
+  "cloud_agent_login_grants",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    identityKey: text("identity_key").notNull(),
+    issuerType: text("issuer_type").notNull(),
+    issuerId: text("issuer_id").notNull(),
+    destination: text("destination").notNull(),
+    codeHash: text("code_hash").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    consumedAt: text("consumed_at"),
+    createdAt: text("created_at").notNull()
+  },
+  (table) => ({
+    codeHashUnique: uniqueIndex("cloud_agent_login_grants_code_hash_unique").on(table.codeHash),
+    tenantUserIdx: index("cloud_agent_login_grants_tenant_user_idx").on(
+      table.tenantId,
+      table.userId
+    )
+  })
+);
+
+export const cloudAgentSessions = sqliteTable(
+  "cloud_agent_sessions",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    sessionTokenHash: text("session_token_hash").notNull(),
+    destination: text("destination").notNull(),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    revokedAt: text("revoked_at"),
+    revokedBy: text("revoked_by"),
+    revokedReason: text("revoked_reason")
+  },
+  (table) => ({
+    tokenHashUnique: uniqueIndex("cloud_agent_sessions_token_hash_unique").on(
+      table.sessionTokenHash
+    ),
+    tenantUserIdx: index("cloud_agent_sessions_tenant_user_idx").on(
+      table.tenantId,
+      table.userId
+    )
+  })
+);
+
+export const accessTokenIssuances = sqliteTable(
+  "access_token_issuances",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    clientId: text("client_id").notNull(),
+    userId: text("user_id").notNull(),
+    browserSessionId: text("browser_session_id"),
+    tokenHash: text("token_hash").notNull(),
+    jti: text("jti").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    createdAt: text("created_at").notNull()
+  },
+  (table) => ({
+    tokenHashUnique: uniqueIndex("access_token_issuances_token_hash_unique").on(table.tokenHash),
+    tenantSessionIdx: index("access_token_issuances_tenant_session_idx").on(
+      table.tenantId,
+      table.browserSessionId
+    ),
+    tenantUserIdx: index("access_token_issuances_tenant_user_idx").on(
+      table.tenantId,
+      table.userId
+    ),
+    expiresIdx: index("access_token_issuances_expires_idx").on(table.expiresAt)
   })
 );

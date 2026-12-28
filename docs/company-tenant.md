@@ -322,3 +322,18 @@ curl -X POST "$API/t/company/token" \
 - `ac`、`ns`、`db`、`rl` 不是保留 claim 名。`sub`、`aud`、`act`、`task` 等 OIDC 与本系统保留的名字不能用作 fixed claim。
 - agent 用户（`kind=agent`）不能用密码、magic link 或 passkey 登录，也不能通过授权码或 remote grant 取得人类令牌。
 - 客户端 secret、服务主体令牌和人类管理员密码都不应出现在 curl 历史、日志或工单中。示例中的变量请用 secret 存储注入。
+
+## 第 10 步：公司 MCP 资源与 scope
+
+公司租户的统一 MCP 资源为 `https://company.maplayer.top/api/mcp`，ManagedResourcePolicy 精确支持：
+
+| scope | 说明 |
+| --- | --- |
+| `company.work` | 旧场景，保持兼容；旧客户端 `allowed_scopes` 不变 |
+| `company.self_upgrade` | 公司自助升级场景 |
+| `product.iterate` | 产品迭代场景 |
+| `product.ops` | 产品运营场景 |
+
+通过 `POST /t/company/connect/mcp/register` 显式请求对应 scope 才会授予；省略 `scope` 时默认只授予 `company.work`，不扩大旧授权。`scope` 只是 IdP 授权范围，不等于项目/代码权限；项目/代码范围由资源服务按已批准清单校验并默认拒绝。
+
+无密码云 Agent 的入职、单次登录网址与会话治理 API 见 [cloud-agent-operations-contract.md](./cloud-agent-operations-contract.md)。

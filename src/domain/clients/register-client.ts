@@ -120,7 +120,7 @@ export const registerMcpClient = async ({
   if (requestedScopes?.some((scope) => !resourcePolicy.scopes.includes(scope))) {
     throw new Error("scope is not allowed for the managed MCP resource");
   }
-  const allowedScopes = requestedScopes ?? [...resourcePolicy.scopes];
+  const allowedScopes = requestedScopes ?? [...(resourcePolicy.defaultScopes ?? resourcePolicy.scopes)];
   const clientId = crypto.randomUUID();
   const registrationAccessToken = createOpaqueToken();
 

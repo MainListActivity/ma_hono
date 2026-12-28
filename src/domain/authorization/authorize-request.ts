@@ -318,6 +318,7 @@ export const authorizeRequest = async ({
     tokenHash: await sha256Base64Url(code),
     expiresAt: new Date(now.getTime() + authorizationCodeLifetimeMs).toISOString(),
     consumedAt: null,
+    browserSessionId: session.cloudAgent === true ? (session.browserSessionId ?? null) : null,
     createdAt: now.toISOString()
   };
 

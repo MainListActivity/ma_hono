@@ -13,6 +13,13 @@ import { routePath } from "hono/route";
 import { cors } from "hono/cors";
 import { z, ZodError } from "zod";
 import { createSelfHostDeliveryRoutes } from "./self-host-delivery";
+import { createCloudAgentRoutes } from "./cloud-agent-routes";
+import {
+  EmptyAccessTokenIssuanceRepository,
+  EmptyCloudAgentRepository,
+  type AccessTokenIssuanceRepository,
+  type CloudAgentRepository
+} from "../domain/cloud-agent/repository";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import type {
   AuthenticationResponseJSON,
@@ -342,6 +349,14 @@ class EmptyRefreshTokenRepository implements RefreshTokenRepository {
   async consume(): Promise<false> {
     return false;
   }
+
+  async consumeActiveByBrowserSessionId(): Promise<number> {
+    return 0;
+  }
+
+  async consumeActiveByUserId(): Promise<number> {
+    return 0;
+  }
 }
 
 class EmptyAccessTokenRevocationRepository implements AccessTokenRevocationRepository {
@@ -538,7 +553,15 @@ export interface AppOptions {
    * Optional per-tenant MCP resource overrides keyed by tenant slug. Tenants not
    * listed here fall back to `mcpResource`/`mcpScopes`.
    */
-  mcpResourcesByTenant?: Record<string, { resource: string; scopes: readonly string[] }>;
+  mcpResourcesByTenant?: Record<string, {
+    resource: string;
+    scopes: readonly string[];
+    defaultScopes?: readonly string[];
+  }>;
+  cloudAgentRepository?: CloudAgentRepository;
+  accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
+  /** 单次免密登录网址允许跳转的目的地源白名单；缺省 auth/oidc 两个源。 */
+  cloudAgentLoginOrigins?: readonly string[];
   mfaPasskeyChallengeRepository: MfaPasskeyChallengeRepository;
   passkeyRepository?: PasskeyRepository;
   totpRepository: TotpRepository;
@@ -735,6 +758,9 @@ export const createApp = (options: AppOptions) => {
   const consentChallengeRepository =
     options.consentChallengeRepository ?? new EmptyConsentChallengeRepository();
   const consentUiEnabled = options.consentChallengeRepository !== undefined;
+  const cloudAgentRepository = options.cloudAgentRepository ?? new EmptyCloudAgentRepository();
+  const accessTokenIssuanceRepository =
+    options.accessTokenIssuanceRepository ?? new EmptyAccessTokenIssuanceRepository();
   const resolveAuthorizeSession = options.authorizeSessionResolver ?? (async () => null);
   const authorizeSessionResolver = (context: Context) =>
     withBrowserSessionAvailability(context, () => resolveAuthorizeSession(context));
@@ -3272,8 +3298,11 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authorizationCodeRepository,
       accessTokenClaimsRepository,
+      accessTokenIssuanceRepository,
       clientAuthMethodPolicyRepository,
       clientRepository,
+      cloudAgentRepository,
+      managedMcpResource: mcpResourcePolicyFor(issuerContext)?.resource ?? null,
       issuerContext,
       refreshTokenRepository,
       remoteGrantRepository,
@@ -3466,8 +3495,10 @@ export const createApp = (options: AppOptions) => {
     }
 
     const result = await introspectAccessToken({
+      accessTokenIssuanceRepository,
       accessTokenRevocationRepository,
       clientRepository,
+      cloudAgentRepository,
       issuerContext,
       request: {
         authorizationHeader: context.req.header("authorization"),
@@ -3485,7 +3516,10 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: result.error }, result.status);
     }
 
-    return context.json({ active: result.active }, 200);
+    return context.json(
+      { active: result.active },
+      200
+    );
   };
 
   const handleScope = async (context: Context) => {
@@ -4662,6 +4696,23 @@ export const createApp = (options: AppOptions) => {
     userRepository,
     defaultPolicy: createDefaultClientAuthMethodPolicy,
     audit: recordAuditEventBestEffort
+  }));
+
+  app.route("/", createCloudAgentRoutes({
+    requireAdminScope,
+    audit: recordAuditEventBestEffort,
+    tenantRepository,
+    userRepository,
+    browserSessionRepository,
+    refreshTokenRepository,
+    accessTokenRevocationRepository,
+    cloudAgentRepository,
+    accessTokenIssuanceRepository,
+    authDomain,
+    oidcHost,
+    ...(options.cloudAgentLoginOrigins === undefined
+      ? {}
+      : { allowedLoginOrigins: options.cloudAgentLoginOrigins })
   }));
 
   app.post("/admin/tenants", async (context) => {
@@ -6306,6 +6357,11 @@ export const createApp = (options: AppOptions) => {
       });
       tokenClaims = payload as Record<string, unknown>;
     } catch {
+      return context.json({ error: "invalid_token" }, 401);
+    }
+
+    // 在线校验侧即时吊销：撤销名单命中（含管理端吊销会话/主体写入）必须拒绝。
+    if (await accessTokenRevocationRepository.isRevoked(await sha256Base64Url(rawToken))) {
       return context.json({ error: "invalid_token" }, 401);
     }
 
