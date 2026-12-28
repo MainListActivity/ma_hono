@@ -1,5 +1,6 @@
 import { encodeBase64Url } from "../../lib/base64url";
 import { sha256Base64Url } from "../../lib/hash";
+import { MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS } from "../clients/types";
 import type { AccessTokenRevocationRepository } from "../tokens/access-token-revocation-repository";
 import type { RefreshTokenRepository } from "../tokens/refresh-token-repository";
 import type { BrowserSessionRepository } from "../authentication/repository";
@@ -16,6 +17,12 @@ import type {
 
 /** 单次免密登录网址的有效期：600 秒（10 分钟）。 */
 export const CLOUD_AGENT_LOGIN_LINK_TTL_SECONDS = 600;
+/**
+ * 云 Agent 浏览器会话寿命与受管 MCP 默认刷新绝对期（90 天）对齐，
+ * 避免会话在 30 天默认寿命处截断仍有效的 refresh 凭据；普通人类会话默认寿命不变。
+ */
+export const CLOUD_AGENT_BROWSER_SESSION_LIFETIME_MS =
+  MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS * 1000;
 export const CLOUD_AGENT_IDENTITY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/u;
 
 export const isValidCloudAgentIdentityKey = (value: string): boolean =>
@@ -341,6 +348,7 @@ export type RevokeCloudAgentSessionResult =
       session: CloudAgentSessionRecord;
       refreshTokensRevoked: number;
       accessTokensRevoked: number;
+      loginGrantsInvalidated: number;
     };
 
 // 管理端吊销必须同时结束浏览器会话；生命周期存储的注销语义由 BrowserSessionRepository.endCurrent 提供。
@@ -396,7 +404,19 @@ export const revokeCloudAgentSession = async ({
     issuances,
     revokedAt
   );
-  return { kind: "revoked", session, refreshTokensRevoked, accessTokensRevoked };
+  const loginGrantsInvalidated =
+    await cloudAgentRepository.invalidateUnconsumedLoginGrants(
+      tenantId,
+      session.userId,
+      revokedAt
+    );
+  return {
+    kind: "revoked",
+    session,
+    refreshTokensRevoked,
+    accessTokensRevoked,
+    loginGrantsInvalidated
+  };
 };
 
 export type RevokeCloudAgentSubjectResult =
@@ -407,6 +427,7 @@ export type RevokeCloudAgentSubjectResult =
       sessionsRevoked: number;
       refreshTokensRevoked: number;
       accessTokensRevoked: number;
+      loginGrantsInvalidated: number;
     };
 
 export const revokeCloudAgentSubjectSessions = async ({
@@ -459,11 +480,19 @@ export const revokeCloudAgentSubjectSessions = async ({
     issuances,
     revokedAt
   );
+  // 主体吊销必须作废尚未消费的单次登录网址，防止吊销窗口内旧链接重建会话。
+  const loginGrantsInvalidated =
+    await cloudAgentRepository.invalidateUnconsumedLoginGrants(
+      tenantId,
+      binding.userId,
+      revokedAt
+    );
   return {
     kind: "revoked",
     userId: binding.userId,
     sessionsRevoked: sessions.length,
     refreshTokensRevoked,
-    accessTokensRevoked
+    accessTokensRevoked,
+    loginGrantsInvalidated
   };
 };

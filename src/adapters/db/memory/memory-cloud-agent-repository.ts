@@ -84,6 +84,25 @@ export class MemoryCloudAgentRepository implements CloudAgentRepository {
     return true;
   }
 
+  async invalidateUnconsumedLoginGrants(
+    tenantId: string,
+    userId: string,
+    invalidatedAt: string
+  ): Promise<number> {
+    let count = 0;
+    for (const grant of this.loginGrants) {
+      if (
+        grant.tenantId === tenantId &&
+        grant.userId === userId &&
+        grant.consumedAt === null
+      ) {
+        grant.consumedAt = invalidatedAt;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async createSession(record: CloudAgentSessionRecord): Promise<void> {
     this.sessions.push({ ...record });
   }

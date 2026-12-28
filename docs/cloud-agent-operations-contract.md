@@ -125,17 +125,18 @@
 `user.write`。立即：
 - 标记该会话已吊销并删除浏览器 KV 会话；
 - 将该会话关联的全部活跃 refresh token 置为已消费（下一次刷新 `invalid_grant`）；
-- 将该会话签发的未过期访问令牌写入撤销台账（下一次 IdP `introspect` 返回 `active:false`；`/db/execTemplate` 在线校验拒绝）。
+- 将该会话签发的未过期访问令牌写入撤销台账（下一次 IdP `introspect` 返回 `active:false`；`/db/execTemplate` 在线校验拒绝）；
+- 作废该合成主体尚未消费的单次登录网址（`login_grants_invalidated`），旧链接不能再建立会话。
 
-只影响该会话；同主体其它会话不受影响。响应：
+只影响该会话的刷新/访问凭据；同主体其它活跃会话不受影响（未消费登录网址按主体一并作废）。响应：
 
 ```json
-{ "revoked": true, "session_id": "...", "refresh_tokens_revoked": 1, "access_tokens_revoked": 1 }
+{ "revoked": true, "session_id": "...", "refresh_tokens_revoked": 1, "access_tokens_revoked": 1, "login_grants_invalidated": 0 }
 ```
 
 ### `POST /admin/tenants/:tenantId/agent-identities/:identityKey/sessions/revoke-all`
 
-`user.write`。吊销该合成主体的全部活跃会话、全部 refresh token、全部已签发访问令牌。响应含 `sessions_revoked` 等计数。
+`user.write`。吊销该合成主体的全部活跃会话、全部 refresh token、全部已签发访问令牌，并作废其全部未消费登录网址。响应含 `sessions_revoked`、`login_grants_invalidated` 等计数。
 
 ### 禁用主体
 
@@ -159,8 +160,10 @@
 ## 6. 刷新期（MCP OAuth）
 
 - 受管 MCP 资源客户端（access token audience 为 `https://.../api/.../mcp`）的默认 refresh 绝对期下限为 **7776000 秒（90 天）**。
+- 单次免密登录建立的合成 Agent 浏览器会话寿命与 90 天默认刷新绝对期对齐，不会在第 30 天截断有效 refresh；普通人类浏览器会话默认寿命仍为 30 天。
 - 非 MCP 客户端维持既有 60 天默认，不改变旧客户端语义。
 - 明确策略优先：remote grant 族仍以 grant 的 `expires_at` 为上限；`NO_REFRESH_TOKEN_CLIENT_IDS` 等既有停发语义不变。
+- 访问令牌签发台账写入失败必须失败关闭：不交付访问令牌/refresh token，绝不静默吞错导致吊销找不到已签发凭据。
 
 ## 7. t/company MCP 资源与 scope（AC-4）
 

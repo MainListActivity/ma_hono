@@ -7,6 +7,7 @@ import type { AdminAuthorization, ServicePrincipalScope } from "../domain/admin-
 import type { AuditEvent } from "../domain/audit/types";
 import type { AccessTokenIssuanceRepository, CloudAgentRepository } from "../domain/cloud-agent/repository";
 import {
+  CLOUD_AGENT_BROWSER_SESSION_LIFETIME_MS,
   CLOUD_AGENT_LOGIN_LINK_TTL_SECONDS,
   consumeCloudAgentLoginLink,
   isValidCloudAgentIdentityKey,
@@ -374,6 +375,7 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
       currentSessionToken: getCookie(context, browserSessionCookieName),
       tenantId: grant.tenantId,
       userId: user.id,
+      lifetimeMs: CLOUD_AGENT_BROWSER_SESSION_LIFETIME_MS,
       now: now()
     });
     await deps.cloudAgentRepository
@@ -488,14 +490,16 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
         session_id: result.session.id,
         user_id: result.session.userId,
         refresh_tokens_revoked: result.refreshTokensRevoked,
-        access_tokens_revoked: result.accessTokensRevoked
+        access_tokens_revoked: result.accessTokensRevoked,
+        login_grants_invalidated: result.loginGrantsInvalidated
       }
     });
     return context.json({
       revoked: true,
       session_id: result.session.id,
       refresh_tokens_revoked: result.refreshTokensRevoked,
-      access_tokens_revoked: result.accessTokensRevoked
+      access_tokens_revoked: result.accessTokensRevoked,
+      login_grants_invalidated: result.loginGrantsInvalidated
     });
   });
 
@@ -537,7 +541,8 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
           identity_key: identityKey,
           sessions_revoked: result.sessionsRevoked,
           refresh_tokens_revoked: result.refreshTokensRevoked,
-          access_tokens_revoked: result.accessTokensRevoked
+          access_tokens_revoked: result.accessTokensRevoked,
+          login_grants_invalidated: result.loginGrantsInvalidated
         }
       });
       return context.json({
@@ -545,7 +550,8 @@ export const createCloudAgentRoutes = (deps: CloudAgentRouteDeps): Hono => {
         user_id: result.userId,
         sessions_revoked: result.sessionsRevoked,
         refresh_tokens_revoked: result.refreshTokensRevoked,
-        access_tokens_revoked: result.accessTokensRevoked
+        access_tokens_revoked: result.accessTokensRevoked,
+        login_grants_invalidated: result.loginGrantsInvalidated
       });
     }
   );

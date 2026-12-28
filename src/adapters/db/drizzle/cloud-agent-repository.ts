@@ -164,6 +164,25 @@ export class D1CloudAgentRepository implements CloudAgentRepository {
     return row !== undefined;
   }
 
+  async invalidateUnconsumedLoginGrants(
+    tenantId: string,
+    userId: string,
+    invalidatedAt: string
+  ): Promise<number> {
+    const rows = await this.db
+      .update(cloudAgentLoginGrants)
+      .set({ consumedAt: invalidatedAt })
+      .where(
+        and(
+          eq(cloudAgentLoginGrants.tenantId, tenantId),
+          eq(cloudAgentLoginGrants.userId, userId),
+          isNull(cloudAgentLoginGrants.consumedAt)
+        )
+      )
+      .returning({ id: cloudAgentLoginGrants.id });
+    return rows.length;
+  }
+
   async createSession(record: CloudAgentSessionRecord): Promise<void> {
     await this.db.insert(cloudAgentSessions).values({
       id: record.id,

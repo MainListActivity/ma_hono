@@ -1038,7 +1038,7 @@ const issueTokenSet = async ({
   }
   if (!validSigningDatabase(accessTokenClaims, undefined, [], fixedPlatform)) throw new OwnerGrantDenied();
   const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
-  const [idToken, accessToken, refresh] = await Promise.all([
+  const [idToken, accessToken] = await Promise.all([
     createSignedJwt({
       claims: idTokenClaims,
       signer,
@@ -1049,43 +1049,44 @@ const issueTokenSet = async ({
       fixedPlatform,
       signer,
       tenantId
-    }),
-    mayIssueRefreshToken
-      ? issueRefreshToken({
-          authMethod: authMethod ?? null,
-          browserSessionId: browserSessionId ?? null,
-          client,
-          issuer,
-          now,
-          ...(remoteGrant === undefined
-            ? {}
-            : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
-          refreshTokenRepository,
-          resource,
-          scope,
-          tenantId,
-          userId
-        })
-      : Promise.resolve(null)
+    })
   ]);
 
   // 访问令牌签发台账：用于管理端按凭证/用户立即吊销时，令在线校验（introspect）拒绝。
+  // 写入失败必须失败关闭——不得吞错，否则吊销会找不到已签发的活跃凭据；
+  // 台账写入成功后才创建 refresh token，避免失败时留下无主 refresh 记录。
   if (accessTokenIssuanceRepository !== undefined) {
     const tokenId = accessTokenClaims.jti;
-    await accessTokenIssuanceRepository
-      .record({
-        id: crypto.randomUUID(),
-        tenantId,
-        clientId: client.clientId,
-        userId,
-        browserSessionId: browserSessionId ?? null,
-        tokenHash: await sha256Base64Url(accessToken),
-        jti: typeof tokenId === "string" ? tokenId : "",
-        expiresAt: new Date((nowSeconds + ttlSeconds) * 1000).toISOString(),
-        createdAt: now.toISOString()
-      })
-      .catch(() => undefined);
+    await accessTokenIssuanceRepository.record({
+      id: crypto.randomUUID(),
+      tenantId,
+      clientId: client.clientId,
+      userId,
+      browserSessionId: browserSessionId ?? null,
+      tokenHash: await sha256Base64Url(accessToken),
+      jti: typeof tokenId === "string" ? tokenId : "",
+      expiresAt: new Date((nowSeconds + ttlSeconds) * 1000).toISOString(),
+      createdAt: now.toISOString()
+    });
   }
+
+  const refresh = mayIssueRefreshToken
+    ? await issueRefreshToken({
+        authMethod: authMethod ?? null,
+        browserSessionId: browserSessionId ?? null,
+        client,
+        issuer,
+        now,
+        ...(remoteGrant === undefined
+          ? {}
+          : { refreshAbsoluteExpiresAt: remoteGrant.expiresAt, remoteGrantId: remoteGrant.id }),
+        refreshTokenRepository,
+        resource,
+        scope,
+        tenantId,
+        userId
+      })
+    : null;
 
   return {
     token_type: "Bearer",
@@ -2586,27 +2587,33 @@ const redeemRemoteGrant = async ({
       : REMOTE_SCOPES.filter((candidate) => client.allowedScopes!.includes(candidate))
   ).join(" ");
 
-  const tokenSet = await issueTokenSet({
-    noRefreshTokenClientIds,
-    accessTokenClaimsRepository,
-    accessTokenIssuanceRepository,
-    client,
-    clientAuthMethodPolicyRepository,
-    issuer: issuerContext.issuer,
-    refreshTokenRepository,
-    resource,
-    scope,
-    signer,
-    tenantId: grant.tenantId,
-    userId: user.id,
-    authMethod: null,
-    nonce: null,
-    now,
-    remoteGrant: { id: grant.id, expiresAt: grant.expiresAt },
-    ttlSecondsOverride: ttlSeconds,
-    userRepository,
-    claimHookFetcher
-  });
+  let tokenSet: OidcTokenSuccessResponse | null;
+  try {
+    tokenSet = await issueTokenSet({
+      noRefreshTokenClientIds,
+      accessTokenClaimsRepository,
+      accessTokenIssuanceRepository,
+      client,
+      clientAuthMethodPolicyRepository,
+      issuer: issuerContext.issuer,
+      refreshTokenRepository,
+      resource,
+      scope,
+      signer,
+      tenantId: grant.tenantId,
+      userId: user.id,
+      authMethod: null,
+      nonce: null,
+      now,
+      remoteGrant: { id: grant.id, expiresAt: grant.expiresAt },
+      ttlSecondsOverride: ttlSeconds,
+      userRepository,
+      claimHookFetcher
+    });
+  } catch {
+    // 签发台账写入失败等内部错误：失败关闭，不交付任何凭据。
+    tokenSet = null;
+  }
 
   if (tokenSet === null) {
     return {

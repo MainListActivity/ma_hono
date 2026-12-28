@@ -22,6 +22,7 @@ import { MemoryUserRepository } from "../../src/adapters/db/memory/memory-user-r
 import { MemoryUserSessionRepository } from "../../src/adapters/db/memory/memory-user-session-repository";
 import { createApp } from "../../src/app/app";
 import type { Client } from "../../src/domain/clients/types";
+import type { AccessTokenIssuanceRecord } from "../../src/domain/cloud-agent/types";
 import type { SigningKeyMaterial } from "../../src/domain/keys/types";
 import type { SigningKeySigner } from "../../src/domain/keys/signer";
 import { sha256Base64Url } from "../../src/lib/hash";
@@ -130,6 +131,7 @@ const createSigner = async (): Promise<{ signer: SigningKeySigner; material: Sig
 
 interface FixtureOptions {
   withSigner?: boolean;
+  accessTokenIssuanceRepository?: MemoryAccessTokenIssuanceRepository;
 }
 
 export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
@@ -195,7 +197,8 @@ export const createCloudAgentFixture = async (options: FixtureOptions = {}) => {
     }
   ]);
   const cloudAgentRepository = new MemoryCloudAgentRepository();
-  const accessTokenIssuanceRepository = new MemoryAccessTokenIssuanceRepository();
+  const accessTokenIssuanceRepository =
+    options.accessTokenIssuanceRepository ?? new MemoryAccessTokenIssuanceRepository();
   const refreshTokenRepository = new MemoryRefreshTokenRepository();
   const accessTokenRevocationRepository = new MemoryAccessTokenRevocationRepository();
   const browserSessionRepository = new MemoryUserSessionRepository();

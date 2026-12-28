@@ -15,6 +15,12 @@ export interface CloudAgentRepository {
   findLoginGrantById(tenantId: string, id: string): Promise<CloudAgentLoginGrant | null>;
   /** Atomically marks an unconsumed, unexpired grant consumed. Returns false on any race/loss. */
   consumeLoginGrant(id: string, consumedAt: string): Promise<boolean>;
+  /** Invalidates every unconsumed login grant for the subject (admin revoke). Returns count. */
+  invalidateUnconsumedLoginGrants(
+    tenantId: string,
+    userId: string,
+    invalidatedAt: string
+  ): Promise<number>;
 
   createSession(record: CloudAgentSessionRecord): Promise<void>;
   findSession(tenantId: string, sessionId: string): Promise<CloudAgentSessionRecord | null>;
@@ -64,6 +70,7 @@ export class EmptyCloudAgentRepository implements CloudAgentRepository {
   async findLoginGrantByCodeHash(): Promise<null> { return null; }
   async findLoginGrantById(): Promise<null> { return null; }
   async consumeLoginGrant(): Promise<false> { return false; }
+  async invalidateUnconsumedLoginGrants(): Promise<number> { return 0; }
   async createSession(): Promise<void> { return; }
   async findSession(): Promise<null> { return null; }
   async listActiveSessionsByUser(): Promise<[]> { return []; }
