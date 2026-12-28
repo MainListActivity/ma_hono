@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { decodeJwt } from "jose";
 
 import {
   createCloudAgentFixture,
@@ -139,6 +140,109 @@ const introspect = async (
     },
     body: new URLSearchParams({ token: accessToken }).toString()
   });
+
+const gatewayIntrospect = async (
+  fixture: Awaited<ReturnType<typeof createCloudAgentFixture>>,
+  accessToken: string,
+  secret = "gateway-fixture-secret"
+) => fixture.app.request("https://idp.example.test/t/company/introspect", {
+  method: "POST",
+  headers: {
+    authorization: `Basic ${Buffer.from("company-gateway:" + secret).toString("base64")}`,
+    "content-type": "application/x-www-form-urlencoded"
+  },
+  body: new URLSearchParams({ token: accessToken }).toString()
+});
+
+describe("company MCP scoped introspection session contract", () => {
+  it("exposes stable distinct server-bound session IDs only to the authorized gateway; a single-session revoke isolates sibling sessions", async () => {
+    const fixture = await createCloudAgentFixture({ withSigner: true });
+    const first = await issueAndConsumeLogin(fixture, "same-cloud-agent");
+    const second = await issueAndConsumeLogin(fixture, "same-cloud-agent");
+    expect(first.sessionId).not.toBe(second.sessionId);
+
+    const firstTokens = await authorizeAndExchange(fixture, first.sessionCookie, "company-mcp", "openid company.self_upgrade");
+    const secondTokens = await authorizeAndExchange(fixture, second.sessionCookie, "company-mcp", "openid product.ops");
+    expect(decodeJwt(firstTokens.access_token).sub).toBe(decodeJwt(secondTokens.access_token).sub);
+    expect((await gatewayIntrospect(fixture, firstTokens.access_token)).status).toBe(200);
+    expect(await (await gatewayIntrospect(fixture, firstTokens.access_token)).json()).toEqual({
+      active: true, session_id: first.sessionId
+    });
+    expect(await (await gatewayIntrospect(fixture, secondTokens.access_token)).json()).toEqual({
+      active: true, session_id: second.sessionId
+    });
+    expect(await (await introspect(fixture, firstTokens.access_token)).json()).toEqual({active: true});
+    expect((await gatewayIntrospect(fixture, firstTokens.access_token, "wrong-secret")).status).toBe(401);
+    // Legacy Company MCP stays active-only, even for the same cloud Agent and gateway.
+    const legacy = await authorizeAndExchange(fixture, second.sessionCookie, "company-mcp", "openid company.work");
+    expect(await (await gatewayIntrospect(fixture, legacy.access_token)).json()).toEqual({active: true});
+
+    const revoked = await fixture.app.request(
+      `https://idp.example.test/admin/tenants/tenant_company/sessions/${first.sessionId}/revoke`,
+      {method: "POST", headers: fixture.opsHeaders}
+    );
+    expect(revoked.status).toBe(200);
+    expect(await (await gatewayIntrospect(fixture, firstTokens.access_token)).json()).toEqual({active: false});
+    expect((await refresh(fixture, firstTokens.refresh_token)).status).toBe(400);
+    const refreshed = await refresh(fixture, secondTokens.refresh_token);
+    expect(refreshed.status).toBe(200);
+    const body = (await refreshed.json()) as {access_token:string};
+    expect(await (await gatewayIntrospect(fixture, body.access_token)).json()).toEqual({
+      active: true, session_id: second.sessionId
+    });
+  });
+
+  it("fails closed when the trusted issuance/session relation is missing, wrong, or unreadable; never trusts caller-supplied sid", async () => {
+    const fixture = await createCloudAgentFixture({withSigner:true});
+    const first = await issueAndConsumeLogin(fixture, "ledger-bound-agent");
+    const tokens = await authorizeAndExchange(fixture, first.sessionCookie, "company-mcp", "openid product.iterate");
+    expect(await (await gatewayIntrospect(fixture, tokens.access_token)).json()).toEqual({
+      active:true, session_id:first.sessionId
+    });
+    const stored = fixture.accessTokenIssuanceRepository.list().find(row=>row.browserSessionId===first.sessionId)!;
+    const read = vi.spyOn(fixture.accessTokenIssuanceRepository, "findByTokenHash");
+    for (const broken of [
+      {...stored,tenantId:"tenant_acme"},
+      {...stored,userId:"another-agent"},
+      {...stored,clientId:"different-client"},
+      {...stored,jti:"forged-jti"},
+      {...stored,tokenHash:"mismatched-hash"},
+      {...stored,browserSessionId:null},
+      {...stored,expiresAt:"not-a-date"},
+      null
+    ]) {
+      read.mockResolvedValue(broken);
+      expect(await (await gatewayIntrospect(fixture, tokens.access_token)).json()).toEqual({active:false});
+    }
+    read.mockRejectedValue(new Error("fixture lookup unavailable"));
+    expect(await (await gatewayIntrospect(fixture, tokens.access_token)).json()).toEqual({active:false});
+    read.mockRestore();
+
+    const sessionLookup = vi.spyOn(fixture.cloudAgentRepository, "findSession");
+    const current = await fixture.cloudAgentRepository.findSession("tenant_company",first.sessionId);
+    for (const broken of [
+      {...current!,id:"incorrect-session-id"},
+      {...current!,userId:"another-agent"},
+      {...current!,tenantId:"tenant_acme"},
+      {...current!,expiresAt:"not-a-date"}
+    ]) {
+      sessionLookup.mockResolvedValue(broken);
+      expect(await (await gatewayIntrospect(fixture, tokens.access_token)).json()).toEqual({active:false});
+    }
+    sessionLookup.mockRestore();
+  });
+
+  it("a machine client loses session metadata immediately if its fixed gateway privilege is removed", async () => {
+    const fixture=await createCloudAgentFixture({withSigner:true});
+    const first=await issueAndConsumeLogin(fixture,"gateway-privilege-test");
+    const tokens=await authorizeAndExchange(fixture,first.sessionCookie,"company-mcp","openid product.iterate");
+    expect(await (await gatewayIntrospect(fixture,tokens.access_token)).json()).toEqual({
+      active:true, session_id:first.sessionId
+    });
+    await fixture.accessTokenClaimsRepository.replaceAllForClient("client_record_company_gateway",[]);
+    expect(await (await gatewayIntrospect(fixture,tokens.access_token)).json()).toEqual({active:true});
+  });
+});
 
 class FlakyAccessTokenIssuanceRepository extends MemoryAccessTokenIssuanceRepository {
   failNextRecord = false;

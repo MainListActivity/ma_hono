@@ -165,6 +165,20 @@
 - 明确策略优先：remote grant 族仍以 grant 的 `expires_at` 为上限；`NO_REFRESH_TOKEN_CLIENT_IDS` 等既有停发语义不变。
 - 访问令牌签发台账写入失败必须失败关闭：不交付访问令牌/refresh token，绝不静默吞错导致吊销找不到已签发凭据。
 
+### 公司 MCP 精确会话撤销补充合同（Operations v0.13.158）
+
+`POST /t/company/introspect` 仍按现有方式进行 confidential client 认证。仅对现有
+公司资源网关（管理员登记的 first-party trusted、`client_credentials` 单一 grant、
+audience=`company`、固定 `ac=gateway`），且访问令牌 audience **精确等于本租户受管
+公司 MCP URL**、含三个新场景之一时，响应可额外返回
+`{"active":true,"session_id":"<服务器登记的稳定会话ID>"}`。
+该 ID 来自访问令牌 SHA256 签发台账及活跃合成 Agent 会话，核对租户、用户、签发
+客户端、JTI、会话归属和失效时间；不读取 JWT 自报 session ID。发现台账/归属不一致、
+已撤销或读失败时 `{"active":false}`，不输出会话元数据。普通用户、旧
+`company.work` 以及其他合法 introspection 客户端仍只收到 `active`；
+无 gateway 固定授权不得读取 ID。无需配置新增凭据。资源端不得将缺少可信会话 ID
+的合成 Agent 请求当成已验证会话，且只能用明确的目标 ID 建立本地撤销屏障。
+
 ## 7. t/company MCP 资源与 scope（AC-4）
 
 - 受管资源：`https://company.maplayer.top/api/mcp`。

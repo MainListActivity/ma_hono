@@ -32,6 +32,7 @@ import { sha256Base64Url } from "../../lib/hash";
 import { isUserExpired } from "../users/expired-user-purge";
 import { buildAccessTokenClaims, buildIdTokenClaims } from "./claims";
 import type { OidcTokenErrorResponse, OidcTokenSuccessResponse } from "../oidc/token-response";
+import type { ManagedResourcePolicy } from "../oidc/resource-policy";
 import type {
   RefreshTokenRecord,
   RefreshTokenRepository
@@ -113,7 +114,7 @@ export type TokenRevokeResult =
   | { kind: "error"; clientId: string | null; error: "invalid_client"; status: 401 };
 
 export type TokenIntrospectionResult =
-  | { kind: "success"; active: boolean }
+  | { kind: "success"; active: boolean; sessionId?: string }
   | { kind: "error"; error: "invalid_client"; status: 401 };
 
 type ScopeTokenErrorResult = {
@@ -2306,19 +2307,23 @@ export const revokeToken = async ({
 
 /** RFC 7662-style minimal response for resource servers. */
 export const introspectAccessToken = async ({
+  accessTokenClaimsRepository,
   accessTokenIssuanceRepository,
   accessTokenRevocationRepository,
   clientRepository,
   cloudAgentRepository,
   issuerContext,
+  managedMcpResourcePolicy,
   request,
   signer
 }: {
+  accessTokenClaimsRepository?: AccessTokenClaimsRepository;
   accessTokenIssuanceRepository?: AccessTokenIssuanceRepository;
   accessTokenRevocationRepository: AccessTokenRevocationRepository;
   cloudAgentRepository?: CloudAgentRepository;
   clientRepository: ClientRepository;
   issuerContext: ResolvedIssuerContext;
+  managedMcpResourcePolicy?: ManagedResourcePolicy | null;
   request: TokenIntrospectionRequest;
   signer: SigningKeySigner | undefined;
 }): Promise<TokenIntrospectionResult> => {
@@ -2353,7 +2358,97 @@ export const introspectAccessToken = async ({
   if (await accessTokenRevocationRepository.isRevoked(await sha256Base64Url(token))) {
     return { kind: "success", active: false };
   }
-  return { kind: "success", active: true };
+  // Only the company resource gateway may obtain the stable ID used for a
+  // local revocation fence. This is an existing admin-assigned machine identity
+  // (fixed ac=gateway), not a self-declared scope, token claim or client name.
+  // Keep every unrelated introspection response in its legacy active-only form.
+  const caller = authenticatedClient.client;
+  const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/u) : [];
+  const newScene = scopes.some((scope) =>
+    ["company.self_upgrade", "product.iterate", "product.ops"].includes(scope)
+  );
+  if (
+    issuerContext.tenant.slug !== "company" ||
+    managedMcpResourcePolicy == null ||
+    payload.aud !== managedMcpResourcePolicy.resource ||
+    !newScene ||
+    scopes.some((scope) => scope !== "openid" && !managedMcpResourcePolicy.scopes.includes(scope)) ||
+    caller.trustLevel !== "first_party_trusted" ||
+    caller.accessTokenAudience !== "company" ||
+    caller.grantTypes.length !== 1 ||
+    caller.grantTypes[0] !== CLIENT_CREDENTIALS_GRANT_TYPE ||
+    caller.tokenEndpointAuthMethod === "none" ||
+    accessTokenClaimsRepository === undefined
+  ) {
+    return { kind: "success", active: true };
+  }
+
+  try {
+    const fixedAccess = (
+      await accessTokenClaimsRepository.listByClientIdAndTenantId(caller.id, caller.tenantId)
+    ).filter((claim) => claim.claimName === "ac" || claim.claimName === "https://surrealdb.com/ac");
+    if (
+      fixedAccess.length !== 1 ||
+      fixedAccess[0]?.clientId !== caller.id ||
+      fixedAccess[0]?.tenantId !== caller.tenantId ||
+      fixedAccess[0]?.sourceType !== "fixed" ||
+      fixedAccess[0]?.fixedValue !== "gateway" ||
+      (fixedAccess[0]?.valueType !== undefined && fixedAccess[0]?.valueType !== "string")
+    ) {
+      return { kind: "success", active: true };
+    }
+    if (
+      typeof payload.sub !== "string" ||
+      typeof payload.jti !== "string" ||
+      cloudAgentRepository === undefined ||
+      accessTokenIssuanceRepository?.findByTokenHash === undefined
+    ) {
+      return { kind: "success", active: false };
+    }
+    const tokenHash = await sha256Base64Url(token);
+    const [issuance, binding] = await Promise.all([
+      accessTokenIssuanceRepository.findByTokenHash(tokenHash),
+      cloudAgentRepository.findBindingByUserId(caller.tenantId, payload.sub)
+    ]);
+    // Ordinary user tokens have no cloud Agent binding, and remain active-only.
+    // A row claiming a cloud session without the corresponding binding is corrupt.
+    if (binding === null && (issuance?.browserSessionId == null)) {
+      return { kind: "success", active: true };
+    }
+    if (
+      binding === null ||
+      binding.tenantId !== caller.tenantId ||
+      binding.userId !== payload.sub ||
+      issuance == null ||
+      issuance.tenantId !== caller.tenantId ||
+      issuance.userId !== payload.sub ||
+      issuance.clientId !== payload.client_id ||
+      issuance.jti !== payload.jti ||
+      issuance.tokenHash !== tokenHash ||
+      !Number.isFinite(Date.parse(issuance.expiresAt)) ||
+      Date.parse(issuance.expiresAt) <= Date.now() ||
+      typeof issuance.browserSessionId !== "string" ||
+      issuance.browserSessionId.length === 0
+    ) {
+      return { kind: "success", active: false };
+    }
+    const session = await cloudAgentRepository.findSession(caller.tenantId, issuance.browserSessionId);
+    if (
+      session === null ||
+      session.id !== issuance.browserSessionId ||
+      session.tenantId !== caller.tenantId ||
+      session.userId !== payload.sub ||
+      session.revokedAt !== null ||
+      !Number.isFinite(Date.parse(session.expiresAt)) ||
+      Date.parse(session.expiresAt) <= Date.now()
+    ) {
+      return { kind: "success", active: false };
+    }
+    return { kind: "success", active: true, sessionId: session.id };
+  } catch {
+    // A failed authorization/ledger/session read must not produce a usable ID.
+    return { kind: "success", active: false };
+  }
 };
 
 /**
