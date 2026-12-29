@@ -672,3 +672,50 @@ it("invite_only keeps tenant selection hidden and other mail flows closed", asyn
   expect((await app.request(origin+"/activate-account/resend",{method:"POST",headers:{origin:"null"},body:new URLSearchParams({tenant:"ck"})})).status).toBe(400);
   expect(send).not.toHaveBeenCalled();
 });
+
+it.each(["exact", "different", "ordinary", "unmarked"] as const)("isolates private invitations (%s)", async variant => {
+  const { provisionUser } = await import("../../src/domain/users/provision-user");
+  const email = "qa-private@qa.example.test";
+  const send = vi.fn(async () => "sent" as const);
+  const { app, userRepository } = createFixture({
+    mode: "invite_only", tenants: new Set(["ck"]), db: {} as D1Database,
+    privateRecipient: variant === "ordinary" ? undefined : variant === "different" ? "qa-other@qa.example.test" : email,
+    transport: { send, allowRequest: async () => true, checkRequest: async () => "allowed" }
+  });
+  const { user } = await provisionUser({
+    tenantId: "tenant_ck", userRepository, displayName: "Test", email,
+    testOrigin: variant === "unmarked" ? null : "test-kit"
+  });
+  const principal = await mintPrincipal(app, await loginAsAdmin(app), ["tenant.read", "user.provision"]);
+  const issue = (require_email: boolean) => app.request(
+    `https://idp.example.test/admin/tenants/tenant_ck/users/${user.id}/reissue-activation`, {
+      method: "POST", headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ send_invitation: true, require_email })
+    });
+  expect((await issue(false)).status).toBe(409);
+  const res = await issue(true);
+  if (variant === "ordinary") expect(await res.json()).toMatchObject({ email_delivery: "suppressed" });
+  else if (variant === "exact") expect(await res.json()).toMatchObject({ email_delivery: "sent" });
+  else expect(res.status).toBe(409);
+  expect(send).toHaveBeenCalledTimes(variant === "exact" ? 1 : 0);
+});
+
+it("limits temporary principals to the two provisioning scopes and 15 minutes", async () => {
+  const { app } = createFixture();
+  const session = await loginAsAdmin(app);
+  const mint = (ttl_seconds: number, scopes = ["tenant.read", "user.provision"]) =>
+    app.request("https://idp.example.test/admin/service-principals", {
+      method: "POST", headers: { authorization: `Bearer ${session}`, "content-type": "application/json" },
+      body: JSON.stringify({ label: "pilot", scopes, ttl_seconds })
+    });
+  expect((await mint(901)).status).toBe(400);
+  expect((await mint(900, ["tenant.read", "user.write"])).status).toBe(400);
+  const data = await (await mint(900)).json() as MintResponse & { expires_at: string };
+  const read = () => app.request("https://idp.example.test/admin/tenants", {
+    headers: { authorization: `Bearer ${data.token}` }
+  });
+  expect((await read()).status).toBe(200);
+  expect(Date.parse(data.expires_at) - Date.parse(data.created_at)).toBe(900000);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(data.expires_at));
+  try { expect((await read()).status).toBe(401); } finally { clock.mockRestore(); }
+});

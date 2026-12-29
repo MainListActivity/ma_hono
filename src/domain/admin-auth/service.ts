@@ -125,11 +125,17 @@ export const resolveAdminAuthorization = async ({
     return { ok: true, auth: { kind: "session", session } };
   }
 
-  const principal = await adminRepository.findServicePrincipalByTokenHash(tokenHash);
+  // A separate lookup namespace keeps temporary credentials unusable on rollback.
+  const temporary = token.startsWith("tmp15.");
+  const principal = await adminRepository.findServicePrincipalByTokenHash(temporary ? "tmp15:" + tokenHash : tokenHash);
   if (principal === null) {
     return { ok: false, status: 401, error: "unauthorized" };
   }
 
+  if (temporary) {
+    const age = Date.now() - Date.parse(principal.createdAt);
+    if (!(age >= 0 && age < 900_000)) return { ok: false, status: 401, error: "unauthorized" };
+  }
   if (principal.status === "revoked") {
     return { ok: false, status: 403, error: "forbidden" };
   }
@@ -171,19 +177,21 @@ export const mintServicePrincipal = async ({
   label,
   scopes,
   createdBy,
+  temporary = false,
   now = new Date()
 }: {
   adminRepository: AdminRepository;
   label: string;
   scopes: ServicePrincipalScope[];
   createdBy: string;
+  temporary?: boolean;
   now?: Date;
 }): Promise<{ principal: AdminServicePrincipal; token: string }> => {
-  const token = mintServicePrincipalToken();
+  const token = (temporary ? "tmp15." : "") + mintServicePrincipalToken();
   const principal: AdminServicePrincipal = {
     id: crypto.randomUUID(),
     label,
-    tokenHash: await sha256Base64Url(token),
+    tokenHash: (temporary ? "tmp15:" : "") + await sha256Base64Url(token),
     scopes,
     status: "active",
     createdAt: now.toISOString(),
@@ -202,6 +210,7 @@ export const toPublicServicePrincipal = (principal: AdminServicePrincipal) => ({
   scopes: principal.scopes,
   status: principal.status,
   created_at: principal.createdAt,
+  ...(principal.tokenHash.startsWith("tmp15:") ? { expires_at: new Date(Date.parse(principal.createdAt) + 900_000).toISOString() } : {}),
   revoked_at: principal.revokedAt,
   created_by: principal.createdBy
 });

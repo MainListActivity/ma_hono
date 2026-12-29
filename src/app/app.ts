@@ -4606,11 +4606,13 @@ export const createApp = (options: AppOptions) => {
     }
     const session = humanGate.session;
 
-    const payload = await context.req.json<{ label?: string; scopes?: unknown }>();
+    const payload = await context.req.json<{ label?: string; scopes?: unknown; ttl_seconds?: unknown }>();
     const label = payload.label?.trim() ?? "";
     const scopes = parseServicePrincipalScopes(payload.scopes);
 
-    if (label.length === 0 || scopes === null) {
+    if (label.length === 0 || scopes === null || (payload.ttl_seconds !== undefined &&
+        (payload.ttl_seconds !== 900 || scopes.length !== 2 ||
+          !scopes.includes("tenant.read") || !scopes.includes("user.provision")))) {
       return context.json({ error: "invalid_request" }, 400);
     }
 
@@ -4618,6 +4620,7 @@ export const createApp = (options: AppOptions) => {
       adminRepository,
       label,
       scopes,
+      temporary: payload.ttl_seconds === 900,
       createdBy: session.adminUserId
     });
 
@@ -4838,7 +4841,7 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
     if (sendInvitation && !invitationMail) return context.json({ error: "email_delivery_disabled" }, 409);
-    if (sendInvitation && privateRecipient && normalizeEmailInput(email) !== privateRecipient) {
+    if (sendInvitation && privateRecipient) {
       return context.json({ error: "email_delivery_disabled" }, 409);
     }
     const inviteTenant = sendInvitation ? await tenantRepository.findById(tenantId) : undefined;
@@ -5173,13 +5176,18 @@ export const createApp = (options: AppOptions) => {
     if (sendInvitation && invitationMail) {
       const recipient = await userRepository.findUserById(tenantId, userId);
       if (!recipient) return context.json({ error: "user_not_found" }, 404);
-      if (privateRecipient && recipient.email !== privateRecipient) return context.json({ error: "email_delivery_disabled" }, 409);
+      if (privateRecipient
+        ? recipient.email !== privateRecipient || recipient.testOrigin !== "test-kit" || body.require_email !== true
+        : recipient.testOrigin && body.require_email !== true) {
+        return context.json({ error: "email_delivery_disabled" }, 409);
+      }
       if (!(await invitationMail.transport.allowRequest(recipient.email, connectingIp(context)))) {
         return context.json({ error: "email_rate_limited" }, 429);
       }
       if (body.require_email === true) {
         const delivery = await mailReplacementInvitation(userRepository, tenantId, recipient,
-          token => deliverInvitation(invitationMail.transport, authDomain, tenant.slug, recipient, token, body.recipient_locale));
+          token => deliverInvitation(invitationMail.transport, authDomain, tenant.slug, recipient, token, body.recipient_locale),
+          tenant.slug === "ck" ? privateRecipient : undefined);
         await recordAuditEventBestEffort({
           actorType: actor.actorType, actorId: actor.actorId, tenantId, eventType: "user.invitation.delivery",
           targetType: "user", targetId: recipient.id, payload: { delivery }
