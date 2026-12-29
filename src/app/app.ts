@@ -1704,12 +1704,15 @@ export const createApp = (options: AppOptions) => {
 
     // Chromium 对表单提交后的整条 302 重定向链都执行 form-action（例如
     // api.devin.ai 回调后会再跳 app.devin.ai），所以 'self' https: 放行任意
-    // https 跳转；非 https 回调（回环 http://127.0.0.1:port、origin 为 "null" 的
-    // 自定义协议）不在 https: 覆盖内，仍须显式加入。
+    // https 跳转；已注册的 HTTPS 回调也可能继续跳到 OAuth native app 的
+    // localhost / 127.0.0.1 动态监听端口。只放行这两个回环主机，不放宽到
+    // 任意 HTTP。直接非 HTTPS 回调仍要求已注册的来源或自定义协议。
     // The callback was validated against the registered client before creating this challenge.
     const callbackUrl = new URL(challenge.redirectUri);
     const callbackOrigin = callbackUrl.origin === "null" ? callbackUrl.protocol : callbackUrl.origin;
-    const formAction = callbackOrigin.startsWith("https:") ? "https:" : `https: ${callbackOrigin}`;
+    const formAction = callbackOrigin.startsWith("https:")
+      ? "https: http://localhost:* http://127.0.0.1:*"
+      : `https: ${callbackOrigin}`;
     const scriptNonce = crypto.randomUUID();
     context.header("Content-Security-Policy", `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${formAction}; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'`);
     setConsentNoCache(context);
