@@ -123,6 +123,9 @@ export const registerMcpClient = async ({
   const allowedScopes = requestedScopes ?? [...(resourcePolicy.defaultScopes ?? resourcePolicy.scopes)];
   const clientId = crypto.randomUUID();
   const registrationAccessToken = createOpaqueToken();
+  const clientSecret = clientAuthMethodRequiresSecret(payload.token_endpoint_auth_method)
+    ? createOpaqueToken()
+    : null;
 
   const client: Client = {
     id: crypto.randomUUID(),
@@ -133,11 +136,12 @@ export const registerMcpClient = async ({
     grantTypes: payload.grant_types,
     redirectUris: payload.redirect_uris,
     responseTypes: payload.response_types,
-    tokenEndpointAuthMethod: "none",
-    clientSecretHash: null,
+    tokenEndpointAuthMethod: payload.token_endpoint_auth_method,
+    clientSecretHash: clientSecret === null ? null : await sha256Base64Url(clientSecret),
     trustLevel: "third_party",
     consentPolicy: "require",
-    clientProfile: payload.application_type === "native" ? "native" : "spa",
+    clientProfile: payload.application_type === "native" ? "native"
+      : clientSecret === null ? "spa" : "web",
     accessTokenAudience: resourcePolicy.resource,
     allowedScopes,
     initiateLoginUri: null,
@@ -150,7 +154,7 @@ export const registerMcpClient = async ({
 
   return {
     client,
-    clientSecret: null,
+    clientSecret,
     registrationAccessToken
   };
 };

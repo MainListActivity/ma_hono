@@ -90,6 +90,8 @@ import {
   createBrowserSession
 } from "../domain/authentication/session-service";
 import { authorizeRequest } from "../domain/authorization/authorize-request";
+import { isMetadataClientId, metadataClient, type MetadataResolver } from "../domain/clients/client-id-metadata";
+import { matchesMcpRegisteredRedirect } from "../domain/clients/mcp-redirect-uri";
 import type {
   ConsentChallenge,
   ConsentChallengeRepository
@@ -555,6 +557,8 @@ export interface AppOptions {
   managementApiToken: string;
   /** Public protected-resource URI for the operations MCP, when enabled. */
   mcpResource?: string;
+  /** Company CIMD only; injected by the verified production Worker egress adapter. */
+  clientIdMetadataResolver?: MetadataResolver;
   /** Optional server-side scope ceiling for the operations MCP. */
   mcpScopes?: string[];
   /**
@@ -1048,6 +1052,70 @@ export const createApp = (options: AppOptions) => {
     mfaRequired: false
   });
 
+  // The database requires an identity row for code/token/consent foreign keys.
+  // The stored row is deliberately inert: a CIMD redirect/grant can only be used
+  // after document validation, never via stale metadata in the regular repository.
+  const clientsForIssuer = (
+    issuer: import("../domain/tenants/types").ResolvedIssuerContext,
+    initial?: { redirectUri: string; responseType: string; resource: string | null;
+      codeChallenge: string | null; codeChallengeMethod: string | null; scope: string },
+  ): ClientRepository => {
+    const resolver = options.clientIdMetadataResolver;
+    const policy = mcpResourcePolicyFor(issuer);
+    if (!resolver || issuer.tenant.slug !== "company" || !policy) return clientRepository;
+    return new Proxy(clientRepository, {
+      get(target, property) {
+        if (property !== "findByClientId") {
+          const member = Reflect.get(target, property, target);
+          return typeof member === "function" ? member.bind(target) : member;
+        }
+        return async (clientId: string): Promise<Client | null> => {
+          if (!isMetadataClientId(clientId)) return target.findByClientId(clientId);
+          try {
+            if (new URL(clientId).hostname === new URL(issuer.issuer).hostname) return null;
+          } catch { return null; }
+          const metadata = await resolver(clientId);
+          if (!metadata) return null;
+          const client = await metadataClient(issuer.tenant.id, clientId, metadata, policy);
+          if (initial && (!matchesMcpRegisteredRedirect(client.redirectUris, initial.redirectUri, client.applicationType) ||
+              initial.responseType !== "code" || initial.resource !== policy.resource ||
+              initial.codeChallengeMethod !== "S256" || !initial.codeChallenge || !/^[A-Za-z0-9_-]{43}$/u.test(initial.codeChallenge) ||
+              !initial.scope.split(/\s+/u).includes("openid") ||
+              initial.scope.split(/\s+/u).some(scope => scope && scope !== "openid" && !policy.scopes.includes(scope)))) return null;
+          let stored = await target.findByClientId(clientId);
+          if (!stored && initial) {
+            try {
+              await target.create({ ...client, clientName: "CIMD " + new URL(clientId).hostname,
+                applicationType: "native", clientProfile: "native", accessTokenAudience: null,
+                allowedScopes: [], redirectUris: [], grantTypes: [], responseTypes: [] });
+            } catch {
+              // Concurrent exact identity creation is harmless; verify ownership below.
+              stored = await target.findByClientId(clientId);
+              if (!stored) return null;
+            }
+            stored = stored ?? client;
+          }
+          if (!stored || stored.id !== client.id || stored.tenantId !== issuer.tenant.id ||
+              stored.trustLevel !== "third_party" || stored.tokenEndpointAuthMethod !== "none" ||
+              stored.consentPolicy !== "require" || stored.clientSecretHash !== null) return null;
+          // Give CIMD the same existing-user login methods as DCR, not signup.
+          if (initial && !await clientAuthMethodPolicyRepository.findByClientId(client.id)) {
+            const defaults = createDefaultClientAuthMethodPolicy(client.id, issuer.tenant.id);
+            try {
+              await clientAuthMethodPolicyRepository.create({
+                ...defaults, password: { ...defaults.password, enabled: true },
+                emailMagicLink: { ...defaults.emailMagicLink, enabled: emailSender !== undefined },
+                passkey: { ...defaults.passkey, enabled: true },
+              });
+            } catch {
+              if (!await clientAuthMethodPolicyRepository.findByClientId(client.id)) return null;
+            }
+          }
+          return client;
+        };
+      },
+    });
+  };
   const resolveTokenTtl = (value: unknown, fallback: number) =>
     typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
 
@@ -1188,7 +1256,9 @@ export const createApp = (options: AppOptions) => {
     return issuerContext === null
       ? null
       : buildDiscoveryMetadata(issuerContext, {
-          mcpResourcePolicy: mcpResourcePolicyFor(issuerContext)
+          mcpResourcePolicy: mcpResourcePolicyFor(issuerContext),
+          clientIdMetadataDocumentSupported: issuerContext.tenant.slug === "company" &&
+            options.clientIdMetadataResolver !== undefined && mcpResourcePolicyFor(issuerContext) !== null,
         });
   };
 
@@ -1376,6 +1446,16 @@ export const createApp = (options: AppOptions) => {
     }
 
     const url = new URL(context.req.url);
+    const metadataId = url.searchParams.get("client_id") ?? "";
+    if (options.clientIdMetadataResolver && issuerContext.tenant.slug === "company" &&
+        isMetadataClientId(metadataId) && options.authRateLimiter) {
+      const admission = await checkAuthLimit("cimd_authorize", () =>
+        options.authRateLimiter!.admit("cimd_authorize", connectingIp(context), issuerContext.tenant.id + ":" + metadataId));
+      if (admission !== "allowed") {
+        return admission === "unavailable" ? context.json({ error: "temporarily_unavailable" }, 503)
+          : context.json({ error: "too_many_requests" }, 429);
+      }
+    }
     const prompts = (url.searchParams.get("prompt") ?? "").split(/\s+/u);
     const resolvedSession = prompts.includes("login") ? null : await authorizeSessionResolver(context);
     const session =
@@ -1385,7 +1465,14 @@ export const createApp = (options: AppOptions) => {
     const result = await authorizeRequest({
       ownerPolicy: options.ownerPolicy,
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext, {
+        redirectUri: url.searchParams.get("redirect_uri") ?? "",
+        responseType: url.searchParams.get("response_type") ?? "",
+        resource: url.searchParams.get("resource"),
+        codeChallenge: url.searchParams.get("code_challenge"),
+        codeChallengeMethod: url.searchParams.get("code_challenge_method"),
+        scope: url.searchParams.get("scope") ?? "",
+      }),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -1549,8 +1636,8 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_consent_challenge" }, 400);
     }
 
-    const client = await clientRepository.findByClientId(challenge.clientId);
-    if (client === null) {
+    const client = await clientsForIssuer(issuerContext).findByClientId(challenge.clientId);
+    if (client === null || (isMetadataClientId(challenge.clientId) && !matchesMcpRegisteredRedirect(client.redirectUris, challenge.redirectUri, client.applicationType))) {
       return context.json({ error: "invalid_consent_challenge" }, 400);
     }
 
@@ -1566,7 +1653,7 @@ export const createApp = (options: AppOptions) => {
     context.header("Cache-Control", "no-store");
     return context.html(
       buildConsentPage({
-        clientName: client.clientName,
+        clientName: isMetadataClientId(client.clientId) ? client.clientName + " (" + new URL(client.clientId).hostname + ")" : client.clientName,
         challengeToken: token,
         resource: challenge.resource,
         scope: challenge.scope,
@@ -1614,6 +1701,12 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_consent_challenge" }, 400);
     }
 
+    if (isMetadataClientId(challenge.clientId)) {
+      const current = await clientsForIssuer(issuerContext).findByClientId(challenge.clientId);
+      if (!current || !matchesMcpRegisteredRedirect(current.redirectUris, challenge.redirectUri, current.applicationType)) {
+        return context.json({ error: "invalid_consent_challenge" }, 400);
+      }
+    }
     const consumed = await consentChallengeRepository.consumeById(
       challenge.id,
       new Date().toISOString()
@@ -1647,7 +1740,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: null,
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -1667,6 +1760,10 @@ export const createApp = (options: AppOptions) => {
     });
 
     if (authorizationResult.kind !== "authorization_granted") {
+      if (isMetadataClientId(challenge.clientId) &&
+          (authorizationResult.kind !== "error" || !authorizationResult.shouldRedirect)) {
+        return context.json({ error: "invalid_consent_challenge" }, 400);
+      }
       const error = authorizationResult.kind === "error" ? authorizationResult.error : "invalid_request";
       return context.redirect(
         buildClientErrorRedirectUrl({
@@ -1971,7 +2068,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: "password",
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -2259,7 +2356,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: "magic_link",
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -2619,7 +2716,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: "passkey",
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -2743,7 +2840,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: challenge.authMethod ?? null,
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {
@@ -3311,7 +3408,7 @@ export const createApp = (options: AppOptions) => {
       accessTokenClaimsRepository,
       accessTokenIssuanceRepository,
       clientAuthMethodPolicyRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       cloudAgentRepository,
       managedMcpResource: mcpResourcePolicyFor(issuerContext)?.resource ?? null,
       issuerContext,
@@ -4070,6 +4167,10 @@ export const createApp = (options: AppOptions) => {
         status: 201 as const,
         body: {
           client_id: result.client.clientId,
+          ...(result.clientSecret !== null ? {
+            client_secret: result.clientSecret,
+            client_secret_expires_at: 0
+          } : {}),
           registration_access_token: result.registrationAccessToken,
           registration_client_uri: `${issuerContext.issuer}/connect/mcp/register/${result.client.clientId}`,
           client_name: result.client.clientName,
@@ -4157,7 +4258,6 @@ export const createApp = (options: AppOptions) => {
     if (
       client === null
       || client.tenantId !== issuerContext.tenant.id
-      || client.tokenEndpointAuthMethod !== "none"
       || client.trustLevel !== "third_party"
       || client.accessTokenAudience !== resourcePolicy.resource
     ) {
@@ -4215,6 +4315,7 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
+    context.header("Cache-Control", "no-store");
     return context.json(result.body ?? { error: "too_many_requests" }, result.status);
   });
 
@@ -4238,6 +4339,7 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
 
+    context.header("Cache-Control", "no-store");
     return context.json(result.body ?? { error: "too_many_requests" }, result.status);
   });
 
@@ -4428,7 +4530,7 @@ export const createApp = (options: AppOptions) => {
       ownerPolicy: options.ownerPolicy,
       authMethod: "password",
       authorizationCodeRepository,
-      clientRepository,
+      clientRepository: clientsForIssuer(issuerContext),
       issuerContext,
       loginChallengeRepository,
       request: {

@@ -1,4 +1,6 @@
 import { listedOwner, protectsClient, type OwnerPolicy } from "../tokens/owner-policy";
+import { isMetadataClientId } from "../clients/client-id-metadata";
+import { matchesMcpRegisteredRedirect } from "../clients/mcp-redirect-uri";
 import type { ClientRepository } from "../clients/repository";
 import type { ResolvedIssuerContext } from "../tenants/types";
 import { sha256Base64Url } from "../../lib/hash";
@@ -6,6 +8,7 @@ import type { AuthorizationCodeRepository, LoginChallengeRepository } from "./re
 import { validatePkceParameters } from "./pkce";
 import {
   validateResourceRequest,
+  isManagedMcpClient,
   type ManagedResourcePolicy
 } from "../oidc/resource-policy";
 import type {
@@ -58,7 +61,8 @@ const buildValidatedAuthorizeRequest = async ({
   request: AuthorizeRequestParameters;
   resourcePolicy: ManagedResourcePolicy | null;
 }): Promise<ValidatedAuthorizeRequest | AuthorizeRequestResult> => {
-  const clientId = request.clientId.trim();
+  const metadataId = isMetadataClientId(request.clientId);
+  const clientId = metadataId ? request.clientId : request.clientId.trim();
   const redirectUri = request.redirectUri.trim();
 
   if (clientId.length === 0) {
@@ -85,7 +89,10 @@ const buildValidatedAuthorizeRequest = async ({
     };
   }
 
-  if (!matchRedirectUri(client.redirectUris, redirectUri)) {
+  const strictMcpRedirect = metadataId || (isManagedMcpClient(client, resourcePolicy) &&
+    client.trustLevel === "third_party" && client.allowedScopes !== undefined);
+  if (!(strictMcpRedirect ? matchesMcpRegisteredRedirect(client.redirectUris, request.redirectUri, client.applicationType)
+      : matchRedirectUri(client.redirectUris, redirectUri))) {
     return {
       kind: "error",
       error: "invalid_redirect_uri",

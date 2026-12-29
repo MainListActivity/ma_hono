@@ -1,10 +1,15 @@
 import { exportJWK, generateKeyPair, importJWK, jwtVerify, type JWK } from "jose";
 import { describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { MemoryConsentChallengeRepository } from "../../src/adapters/db/memory/memory-consent-challenge-repository";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
 import { MemoryClientAuthMethodPolicyRepository } from "../../src/adapters/db/memory/memory-client-auth-method-policy-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
+import { MemoryRegistrationAccessTokenRepository } from "../../src/adapters/db/memory/memory-registration-access-token-repository";
 import { MemoryRefreshTokenRepository } from "../../src/adapters/db/memory/memory-refresh-token-repository";
 import { MemoryAccessTokenRevocationRepository } from "../../src/adapters/db/memory/memory-access-token-revocation-repository";
 import { MemoryTenantRepository } from "../../src/adapters/db/memory/memory-tenant-repository";
@@ -997,6 +1002,211 @@ describe("/token", () => {
     expect(noneWithSecretRejected.status).toBe(401);
     await expect(noneWithSecretRejected.json()).resolves.toEqual({ error: "invalid_client" });
   });
+
+  it.each([
+    ["none", "https://app.acme.test/callback", "https://app.acme.test/callback"],
+    ["client_secret_post", "https://app.acme.test/callback", "https://app.acme.test/callback"],
+    ["client_secret_basic", "https://app.acme.test/callback", "https://app.acme.test/callback"],
+    ["none", "http://127.0.0.1:1234/callback?x=%61", "http://127.0.0.1:5678/callback?x=%61"],
+    ["client_secret_post", "http://localhost:1234/callback?x=%61", "http://localhost:5678/callback?x=%61"],
+    ["client_secret_basic", "http://[::1]:1234/callback?x=%61", "http://[::1]:5678/callback?x=%61"],
+    ["none", "cursor://anysphere.cursor-mcp/oauth/callback?x=%61", "cursor://anysphere.cursor-mcp/oauth/callback?x=%61"],
+    ["none", "com.vendor.app:/callback?x=%61", "com.vendor.app:/callback?x=%61"]
+  ] as const)(
+    "DCR %s registration %s authorizes %s only with correct auth, redirect URI, and PKCE",
+    async (method, registeredUri, redirectUri) => {
+      const { signer } = await createSigner();
+      const clientRepository = new MemoryClientRepository();
+      const authorizationCodeRepository = new MemoryAuthorizationCodeRepository();
+      const refreshTokenRepository = new MemoryRefreshTokenRepository();
+      const resource = "https://auth.example.test/api/ops/mcp";
+      const issuer = "https://idp.example.test/t/acme";
+      const consentChallengeRepository = new MemoryConsentChallengeRepository();
+      const idpApp = createApp({
+        authorizationCodeRepository,
+        consentChallengeRepository,
+        authorizeSessionResolver: () => ({ tenantId: "tenant_acme", userId: "user_123" }),
+        clientRepository,
+        registrationAccessTokenRepository: new MemoryRegistrationAccessTokenRepository(),
+        refreshTokenRepository,
+        adminBootstrapPasswordHash: "",
+        adminWhitelist: [],
+        managementApiToken: "",
+        mcpResource: resource,
+        oidcHost: "idp.example.test",
+        authDomain: "auth.example.test",
+        signer,
+        tenantRepository,
+        userRepository: tokenTestUsers,
+        totpRepository: new MemoryTotpRepository(),
+        mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+        totpEncryptionKey: new Uint8Array(32).fill(0)
+      });
+      // Same mount structure as the worker; bridge Fetch requests over a real
+      // loopback HTTP connection, preserving only the two synthetic origin names.
+      // No DNS, production credentials, or preseeded authorization code.
+      const mounted = new Hono().route("/api", idpApp).route("/", idpApp);
+      const server = createServer(async (req, res) => {
+        const origin = req.headers["x-fixture-origin"];
+        if (origin !== "https://idp.example.test" && origin !== "https://auth.example.test") {
+          res.writeHead(400).end(); return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(req.headers)) {
+            if (typeof value === "string") headers.set(key, value);
+          }
+          const forwarded = await mounted.fetch(new Request(origin + req.url, {
+            method: req.method, headers,
+            ...(req.method !== "GET" && req.method !== "HEAD" ? { body: Buffer.concat(chunks) } : {})
+          }));
+          const responseHeaders: Record<string, string> = {};
+          forwarded.headers.forEach((value, key) => { responseHeaders[key] = value; });
+          res.writeHead(forwarded.status, responseHeaders);
+          res.end(Buffer.from(await forwarded.arrayBuffer()));
+        } catch {
+          res.writeHead(500).end();
+        }
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const port = (server.address() as { port: number }).port;
+      // The exchange helpers accept an app request adapter; route every request
+      // through real HTTP, with redirects held for assertions.
+      const app = {
+        request: (url: string, init?: RequestInit) => {
+          const target = new URL(url);
+          const headers = new Headers(init?.headers);
+          headers.set("x-fixture-origin", target.origin);
+          return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, {
+            ...init, headers, redirect: "manual"
+          });
+        }
+      } as unknown as ReturnType<typeof createApp>;
+      try {
+        const registration = await app.request(`${issuer}/connect/mcp/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            redirect_uris: [registeredUri], scope: "openid content.read", token_endpoint_auth_method: method
+          })
+        });
+        expect(registration.status).toBe(201);
+        const { client_id: clientId, client_secret: issuedSecret } =
+          await registration.json() as { client_id: string; client_secret?: string };
+        const secret = issuedSecret ?? null;
+        const useBasicAuth = method === "client_secret_basic";
+        const authParams = new URLSearchParams({
+          client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+          resource, scope: "openid content.read"
+        });
+        // A path/query change is never excused by the native loopback port rule.
+        authParams.set("redirect_uri", redirectUri.replace("/callback", "/other-callback"));
+        const wrongRedirect = await app.request(`${issuer}/authorize?${authParams}`);
+        expect(wrongRedirect.status).toBe(400);
+        expect(await wrongRedirect.json()).toMatchObject({ error: "invalid_redirect_uri" });
+        authParams.set("redirect_uri", redirectUri);
+        const missingPkce = await app.request(`${issuer}/authorize?${authParams}`);
+        expect(missingPkce.status).toBe(302);
+        expect(new URL(missingPkce.headers.get("location")!).searchParams.get("error")).toBe("invalid_request");
+        authParams.set("code_challenge", "plain");
+        authParams.set("code_challenge_method", "plain");
+        const plainPkce = await app.request(`${issuer}/authorize?${authParams}`);
+        expect(plainPkce.status).toBe(302);
+        expect(new URL(plainPkce.headers.get("location")!).searchParams.get("error")).toBe("invalid_request");
+        expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(0);
+
+        authParams.set("scope", "openid content.publish");
+        const expandedScope = await app.request(`${issuer}/authorize?${authParams}`);
+        expect(new URL(expandedScope.headers.get("location")!).searchParams.get("error")).toBe("invalid_scope");
+        authParams.set("scope", "openid content.read");
+        authParams.set("code_challenge", await sha256Base64Url("verifier-123456"));
+        authParams.set("code_challenge_method", "S256");
+        authParams.set("state", "synthetic-callback-state");
+        const authorize = await app.request(`${issuer}/authorize?${authParams}`);
+        expect(authorize.status).toBe(302);
+        const consentLocation = new URL(authorize.headers.get("location")!);
+        expect(consentLocation.origin).toBe("https://auth.example.test");
+        expect(consentLocation.pathname).toBe("/api/consent/acme");
+        expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(0);
+        const consent = await app.request(consentLocation.toString());
+        expect(consent.status).toBe(200);
+        const page = await consent.text();
+        expect(page).toContain("MCP client");
+        const approval = await app.request(consentLocation.toString(), {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            consent_challenge: consentLocation.searchParams.get("consent_challenge")!,
+            decision: "approve"
+          }).toString()
+        });
+        expect(approval.status).toBe(302);
+        const callback = new URL(approval.headers.get("location")!);
+        expect(callback.searchParams.get("state")).toBe("synthetic-callback-state");
+        const code = callback.searchParams.get("code")!;
+        expect(code).toBeTruthy();
+        expect(authorizationCodeRepository.listAuthorizationCodes()).toHaveLength(1);
+        expect(authorizationCodeRepository.listAuthorizationCodes()[0]?.redirectUri).toBe(redirectUri);
+        const common = { app, clientId, code, redirectUri, requestUrl: `${issuer}/token`, resource };
+        const wrongRedirectExchange = await exchangeCode({
+          ...common, redirectUri: registeredUri === redirectUri ? redirectUri + "invalid" : registeredUri,
+          secret, useBasicAuth, codeVerifier: "verifier-123456"
+        });
+        expect(wrongRedirectExchange.status).toBe(400);
+        expect(await wrongRedirectExchange.json()).toMatchObject({ error: "invalid_grant" });
+        const wrongMethod = await exchangeCode({
+          ...common, codeVerifier: "verifier-123456",
+          secret: secret ?? "not-registered",
+          useBasicAuth: method !== "client_secret_basic"
+        });
+        expect(wrongMethod.status).toBe(401);
+        if (secret !== null) {
+          const wrongSecret = await exchangeCode({
+            ...common, secret: "incorrect", useBasicAuth, codeVerifier: "verifier-123456"
+          });
+          expect(wrongSecret.status).toBe(401);
+          if (useBasicAuth) {
+            const mixed = await exchangeCode({
+              ...common, secret, useBasicAuth, codeVerifier: "verifier-123456",
+              includeBodyCredentials: true, includeClientIdInBody: false
+            });
+            expect(mixed.status).toBe(401);
+          }
+        }
+        const wrongVerifier = await exchangeCode({
+          ...common, secret, useBasicAuth, codeVerifier: "incorrect"
+        });
+        expect(wrongVerifier.status).toBe(400);
+        const success = await exchangeCode({
+          ...common, secret, useBasicAuth, codeVerifier: "verifier-123456"
+        });
+        expect(success.status).toBe(200);
+        const tokenSet = await success.json() as { access_token: string; refresh_token: string };
+        expect(tokenSet.access_token).toBeTypeOf("string");
+        expect(tokenSet.refresh_token).toBeTypeOf("string");
+        const refresh = {
+          app, clientId, refreshToken: tokenSet.refresh_token,
+          requestUrl: common.requestUrl, resource
+        };
+        const wrongRefreshMethod = await exchangeRefreshToken({
+          ...refresh, secret: secret ?? "not-registered", useBasicAuth: method !== "client_secret_basic"
+        });
+        expect(wrongRefreshMethod.status).toBe(401);
+        if (secret !== null) {
+          expect((await exchangeRefreshToken({ ...refresh, secret: "incorrect", useBasicAuth })).status).toBe(401);
+        }
+        const refreshed = await exchangeRefreshToken({ ...refresh, secret, useBasicAuth });
+        expect(refreshed.status).toBe(200);
+        expect(await refreshed.json()).toHaveProperty("access_token");
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      }
+    }
+  );
 
   it("rejects mismatched client auth transport and mixed auth without consuming a valid code", async () => {
     const { signer } = await createSigner();

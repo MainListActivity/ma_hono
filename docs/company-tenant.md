@@ -334,6 +334,6 @@ curl -X POST "$API/t/company/token" \
 | `product.iterate` | 产品迭代场景 |
 | `product.ops` | 产品运营场景 |
 
-通过 `POST /t/company/connect/mcp/register` 显式请求对应 scope 才会授予；省略 `scope` 时默认只授予 `company.work`，不扩大旧授权。`scope` 只是 IdP 授权范围，不等于项目/代码权限；项目/代码范围由资源服务按已批准清单校验并默认拒绝。
+新客户端通过 `POST /t/company/connect/mcp/register` 注册。省略 `scope` 时，可请求的范围为 `openid company.work company.self_upgrade product.iterate product.ops`。显式指定时只登记所请求的受管范围，并自动补 `openid`；`profile`、`email` 等未支持的标准附加范围会被忽略。DCR 不是用户授权，不修改已有客户端、访问令牌或公司授权主体。项目和代码权限仍由资源服务按已批准的主体和项目清单校验，默认拒绝。
 
 无密码云 Agent 的入职、单次登录网址与会话治理 API 见 [cloud-agent-operations-contract.md](./cloud-agent-operations-contract.md)。

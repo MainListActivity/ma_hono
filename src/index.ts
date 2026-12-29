@@ -8,6 +8,7 @@ import { readOwnerPolicy } from "./domain/tokens/owner-policy";
 import { Hono } from "hono";
 import { browserAuthorizationRedirect } from "./app/browser-authorization-redirect";
 import { createApp } from "./app/app";
+import { createMetadataResolver, type MetadataResolver } from "./domain/clients/client-id-metadata";
 import { createSetupApp } from "./app/setup-app";
 import { createRuntimeRepositories } from "./adapters/db/drizzle/runtime";
 import { readRuntimeConfig } from "./config/env";
@@ -36,6 +37,9 @@ import { createD1AuthRateLimiter } from "./domain/security/auth-rate-limit";
 type RuntimeEnv = Record<string, unknown>;
 
 let requestMetricsRecorder: RequestMetricsRecorder | undefined;
+let metadataResolver: MetadataResolver | undefined;
+let metadataRoot: string | undefined;
+
 
 const getCookieValue = (cookieHeader: string | null | undefined, name: string) => {
   if (cookieHeader === undefined || cookieHeader === null) {
@@ -191,7 +195,17 @@ const runtime = {
         },
       });
     }
+    // Production deployment explicitly opts in. No default fetch in local workerd
+    // because its network policy is not equivalent to Cloudflare edge egress.
+    if (env.CIMD_PUBLIC_FETCH === "1" && metadataRoot !== platformConfig.rootDomain) {
+      metadataRoot = platformConfig.rootDomain;
+      metadataResolver = createMetadataResolver((url, signal) => fetch(url, {
+        method: "GET", headers: { Accept: "application/json" },
+        redirect: "manual", cache: "no-store", signal,
+      }), metadataRoot);
+    }
     const app = receiptApp ?? createApp({
+      clientIdMetadataResolver: env.CIMD_PUBLIC_FETCH === "1" ? metadataResolver : undefined,
       transactionalEmail,
       unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>
@@ -286,12 +300,11 @@ const runtime = {
       // clients require the metadata resource to match the URL they connect to.
       mcpResource: `https://l.${platformConfig.rootDomain}/api/ops/mcp`,
       // company 租户挂独立 MCP 资源，精确支持三场景 scope 并兼容旧 company.work；
-      // 旧客户端的默认授予仍只有 company.work，其余租户沿用全局策略。
+      // 新注册的省略 scope 使用全部公司场景；旧客户端已存 allowedScopes 不变。
       mcpResourcesByTenant: {
         company: {
           resource: `https://company.${platformConfig.rootDomain}/api/mcp`,
-          scopes: ["company.work", "company.self_upgrade", "product.iterate", "product.ops"],
-          defaultScopes: ["company.work"]
+          scopes: ["company.work", "company.self_upgrade", "product.iterate", "product.ops"]
         }
       },
       contentReaderPolicy: () =>

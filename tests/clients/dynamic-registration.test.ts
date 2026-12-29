@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { sha256Base64Url } from "../../src/lib/hash";
 
 import { MemoryAuditRepository } from "../../src/adapters/db/memory/memory-audit-repository";
 import { MemoryClientRepository } from "../../src/adapters/db/memory/memory-client-repository";
@@ -477,6 +478,151 @@ describe("Dynamic Client Registration", () => {
     expect(stored?.applicationType).toBe("web");
     expect(stored?.trustLevel).toBe("third_party");
     expect(stored?.allowedScopes).toEqual(["content.read"]);
+  });
+
+  describe("RFC 7591 MCP compatibility", () => {
+    const resource = "https://auth.example.test/ops";
+    const setup = () => {
+      const clientRepository = new MemoryClientRepository();
+      const app = createApp({
+        clientRepository,
+        registrationAccessTokenRepository: new MemoryRegistrationAccessTokenRepository(),
+        adminBootstrapPasswordHash: "",
+        adminWhitelist: [],
+        managementApiToken: "",
+        mcpResource: resource,
+        oidcHost: "idp.example.test",
+        authDomain: "auth.example.test",
+        tenantRepository,
+        totpRepository: new MemoryTotpRepository(),
+        mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+        totpEncryptionKey: new Uint8Array(32).fill(0)
+      });
+      return { app, clientRepository };
+    };
+    const register = (app: ReturnType<typeof createApp>, issuer: string, payload: unknown) =>
+      app.request(`${issuer}/connect/mcp/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+    it.each(["https://idp.example.test/t/acme", "https://login.acme.test"])(
+      "supports both registration routes at %s; ignores decorations without fetch",
+      async (issuer) => {
+        const { app, clientRepository } = setup();
+        const remoteFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+        try {
+          const redirect_uris = ["http://127.0.0.1:43123/callback", "http://[::1]:43124/callback", "http://localhost:43125/callback"];
+          const response = await register(app, issuer, {
+            redirect_uris,
+            scope: "profile email content.read content.read address phone offline_access",
+            grant_types: ["authorization_code", "authorization_code", "refresh_token"],
+            response_types: ["code", "code"],
+            logo_uri: "http://169.254.169.254/logo",
+            client_uri: "https://example.test/client",
+            jwks_uri: "https://example.test/jwks",
+            software_statement: "untrusted",
+            trust_level: "first_party_trusted",
+            projects: ["admin"],
+            codeProjects: ["admin"],
+            claim_hook_url: "https://example.test/hook"
+          });
+          expect(response.status).toBe(201);
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          const body = (await response.json()) as DynamicClientRegistrationResponse;
+          expect(body).toMatchObject({
+            application_type: "native",
+            redirect_uris,
+            scope: "openid content.read",
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            token_endpoint_auth_method: "none"
+          });
+          expect(body).not.toHaveProperty("client_secret");
+          expect(body).not.toHaveProperty("projects");
+          expect(await clientRepository.findByClientId(body.client_id)).toMatchObject({
+            tenantId: "tenant_acme", trustLevel: "third_party", consentPolicy: "require",
+            accessTokenAudience: resource, allowedScopes: ["content.read"],
+            clientSecretHash: null, claimHookUrl: null
+          });
+          expect(remoteFetch).not.toHaveBeenCalled();
+        } finally {
+          remoteFetch.mockRestore();
+        }
+      }
+    );
+
+    it("registers vendor HTTPS and native custom scheme callbacks without any network access", async () => {
+      const { app } = setup();
+      const callbacks = [
+        "https://oauth-redirect.googleusercontent.com/r/example",
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://grok.com/oauth/callback",
+        "https://unlisted.example.test/callback?x=%61",
+        "cursor://anysphere.cursor-mcp/oauth/callback",
+        "vscode://vendor.extension/oauth/callback",
+        "windsurf://vendor.extension/oauth/callback",
+        "com.vendor.app:/oauth/callback"
+      ];
+      const remoteFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+      try {
+        const response = await register(app, "https://idp.example.test/t/acme", { redirect_uris: callbacks });
+        expect(response.status).toBe(201);
+        expect(await response.json()).toMatchObject({ redirect_uris: callbacks, application_type: "native" });
+        expect(remoteFetch).not.toHaveBeenCalled();
+      } finally {
+        remoteFetch.mockRestore();
+      }
+    });
+
+    it.each(["client_secret_basic", "client_secret_post"] as const)(
+      "%s issues a secret once, persists its hash, and keeps registration lifecycle",
+      async (method) => {
+        const { app, clientRepository } = setup();
+        const response = await register(app, "https://idp.example.test/t/acme", {
+          redirect_uris: ["https://example.test/callback"],
+          token_endpoint_auth_method: method
+        });
+        expect(response.status).toBe(201);
+        const body = (await response.json()) as DynamicClientRegistrationResponse;
+        expect(body).toMatchObject({
+          application_type: "web", token_endpoint_auth_method: method,
+          client_secret_expires_at: 0, grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"]
+        });
+        expect(body.client_secret).toBeTypeOf("string");
+        expect(body.client_secret).not.toBe(body.registration_access_token);
+        expect(await clientRepository.findByClientId(body.client_id)).toMatchObject({
+          clientSecretHash: await sha256Base64Url(body.client_secret!),
+          tokenEndpointAuthMethod: method, clientProfile: "web",
+          trustLevel: "third_party", consentPolicy: "require"
+        });
+        const headers = { authorization: `Bearer ${body.registration_access_token}` };
+        const metadata = await app.request(body.registration_client_uri, { headers });
+        expect(metadata.status).toBe(200);
+        expect(await metadata.json()).not.toHaveProperty("client_secret");
+        const deleted = await app.request(body.registration_client_uri, { method: "DELETE", headers });
+        expect(deleted.status).toBe(204);
+      }
+    );
+
+    it.each([
+      { redirect_uris: ["not-a-url"] },
+      { redirect_uris: ["http://evil.example/callback"] },
+      { redirect_uris: ["http://localhost/callback"], application_type: "web" },
+      { redirect_uris: ["https://example.test/cb"], grant_types: ["refresh_token"] },
+      { redirect_uris: ["https://example.test/cb"], grant_types: ["authorization_code", "client_credentials"] },
+      { redirect_uris: ["https://example.test/cb"], response_types: ["token"] },
+      { redirect_uris: ["https://example.test/cb"], scope: "profile content.read admin" },
+      { redirect_uris: ["https://example.test/cb"], token_endpoint_auth_method: "private_key_jwt" }
+    ])("rejects malformed or unsafe core metadata %j", async (payload) => {
+      const { app, clientRepository } = setup();
+      const response = await register(app, "https://idp.example.test/t/acme", payload);
+      expect(response.status).toBe(400);
+      expect(clientRepository.listClients()).toHaveLength(0);
+    });
   });
 
   describe("MCP registration scopes", () => {

@@ -15,6 +15,7 @@ import type {
   ClientRepository
 } from "../clients/repository";
 import type { Client, ClientAuthMethodName } from "../clients/types";
+import { matchesMcpRegisteredRedirect } from "../clients/mcp-redirect-uri";
 import {
   CLIENT_CREDENTIALS_GRANT_TYPE,
   DEFAULT_TOKEN_TTL_SECONDS,
@@ -322,7 +323,7 @@ const authenticateClient = async ({
     };
   }
 
-  if (basicCredentials !== null && hasBodyCredentials) {
+  if (basicCredentials !== null && (hasBodyCredentials || requestedClientSecret !== null)) {
     return {
       ok: false,
       clientId: credentials.clientId,
@@ -1038,7 +1039,8 @@ const issueTokenSet = async ({
       || principal.status !== "active" || isUserExpired(principal, now)) throw new OwnerGrantDenied();
   }
   if (!validSigningDatabase(accessTokenClaims, undefined, [], fixedPlatform)) throw new OwnerGrantDenied();
-  const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId);
+  const mayIssueRefreshToken = !(noRefreshTokenClientIds ?? []).includes(client.clientId) &&
+    (!client.id.startsWith("cimd:") || client.grantTypes.includes("refresh_token"));
   const [idToken, accessToken] = await Promise.all([
     createSignedJwt({
       claims: idTokenClaims,
@@ -1732,6 +1734,14 @@ export const exchangeAuthorizationCode = async ({
     };
   }
 
+  // CIMD uses only document-authorized code/refresh grants; stale/inert rows cannot mint.
+  if (authenticatedClient.client.id.startsWith("cimd:") &&
+      (!authenticatedClient.client.grantTypes.includes(request.grantType) ||
+       (request.grantType !== "authorization_code" && request.grantType !== "refresh_token") ||
+       (request.grantType === "authorization_code" &&
+        !matchesMcpRegisteredRedirect(authenticatedClient.client.redirectUris, request.redirectUri, authenticatedClient.client.applicationType)))) {
+    return { kind: "error", clientId: authenticatedClient.client.clientId, error: "invalid_grant", status: 400 };
+  }
   const target = protectsClient(ownerPolicy, issuerContext.tenant.id, authenticatedClient.client.clientId);
   if (target && request.grantType !== "authorization_code" && request.grantType !== "refresh_token") {
     return {kind:"error",clientId:authenticatedClient.client.clientId,error:"unauthorized_client",status:400};

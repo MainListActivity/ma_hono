@@ -2,7 +2,8 @@ export type AuthRateLimitAction =
   | "password_login"
   | "magic_link_request"
   | "register"
-  | "token_exchange";
+  | "token_exchange"
+  | "cimd_authorize";
 
 export interface AuthRateLimiter {
   /** 当前是否还允许尝试；不写入。 */
@@ -18,6 +19,7 @@ const limits: Record<AuthRateLimitAction, { account: number; ip: number }> = {
   magic_link_request: { account: 3, ip: 15 },
   register: { account: 5, ip: 20 },
   token_exchange: { account: 120, ip: 300 },
+  cimd_authorize: { account: 120, ip: 300 },
 };
 
 const windowSeconds = 3600;
