@@ -323,7 +323,11 @@ const authenticateClient = async ({
     };
   }
 
-  if (basicCredentials !== null && (hasBodyCredentials || requestedClientSecret !== null)) {
+  // A repeated client identifier is not a second authentication method if
+  // it exactly names the authenticated client and no body secret is supplied.
+  if (basicCredentials !== null &&
+      ((hasBodyCredentials && requestedClientId !== basicCredentials.clientId) ||
+        requestedClientSecret !== null)) {
     return {
       ok: false,
       clientId: credentials.clientId,
@@ -353,7 +357,10 @@ const authenticateClient = async ({
       };
     }
 
-    if (credentials.kind !== "post" || credentials.clientSecret !== null) {
+    // Public clients may serialize a missing secret as an empty form field.
+    // Never normalize empty secrets for confidential client authentication.
+    if (credentials.kind !== "post" ||
+        (credentials.clientSecret !== null && credentials.clientSecret !== "")) {
       return {
         ok: false,
         clientId: credentials.clientId,
