@@ -1,5 +1,5 @@
 /** Fixed-stage service diagnostics only. Never log grants, email, IP, D1 SQL or upstream messages. */
-type AuthOperation = "password_login" | "magic_link_request" | "token_exchange" | "verification_resend";
+type AuthOperation = "password_login" | "magic_link_request" | "token_exchange" | "verification_resend" | "cimd_authorize";
 type Stage = "limit_check" | "limit_record" | "prepare_verification" | "initialize_mail";
 type Reason = "rate_limit_schema_missing" | "dependency_timeout" | "dependency_unavailable" | "configuration_unavailable";
 

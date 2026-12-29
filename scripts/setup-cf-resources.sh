@@ -293,7 +293,7 @@ if ! before_upload=$(read_active_version) || [ "$before_upload" != "$ROLLBACK_VE
   printf 'ma_auth_deploy stage=rollback_preflight status=refused reason=active_version_changed_or_unknown\n' >&2
   exit 1
 fi
-if ! pnpm exec wrangler deploy --config "$BOUND_CONFIG" > "$STATE/worker-upload" 2>&1; then
+if ! pnpm exec wrangler deploy --config "$BOUND_CONFIG" --var CIMD_PUBLIC_FETCH:1 > "$STATE/worker-upload" 2>&1; then
   report_provider_failure worker_deploy "$STATE/worker-upload"
   exit 1
 fi

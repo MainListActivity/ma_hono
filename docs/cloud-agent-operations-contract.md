@@ -183,7 +183,7 @@ audience=`company`、固定 `ac=gateway`），且访问令牌 audience **精确�
 
 - 受管资源：`https://company.maplayer.top/api/mcp`。
 - 精确支持：`company.self_upgrade`、`product.iterate`、`product.ops`；兼容旧 `company.work`（旧客户端 `allowedScopes` 不变）。
-- DCR 省略 `scope` 时默认仅 `company.work`（保留旧授权，不自动扩大）；显式请求新 scope 才授予对应单个/组合 scope。
+- 对新 DCR 客户端，省略 `scope` 时登记发现文档公布的全部公司范围（含 `openid`）；显式传入的范围自动补 `openid`。这仅规定该客户端今后可请求的范围，既不扩大既有客户端权限，也不为主体开通任何公司项目。
 - `scope` 只是 IdP 授权范围，**不等于项目/代码权限**。本仓库不提供、也不自动生成项目/代码范围 claim；资源服务（.157/Operations）必须自行校验已批准的项目/代码范围，默认拒绝未知 scope/范围。
 - resource/audience/租户不匹配：`invalid_scope`/`400`；未批准 scope：`400`。
 - 本单不修改 Operations 当前接口，不下线 Operations 静态授权。

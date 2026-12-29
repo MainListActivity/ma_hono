@@ -20,15 +20,17 @@ export interface DiscoveryMetadata {
   resource_parameter_supported?: boolean;
   management_registration_endpoint?: string;
   mcp_resource?: string;
+  client_id_metadata_document_supported?: true;
 }
 
 export const buildDiscoveryMetadata = (
   issuerContext: ResolvedIssuerContext,
-  options: { mcpResourcePolicy?: ManagedResourcePolicy | null } = {}
+  options: { mcpResourcePolicy?: ManagedResourcePolicy | null; clientIdMetadataDocumentSupported?: boolean } = {}
 ): DiscoveryMetadata => {
   const mcpResourcePolicy = options.mcpResourcePolicy ?? null;
 
   return {
+    ...(options.clientIdMetadataDocumentSupported ? { client_id_metadata_document_supported: true as const } : {}),
     issuer: issuerContext.issuer,
     jwks_uri: `${issuerContext.issuer}/jwks.json`,
     registration_endpoint:

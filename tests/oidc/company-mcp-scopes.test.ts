@@ -69,8 +69,7 @@ const createCompanyApp = (
     mcpResourcesByTenant: {
       company: {
         resource: companyResource,
-        scopes: [...companyScopes],
-        defaultScopes: ["company.work"]
+        scopes: [...companyScopes]
       }
     },
     oidcHost: "idp.example.test",
@@ -140,7 +139,7 @@ describe("AC-4 t/company 三场景 ManagedResourcePolicy", () => {
     expect(metadata.scopes_supported).not.toContain("content.read");
   });
 
-  it("三个场景各自可显式授权；未批准范围拒绝；省略 scope 仅保留旧 company.work 默认", async () => {
+  it("三个场景各自可显式授权；未批准范围拒绝；新注册省略 scope 使用全部公司场景", async () => {
     for (const scope of ["company.self_upgrade", "product.iterate", "product.ops"] as const) {
       const clientRepository = new MemoryClientRepository();
       const app = createCompanyApp(clientRepository);
@@ -161,7 +160,7 @@ describe("AC-4 t/company 三场景 ManagedResourcePolicy", () => {
     expect(omitted.status).toBe(201);
     const omittedBody = (await omitted.json()) as { client_id: string };
     const omittedClient = await defaultRepository.findByClientId(omittedBody.client_id);
-    expect(omittedClient?.allowedScopes).toEqual(["company.work"]);
+    expect(omittedClient?.allowedScopes).toEqual([...companyScopes]);
 
     const unapproved = await register(createCompanyApp(), {
       ...baseRegistration,
