@@ -273,3 +273,15 @@ it("local D1: rate is per distinct settled send; duplicate events and real budge
     expect(await db.prepare("SELECT daily FROM transactional_email_budget").first("daily")).toBe(1);
   } finally { await platform.dispose(); }
 }, 60_000);
+
+it("restricts invite_qa to the exact private mailbox and ck", async () => {
+  const options = (patch: Record<string, unknown>) => resolveMailOptions(
+    { ...env, EMAIL_MODE:"invite_qa", ...patch }, {} as D1Database, root, undefined, fetch, now
+  );
+  expect(options({EMAIL_MODE:"invite_only"})?.mode).toBe("invite_only");
+  for (const patch of [{EMAIL_QA_PROOF_KEY:""},{EMAIL_QA_RECIPIENT:"elsewhere@example.test"},{EMAIL_LIVE_TENANTS:"ck,other"}])
+    expect(options(patch)).toBeUndefined();
+  const qa = options({});
+  if (qa?.mode !== "invite_only") throw new Error("expected invite only");
+  expect(await qa.transport.send({kind:"invite",to:"other@example.test",requestId:"test-request",url:origin+"/api/t/ck/email/action/invite#token="+"a".repeat(32)+"&user="+crypto.randomUUID()})).toBe("failed");
+});

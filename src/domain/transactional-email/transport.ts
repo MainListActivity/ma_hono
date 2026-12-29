@@ -9,6 +9,7 @@ export interface MailTransportEnv extends DeliverySettings {
   RESEND_API_KEY?: string;
   EMAIL_FROM_DOMAIN?: string;
   EMAIL_FROM?: string;
+  inviteProof?: { email: string; proofKey: string; origin: string };
   pilot?: { email: string; proofKey: string; verifyPrefix: string };
 }
 type MailInput = {to: string; kind: TransactionalEmailKind; url: string; requestId: string; locale?: UiLocale};
@@ -63,14 +64,20 @@ export function createTransactionalMailTransport(
         if (target.protocol!=="https:" || target.username || target.password || /[\s\x00-\x1f\x7f]/u.test(url)) return "failed";
         const t = Math.floor(now()/1000), day=new Date(t*1000).toISOString().slice(0,10), month=day.slice(0,7);
         let headers: { "X-QA-Proof": string } | undefined;
-        if (env.pilot) {
-          const {email, proofKey, verifyPrefix} = env.pilot;
-          if (kind !== "verify" || to !== email || !url.startsWith(verifyPrefix)
-            || !/^[A-Za-z0-9_-]{43}$/u.test(url.slice(verifyPrefix.length))) return "failed";
+        const proof = env.inviteProof ?? env.pilot;
+        if (proof) {
+          if (to !== proof.email) return "failed";
+          if (env.inviteProof) {
+            if (kind !== "invite" || target.origin !== env.inviteProof.origin ||
+                target.pathname !== "/api/t/ck/email/action/invite" ||
+                !/^(?:\?ui_locales=(?:zh|en))?$/.test(target.search) ||
+                !/^#token=[a-f0-9]{32}&user=[a-f0-9-]{36}$/.test(target.hash)) return "failed";
+          } else if (!env.pilot || kind !== "verify" || !url.startsWith(env.pilot.verifyPrefix)
+            || !/^[A-Za-z0-9_-]{43}$/u.test(url.slice(env.pilot.verifyPrefix.length))) return "failed";
           // Dedicated inbox proof, not the provider credential or a caller-supplied header.
-          const signingKey = await crypto.subtle.importKey("raw", enc.encode(proofKey),
+          const signingKey = await crypto.subtle.importKey("raw", enc.encode(proof.proofKey),
             { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-          const data = enc.encode(JSON.stringify(["verify-v1", t, to, url]));
+          const data = enc.encode(JSON.stringify([env.inviteProof ? "invite-v1" : "verify-v1", t, to, url]));
           const mac = await crypto.subtle.sign("HMAC", signingKey, data);
           headers = { "X-QA-Proof": t + "." + Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2,"0")).join("") };
         }

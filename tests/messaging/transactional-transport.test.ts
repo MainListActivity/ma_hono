@@ -146,3 +146,15 @@ describe("transactional mail transport (SQLite, mock HTTPS)",()=>{
     expect(await f.service.allowRequest("b@example.test","192.0.2.2",account)).toBe(true);
   });
 });
+
+it("invite proof restricts the envelope and the link to one private ck inbox", async () => {
+  const f = fixture(), origin = "https://auth.example.test", email = "qa-fixture@qa.example.test";
+  const service = createTransactionalMailTransport({...f.env, inviteProof:{origin,email,proofKey:"a".repeat(64)}},f.fetcher)!;
+  const url = origin+"/api/t/ck/email/action/invite#token="+"a".repeat(32)+"&user="+crypto.randomUUID();
+  const mail = {...f.mail, kind:"invite" as const, to:email, url};
+  expect(await service.send({...mail,to:"other@example.test"})).toBe("failed");
+  expect(await service.send({...mail,url:url.replace("/ck/","/other/")})).toBe("failed");
+  expect(await service.send(mail)).toBe("sent");
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(String(f.fetcher.mock.calls[0]![1]?.body)).headers["X-QA-Proof"]).toMatch(/^\d{10}\.[a-f0-9]{64}$/);
+});

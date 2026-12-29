@@ -71,12 +71,19 @@ function htmlDecode(value: string) {
     entity === "&amp;" ? "&" : entity === "&quot;" ? '"' : "'");
 }
 
+function allowedLink(link: string, prefix: string) {
+  if (!link.startsWith(prefix) || link.length > 318) return false;
+  const suffix = link.slice(prefix.length);
+  return /^verify#token=[\w-]{43}$/.test(suffix) ||
+    /^invite(?:\?ui_locales=(?:zh|en))?#token=[a-f0-9]{32}&user=[a-f0-9-]{36}$/.test(suffix);
+}
+
 function singleTextVerificationLink(text: string, prefix: string) {
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0);
   const links = lines.filter(line => /https?:/i.test(line));
   if (links.length !== 1 || links.some(line => line !== links[0])) return null;
   const link = links[0];
-  return link.startsWith(prefix) && /^[\w-]{43}$/.test(link.slice(prefix.length)) ? link : null;
+  return allowedLink(link, prefix) ? link : null;
 }
 
 function singleHtmlVerificationLink(html: string, prefix: string) {
@@ -87,7 +94,7 @@ function singleHtmlVerificationLink(html: string, prefix: string) {
   const link = hrefs[0];
   const urls = decoded.match(/https?:\/\/[^\s"'<>]+/gi) ?? [];
   if (urls.length !== 1 || urls[0] !== link) return null;
-  return link.startsWith(prefix) && /^[\w-]{43}$/.test(link.slice(prefix.length)) ? link : null;
+  return allowedLink(link, prefix) ? link : null;
 }
 
 function acceptedVerificationLink(mail: { text?: string; html?: string }, prefix: string) {
@@ -105,7 +112,7 @@ async function accept(m: ForwardableEmailMessage, env: Env) {
   if (!cfg) return false;
   const mail = await boundedMessage(m);
   if (!mail?.text || mail.attachments.length) return false;
-  const prefix = cfg.origin + "/api/t/ck/email/action/verify#token=";
+  const prefix = cfg.origin + "/api/t/ck/email/action/";
   const link = acceptedVerificationLink(mail, prefix);
   if (!link) return false;
 
@@ -119,10 +126,10 @@ async function accept(m: ForwardableEmailMessage, env: Env) {
   const proofKey = await crypto.subtle.importKey("raw", encoder.encode(cfg.proof),
     { name:"HMAC", hash:"SHA-256" }, false, ["verify"]);
   const sig = Uint8Array.from(match[2].match(/../g)!, pair => parseInt(pair, 16));
-  const payload = JSON.stringify(["verify-v1", sent, cfg.to, link]);
+  const payload = JSON.stringify([link.startsWith(prefix + "invite") ? "invite-v1" : "verify-v1", sent, cfg.to, link]);
   if (!await crypto.subtle.verify("HMAC", proofKey, sig, encoder.encode(payload))) return false;
 
-  // At most 180 + 80 ASCII bytes; RSA-3072 OAEP/SHA-256 fits 318.
+  // Only bounded ASCII links are accepted; RSA-3072 OAEP/SHA-256 fits 318.
   const encrypted = await crypto.subtle.encrypt({name:"RSA-OAEP"}, cfg.key, encoder.encode(link));
   const ciphertext = btoa(String.fromCharCode(...new Uint8Array(encrypted)));
   // A late or replayed email cannot replace a newer one or extend its TTL.

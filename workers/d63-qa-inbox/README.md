@@ -37,7 +37,7 @@ enable Email Routing or contact a mail provider to deploy the closed Worker.
   proof key with the IdP is `EMAIL_QA_PROOF_KEY` (32 random bytes encoded as
   64 lowercase hex characters, used as UTF-8). Keep provider click/open tracking
   off. Text mail, or multipart/alternative whose text and HTML parts carry the
-  same single direct verification URL, is accepted with the QA transport's
+  same single direct verification or invitation URL, is accepted with the QA transport's
   authenticated `X-QA-Proof`. Attachments, mismatched or multiple links are
   rejected. The proof covers send time, recipient and URL; the From address and
   mail headers alone are not trusted.

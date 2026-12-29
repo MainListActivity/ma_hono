@@ -1,4 +1,4 @@
-import { resendLabel } from "./activation-page";
+import { ACTIVATION_PAGE_HEADERS, renderMailUnavailable, resendLabel } from "./activation-page";
 import { actionCopy } from "./account-email-copy";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -17,6 +17,7 @@ type Kind = "verify" | "reset" | "invite";
 type MailTransport = NonNullable<ReturnType<typeof createTransactionalMailTransport>>;
 type TenantTarget = { id: string; slug: string };
 type Delivery =
+  | { mode: "invite_only"; privateRecipient?: string; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport }
   | { mode: "live"; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport }
   | { mode: "verify_only"; tenants: ReadonlySet<string>; db: D1Database; transport: MailTransport; recipient?: PilotRecipient }
   | { mode: "qa"; db: D1Database; transport: MailTransport; recipient: PilotRecipient };
@@ -65,7 +66,7 @@ export async function deliverInvitation(
 }
 
 async function sendAccountEmail(
-  options: Delivery, authDomain: string, tenant: TenantTarget, action: { email: string; token: string },
+  options: Exclude<Delivery, { mode: "invite_only" }>, authDomain: string, tenant: TenantTarget, action: { email: string; token: string },
   purpose: "verify" | "reset", locale?: UiLocale
 ) {
   // The private QA receiver signs and accepts only the canonical query-free
@@ -79,7 +80,7 @@ async function sendAccountEmail(
 }
 
 export async function deliverAccountEmail(
-  options: Exclude<Delivery, { mode: "verify_only" }>, authDomain: string, tenant: TenantTarget,
+  options: Exclude<Delivery, { mode: "verify_only" | "invite_only" }>, authDomain: string, tenant: TenantTarget,
   email: string, purpose: "verify" | "reset", pendingOnly = false, locale?: UiLocale
 ): Promise<void> {
   if (options.mode === "qa" && tenant.slug !== "ck") return;
@@ -248,7 +249,7 @@ export function mountTransactionalEmailRoutes(
       warnAuthAvailability("verification_resend", "initialize_mail");
       return c.json({ error: "temporarily_unavailable" }, 503);
     }
-    if (!options || options.mode === "off" || !isDeliveryTenant(options, slug)) {
+    if (!options || options.mode === "invite_only" || options.mode === "off" || !isDeliveryTenant(options, slug)) {
       return unavailable();
     }
 
@@ -294,8 +295,16 @@ export function mountTransactionalEmailRoutes(
   };
   app.get("/t/:tenant/email/verification/resend", resend);
   app.post("/t/:tenant/email/verification/resend", limit, resend);
+  // 旧邀请在邮件关闭后仍有明确指引，不消费令牌，也不开放其他邮件路由。
+  if (!options || options.mode === "verify_only" || options.mode === "qa") {
+    app.get("/t/:tenant/email/action/invite", c => {
+      if (!isTrusted(c)) return c.notFound();
+      for (const [name, value] of Object.entries(ACTIVATION_PAGE_HEADERS)) c.header(name, value);
+      return c.html(renderMailUnavailable(requestMailLocale(c)));
+    });
+  }
   if (!options) return;
-  if (options.mode === "live") {
+  if (options.mode === "live" || options.mode === "invite_only") {
     app.use("/t/:tenant/email/*", async (c, next) =>
       options.tenants.has(c.req.param("tenant")) ? next() : c.notFound());
   }
@@ -318,7 +327,8 @@ export function mountTransactionalEmailRoutes(
     });
   }
   const path = "/t/:tenant/email/action/:kind";
-  const canLand = (slug: string, kind: string) => options.mode === "qa" || options.mode === "verify_only"
+  const canLand = (slug: string, kind: string) => options.mode === "invite_only" ? kind === "invite"
+    : options.mode === "qa" || options.mode === "verify_only"
     ? kind === "verify" && isDeliveryTenant(options, slug)
     : true;
   app.get(path, async (c) => {

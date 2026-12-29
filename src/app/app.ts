@@ -35,6 +35,7 @@ import {
   activationAppEntry,
   renderActivationDone,
   renderResend,
+  renderMailUnavailable,
   renderActivationForm
 } from "./activation-page";
 import { authenticateWithPassword } from "../adapters/auth/local-auth/password-auth-service";
@@ -795,6 +796,9 @@ export const createApp = (options: AppOptions) => {
   // This capability gates *both* the public login UI and all signup/invite writers.
   // Only the isolated action/resend routes below can see a QA capability.
   const transactionalEmail = options.transactionalEmail?.mode === "live" ? options.transactionalEmail : undefined;
+  const invitationMail = options.transactionalEmail?.mode === "invite_only" ? options.transactionalEmail : transactionalEmail;
+  const privateRecipient = invitationMail?.mode === "invite_only" ? invitationMail.privateRecipient : undefined;
+  const publicInvitations = privateRecipient ? undefined : invitationMail;
   const managementApiToken = options.managementApiToken;
   const mcpResourcePolicy: ManagedResourcePolicy | null =
     options.mcpResource === undefined
@@ -4833,9 +4837,12 @@ export const createApp = (options: AppOptions) => {
     if (payload.send_invitation !== undefined && typeof payload.send_invitation !== "boolean") {
       return context.json({ error: "invalid_request" }, 400);
     }
-    if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
+    if (sendInvitation && !invitationMail) return context.json({ error: "email_delivery_disabled" }, 409);
+    if (sendInvitation && privateRecipient && normalizeEmailInput(email) !== privateRecipient) {
+      return context.json({ error: "email_delivery_disabled" }, 409);
+    }
     const inviteTenant = sendInvitation ? await tenantRepository.findById(tenantId) : undefined;
-    if (sendInvitation && !transactionalEmail?.tenants.has(inviteTenant?.slug ?? "")) {
+    if (sendInvitation && !invitationMail?.tenants.has(inviteTenant?.slug ?? "")) {
       return context.json({ error: "email_delivery_disabled" }, 409);
     }
     if (sendInvitation && (requestedKind !== "human" || cancellationTokenHash !== undefined || !normalizeEmailInput(email))) {
@@ -4863,8 +4870,8 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "tenant_not_found" }, 404);
     }
 
-    if (sendInvitation && transactionalEmail
-      && !(await transactionalEmail.transport.allowRequest(email, connectingIp(context)))) {
+    if (sendInvitation && invitationMail
+      && !(await invitationMail.transport.allowRequest(email, connectingIp(context)))) {
       return context.json({ error: "email_rate_limited" }, 429);
     }
     let provisioned: { user: User; invitationToken: string | null };
@@ -4914,9 +4921,9 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: conflict ? "conflict" : "internal_error" }, conflict ? 409 : 500);
     }
 
-    if (sendInvitation && transactionalEmail && provisioned.invitationToken !== null) {
+    if (sendInvitation && invitationMail && provisioned.invitationToken !== null) {
       const token = provisioned.invitationToken;
-      const delivery = await deliverInvitation(transactionalEmail.transport, authDomain,
+      const delivery = await deliverInvitation(invitationMail.transport, authDomain,
         tenant.slug, provisioned.user, token, payload.recipient_locale);
       await recordAuditEventBestEffort({
         actorType: actor.actorType, actorId: actor.actorId, tenantId,
@@ -4926,6 +4933,7 @@ export const createApp = (options: AppOptions) => {
       context.header("Cache-Control", "no-store");
       const activationLink = new URL("/activate-account", context.req.url);
       activationLink.searchParams.set("token", token);
+      activationLink.searchParams.set("tenant", tenant.slug);
       return context.json({
         user: userAdminWire(provisioned.user),
         user_id: provisioned.user.id,
@@ -4939,6 +4947,7 @@ export const createApp = (options: AppOptions) => {
       const activationLink = new URL("/activate-account", context.req.url);
 
       activationLink.searchParams.set("token", provisioned.invitationToken);
+      activationLink.searchParams.set("tenant", tenant.slug);
       activationUrl = activationLink.toString();
     }
 
@@ -5065,6 +5074,7 @@ export const createApp = (options: AppOptions) => {
     if (provisioned.invitationToken !== null) {
       const activationLink = new URL("/activate-account", context.req.url);
       activationLink.searchParams.set("token", provisioned.invitationToken);
+      activationLink.searchParams.set("tenant", tenant.slug);
       activationUrl = activationLink.toString();
     }
 
@@ -5152,23 +5162,24 @@ export const createApp = (options: AppOptions) => {
       return context.json({ error: "invalid_request" }, 400);
     }
     const sendInvitation = body.send_invitation === true;
-    if (sendInvitation && !transactionalEmail) return context.json({ error: "email_delivery_disabled" }, 409);
+    if (sendInvitation && !invitationMail) return context.json({ error: "email_delivery_disabled" }, 409);
     const tenant = await tenantRepository.findById(tenantId);
-    if (sendInvitation && !transactionalEmail?.tenants.has(tenant?.slug ?? "")) {
+    if (sendInvitation && !invitationMail?.tenants.has(tenant?.slug ?? "")) {
       return context.json({ error: "email_delivery_disabled" }, 409);
     }
     if (tenant === null || (sendInvitation && tenant.status !== "active")) {
       return context.json({ error: "tenant_not_found" }, 404);
     }
-    if (sendInvitation && transactionalEmail) {
+    if (sendInvitation && invitationMail) {
       const recipient = await userRepository.findUserById(tenantId, userId);
       if (!recipient) return context.json({ error: "user_not_found" }, 404);
-      if (!(await transactionalEmail.transport.allowRequest(recipient.email, connectingIp(context)))) {
+      if (privateRecipient && recipient.email !== privateRecipient) return context.json({ error: "email_delivery_disabled" }, 409);
+      if (!(await invitationMail.transport.allowRequest(recipient.email, connectingIp(context)))) {
         return context.json({ error: "email_rate_limited" }, 429);
       }
       if (body.require_email === true) {
         const delivery = await mailReplacementInvitation(userRepository, tenantId, recipient,
-          token => deliverInvitation(transactionalEmail.transport, authDomain, tenant.slug, recipient, token, body.recipient_locale));
+          token => deliverInvitation(invitationMail.transport, authDomain, tenant.slug, recipient, token, body.recipient_locale));
         await recordAuditEventBestEffort({
           actorType: actor.actorType, actorId: actor.actorId, tenantId, eventType: "user.invitation.delivery",
           targetType: "user", targetId: recipient.id, payload: { delivery }
@@ -5202,9 +5213,9 @@ export const createApp = (options: AppOptions) => {
         : context.json({ error: "invalid_state" }, 409);
     }
 
-    if (sendInvitation && transactionalEmail) {
+    if (sendInvitation && invitationMail) {
       const token = result.invitationToken;
-      const delivery = await deliverInvitation(transactionalEmail.transport, authDomain,
+      const delivery = await deliverInvitation(invitationMail.transport, authDomain,
         tenant.slug, result.user, token, body.recipient_locale);
       await recordAuditEventBestEffort({
         actorType: actor.actorType, actorId: actor.actorId, tenantId,
@@ -5214,6 +5225,7 @@ export const createApp = (options: AppOptions) => {
       context.header("Cache-Control", "no-store");
       const activationUrl = new URL("/activate-account", context.req.url);
       activationUrl.searchParams.set("token", token);
+      activationUrl.searchParams.set("tenant", tenant.slug);
       return context.json({
         user: userAdminWire(result.user),
         user_id: result.user.id,
@@ -5225,6 +5237,7 @@ export const createApp = (options: AppOptions) => {
     const activationUrl = new URL("/activate-account", context.req.url);
 
     activationUrl.searchParams.set("token", result.invitationToken);
+    activationUrl.searchParams.set("tenant", tenant.slug);
 
     await recordAuditEventBestEffort({
       actorType: actor.actorType,
@@ -6544,19 +6557,27 @@ export const createApp = (options: AppOptions) => {
   const activationHtml = (
     context: Context,
     page: string | Promise<string>,
-    status: 200 | 400 | 403 | 409 = 200
+    status: 200 | 400 | 403 | 409 = 200,
+    referrerPolicy: "no-referrer" | "same-origin" = "no-referrer"
   ) => {
     for (const [name, value] of Object.entries(ACTIVATION_PAGE_HEADERS)) {
       context.header(name, value);
     }
+    context.header("Referrer-Policy", referrerPolicy);
     return context.html(page, status);
   };
 
+  app.get("/t/:tenant/email/invitation/availability", c => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ available: publicInvitations?.tenants.has(c.req.param("tenant")) === true });
+  });
+
   app.get("/activate-account/resend", (c) => {
-    const tenants = transactionalEmail?.tenants;
-    const slug = c.req.query("tenant");
-    const tenant = slug && tenants?.has(slug) ? slug : tenants?.size === 1 ? [...tenants][0] : undefined;
-    return activationHtml(c, renderResend(requestMailLocale(c), tenant));
+    const tenant = c.req.query("tenant") ?? "ck";
+    const locale = requestMailLocale(c);
+    if (!publicInvitations?.tenants.has(tenant)) return activationHtml(c, renderMailUnavailable(locale));
+    // 表单不含激活令牌。同源提交需要浏览器保留 Origin，跨站不发送 Referer。
+    return activationHtml(c, renderResend(locale, tenant), 200, "same-origin");
   });
 
   app.post("/activate-account/resend", bodyLimit({ maxSize: 4096 }), async (c) => {
@@ -6565,17 +6586,18 @@ export const createApp = (options: AppOptions) => {
     const fields = await c.req.parseBody();
     const locale = requestMailLocale(c);
     const slug = typeof fields.tenant === "string" ? fields.tenant : "";
+    if (!publicInvitations?.tenants.has(slug)) return activationHtml(c, renderMailUnavailable(locale));
     const email = normalizeEmailInput(fields.email);
     const ip = connectingIp(c);
     await backgroundEmailWork(c, async () => {
-      if (!transactionalEmail?.tenants.has(slug) || !email ||
-          !await transactionalEmail.transport.allowRequest(email, ip)) return;
+      if (!email ||
+          !await publicInvitations.transport.allowRequest(email, ip)) return;
       const tenant = await tenantRepository.findBySlug(slug);
       if (tenant?.status !== "active") return;
       const user = await userRepository.findUserByEmail(tenant.id, email);
       if (!user) return;
       const delivery = await mailReplacementInvitation(userRepository, tenant.id, user,
-        token => deliverInvitation(transactionalEmail.transport, authDomain, slug, user, token, locale));
+        token => deliverInvitation(publicInvitations.transport, authDomain, slug, user, token, locale));
       if (delivery !== "ineligible") await recordAuditEventBestEffort({
         actorType: "anonymous", actorId: null, tenantId: tenant.id, eventType: "user.invitation.delivery",
         targetType: "user", targetId: user.id, payload: { delivery, source: "self" }
@@ -6588,7 +6610,7 @@ export const createApp = (options: AppOptions) => {
     const query = new URL(context.req.url).searchParams;
     const token = query.get("token")?.trim() ?? "";
     const locale = resolveUiLocale(query.get("ui_locales") ?? query.get("lang"), context.req.header("accept-language"));
-    return activationHtml(context, renderActivationForm({ token, locale }));
+    return activationHtml(context, renderActivationForm({ token, locale, tenant: query.get("tenant") ?? "ck" }));
   });
 
   app.post("/activate-account", async (context) => {
@@ -6603,6 +6625,7 @@ export const createApp = (options: AppOptions) => {
       browserForm && typeof fields.ui_locales === "string" ? fields.ui_locales : undefined,
       context.req.header("accept-language")
     );
+    const tenantHint = typeof fields.tenant === "string" ? fields.tenant : "ck";
     const invitationTokenFromBody = String(fields.invitation_token ?? "").trim();
     const invitationTokenFromQuery = new URL(context.req.url).searchParams.get("token")?.trim() ?? "";
     const invitationToken =
@@ -6614,7 +6637,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: "", locale, error: "missingToken" }),
+            renderActivationForm({ tenant: tenantHint, token: "", locale, error: "missingToken" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6624,7 +6647,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, locale, error: "missingEmail" }),
+            renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "missingEmail" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6634,7 +6657,7 @@ export const createApp = (options: AppOptions) => {
     if (browserForm && password !== String(fields.password_confirm ?? "")) {
       return activationHtml(
         context,
-        renderActivationForm({ token: invitationToken, locale, error: "differentPasswords" }),
+        renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "differentPasswords" }),
         400
       );
     }
@@ -6643,7 +6666,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, locale, error: "shortPassword" }),
+            renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "shortPassword" }),
             400
           )
         : context.json({ error: "invalid_request" }, 400);
@@ -6673,7 +6696,7 @@ export const createApp = (options: AppOptions) => {
         return browserForm
           ? activationHtml(
               context,
-              renderActivationForm({ token: invitationToken, locale, error: "emailMismatch" }),
+              renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "emailMismatch" }),
               403
             )
           : context.json({ error: result.reason }, 403);
@@ -6683,7 +6706,7 @@ export const createApp = (options: AppOptions) => {
         return browserForm
           ? activationHtml(
               context,
-              renderActivationForm({ token: invitationToken, locale, error: "invalidInvitation" }),
+              renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "invalidInvitation" }),
               400
             )
           : context.json({ error: result.reason }, 400);
@@ -6693,7 +6716,7 @@ export const createApp = (options: AppOptions) => {
         return browserForm
           ? activationHtml(
               context,
-              renderActivationForm({
+              renderActivationForm({ tenant: tenantHint,
                 token: invitationToken,
                 locale, error: "usedInvitation"
               }),
@@ -6705,7 +6728,7 @@ export const createApp = (options: AppOptions) => {
       return browserForm
         ? activationHtml(
             context,
-            renderActivationForm({ token: invitationToken, locale, error: "disabled" }),
+            renderActivationForm({ tenant: tenantHint, token: invitationToken, locale, error: "disabled" }),
             403
           )
         : context.json({ error: result.reason }, 403);
