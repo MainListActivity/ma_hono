@@ -506,7 +506,11 @@ it.each([
   expect((await post("/t/" + slug + "/email/password/request", registration)).status).toBe(404);
   for (const kind of ["reset", "invite"]) {
     const path = origin + "/t/" + slug + "/email/action/" + kind;
-    expect((await app.request(path)).status).toBe(404);
+    const landing = await app.request(path);
+    if (kind === "invite" && mode !== "live") {
+      expect(landing.status).toBe(200);
+      expect(await landing.text()).toContain('role="status"');
+    } else expect(landing.status).toBe(404);
     expect((await post(path.slice(origin.length), registration)).status).toBe(404);
   }
   const invite = { email: "invitee@example.test", display_name: "Invitee" };

@@ -17,7 +17,7 @@ jq -ec --arg version "$version" '
   | ($bindings | map(.name)) as $names
   | ($bindings | map(select(.name == "EMAIL_MODE" and .type == "plain_text")) | first | .text) as $mode
   | {version:$version, traffic:100,
-     configured_mode:(if $mode == "qa" or $mode == "live" then $mode
+     configured_mode:(if $mode == "qa" or $mode == "live" or $mode == "invite_qa" or $mode == "invite_only" or $mode == "verify_only" then $mode
                       elif ($names | index("EMAIL_MODE")) == null then "absent"
                       elif $mode == "off" then "off" else "invalid" end),
      resend_binding:($names | index("RESEND_API_KEY") != null),

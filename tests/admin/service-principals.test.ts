@@ -574,7 +574,7 @@ it("resends only a pending invitation, keeps the old link on mail failure and hi
   };
   const generic = await request("unknown@example.test");
   expect(generic).toContain("latest link");
-  expect(await request(email, "other")).toBe(generic);
+  expect(await request(email, "other")).toContain("Email is temporarily unavailable");
   allowed = false;
   expect(await request(email)).toBe(generic);
   expect(send).not.toHaveBeenCalled();
@@ -635,4 +635,40 @@ it("replaces expired invitations through the email-only admin path without retur
   expect(result).not.toHaveProperty("invitation_token");
   expect(userRepository.listInvitations().filter(row => Date.parse(row.expiresAt) > Date.now())).toHaveLength(1);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("shows the same disabled notice before any recipient lookup and keeps old invite pages reachable", async () => {
+  const { app, userRepository } = createFixture();
+  const lookup = vi.spyOn(userRepository, "findUserByEmail");
+  const origin = "https://idp.example.test";
+  const url = origin + "/activate-account/resend?ui_locales=zh";
+  const notice = "邮件暂不可用，请管理员复制激活链接";
+  const page = await (await app.request(url)).text();
+  expect(page).toContain(notice);
+  expect(page).not.toContain("<form");
+  expect(await (await app.request("https://auth.example.test/t/ck/email/action/invite?ui_locales=zh")).text()).toContain(notice);
+  expect(await (await app.request(origin + "/t/ck/email/invitation/availability")).json()).toEqual({available:false});
+  for (const email of ["unknown@example.test","pending@example.test"]) {
+    const response = await app.request(url, {method:"POST", headers:{origin}, body:new URLSearchParams({tenant:"ck",email})});
+    expect(await response.text()).toBe(page);
+  }
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+it("invite_only keeps tenant selection hidden and other mail flows closed", async () => {
+  const send = vi.fn(async () => "sent" as const);
+  const { app } = createFixture({mode:"invite_only", tenants:new Set(["ck"]),db:{} as D1Database,
+    transport:{send,allowRequest:async()=>true,checkRequest:async()=>"allowed"}});
+  const origin = "https://auth.example.test";
+  const base = origin + "/t/ck/email/";
+  expect(await (await app.request(base+"invitation/availability")).json()).toEqual({available:true});
+  expect((await app.request(base+"action/invite")).status).toBe(200);
+  for (const kind of ["verify","reset"]) expect((await app.request(base+"action/"+kind)).status).toBe(404);
+  expect((await app.request(base+"password/request",{method:"POST"})).status).toBe(404);
+  expect((await app.request(base+"verification/resend")).status).toBe(403);
+  const form = await app.request(origin+"/activate-account/resend");
+  expect(form.headers.get("referrer-policy")).toBe("same-origin");
+  expect(await form.text()).toContain('type="hidden" name="tenant" value="ck"');
+  expect((await app.request(origin+"/activate-account/resend",{method:"POST",headers:{origin:"null"},body:new URLSearchParams({tenant:"ck"})})).status).toBe(400);
+  expect(send).not.toHaveBeenCalled();
 });

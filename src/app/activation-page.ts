@@ -96,7 +96,7 @@ const formCopy = {
 
 type ActivationFormError = keyof typeof formCopy.zh.errors;
 
-export const renderActivationForm = (input: { token: string; locale?: UiLocale; error?: ActivationFormError }) => {
+export const renderActivationForm = (input: { token: string; tenant?: string; locale?: UiLocale; error?: ActivationFormError }) => {
   const locale = input.locale ?? "zh";
   const copy = formCopy[locale];
   return shell(
@@ -107,6 +107,7 @@ export const renderActivationForm = (input: { token: string; locale?: UiLocale; 
     <p class="subtitle">${copy.activated}</p>
     ${input.error ? html`<div class="banner error">${copy.errors[input.error]}</div>` : ""}
     <form method="POST" action="/activate-account">
+      <input type="hidden" name="tenant" value="${input.tenant ?? "ck"}" />
       <input type="hidden" name="ui_locales" value="${locale}" />
       ${input.token.length > 0
         ? html`<input type="hidden" name="invitation_token" value="${input.token}" />`
@@ -133,7 +134,7 @@ export const renderActivationForm = (input: { token: string; locale?: UiLocale; 
       <button type="submit">${copy.title}</button>
       <div class="hint">${copy.after}</div>
     </form>
-    <a class="resend" href="activate-account/resend?ui_locales=${locale}">${resendLabel(locale)}</a>`,
+    <a class="resend" href="activate-account/resend?ui_locales=${locale}&amp;tenant=${encodeURIComponent(input.tenant ?? "ck")}">${resendLabel(locale)}</a>`,
     locale
   );
 };
@@ -199,6 +200,13 @@ export const renderActivationDone = (locale: UiLocale = "zh", appEntry?: string)
 export const resendLabel = (locale: UiLocale) => locale === "zh"
   ? "没收到邀请或链接已过期？申请重发" : "Missing or expired invite? Request a new link";
 
+export function renderMailUnavailable(locale: UiLocale) {
+  const title = locale === "zh" ? "重发激活邮件" : "Resend activation email";
+  return shell(title, html`<h1>${title}</h1><p role="status">${locale === "zh"
+    ? "邮件暂不可用，请管理员复制激活链接"
+    : "Email is temporarily unavailable. Ask an administrator to copy the activation link."}</p>`, locale);
+}
+
 export function renderResend(locale: UiLocale, tenant: string | undefined, accepted = false) {
   const zh = locale === "zh";
   const title = zh ? "重发激活邮件" : "Resend activation email";
@@ -210,8 +218,7 @@ export function renderResend(locale: UiLocale, tenant: string | undefined, accep
       "Enter the invited email address. The new link replaces the previous one."}</p>
     <form method="post">
       <input type="hidden" name="ui_locales" value="${locale}">
-      ${tenant ? html`<input type="hidden" name="tenant" value="${tenant}">` :
-        html`<div class="field"><label for="tenant">${zh ? "租户标识" : "Tenant ID"}</label><input id="tenant" type="text" name="tenant" required></div>`}
+      <input type="hidden" name="tenant" value="${tenant}">
       <div class="field"><label for="email">${formCopy[locale].email}</label>
       <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required></div>
       <button type="submit">${title}</button>

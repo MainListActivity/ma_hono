@@ -131,3 +131,16 @@ it("no sensitive error surfaces on storage failure",async () => {
   expect([r.status,await r.text()]).toEqual([503,""]);
   await expect(inbox.scheduled({} as ScheduledController,settings)).rejects.toThrow(/^inbox_cleanup_failed$/);
 });
+
+it("accepts one signed invitation in the private inbox, rejecting a verification proof and extra URLs", async () => {
+  const invite = origin+"/api/t/ck/email/action/invite?ui_locales=zh#token="+"a".repeat(32)+"&user="+crypto.randomUUID();
+  const sign = (link:string) => second+"."+createHmac("sha256",proofKey).update(JSON.stringify(["invite-v1",second,recipient,link])).digest("hex");
+  const body = accountMailCopy("invite",invite,"zh");
+  expect(await receive(multipartRaw(invite,invite,proof(invite),"","",body))).toHaveLength(1);
+  const extra = invite+"&other=1";
+  expect(await receive(multipartRaw(extra,extra,sign(extra)))).toHaveLength(1);
+  expect(await receive(multipartRaw(invite,invite,sign(invite),"","",body))).toEqual([]);
+  const result = await (await get()).json() as { ciphertext:string };
+  const opened = await crypto.subtle.decrypt({name:"RSA-OAEP"},privateKey,Buffer.from(result.ciphertext,"base64"));
+  expect(new TextDecoder().decode(opened)===invite).toBe(true);
+});
