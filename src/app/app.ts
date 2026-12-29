@@ -5,6 +5,8 @@ import {
   mountTransactionalEmailRoutes, normalizeEmailInput, type TransactionalEmailOptions
 } from "./transactional-email";
 import { createAccountEmailSignup } from "../domain/messaging/account-email";
+import { bodyLimit } from "hono/body-limit";
+import { mailReplacementInvitation } from "../domain/users/provision-user";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { checkAuthLimit, recordAuthLimit } from "../lib/auth-availability";
@@ -32,6 +34,7 @@ import {
   ACTIVATION_PAGE_HEADERS,
   activationAppEntry,
   renderActivationDone,
+  renderResend,
   renderActivationForm
 } from "./activation-page";
 import { authenticateWithPassword } from "../adapters/auth/local-auth/password-auth-service";
@@ -464,6 +467,10 @@ class EmptyUserRepository implements UserRepository {
 
   async createProvisionedUserWithInvitation(): Promise<void> {
     return;
+  }
+
+  async hasUnconsumedInvitation() {
+    return false;
   }
 
   async findActivationInvitation(): Promise<null> {
@@ -5139,7 +5146,7 @@ export const createApp = (options: AppOptions) => {
     const userId = context.req.param("userId");
 
     const body = context.req.header("content-type")?.startsWith("application/json")
-      ? await context.req.json<{ send_invitation?: unknown; recipient_locale?: unknown }>().catch(() => null)
+      ? await context.req.json<{ send_invitation?: unknown; recipient_locale?: unknown; require_email?: unknown }>().catch(() => null)
       : {};
     if (!body || (body.send_invitation !== undefined && typeof body.send_invitation !== "boolean")) {
       return context.json({ error: "invalid_request" }, 400);
@@ -5158,6 +5165,16 @@ export const createApp = (options: AppOptions) => {
       if (!recipient) return context.json({ error: "user_not_found" }, 404);
       if (!(await transactionalEmail.transport.allowRequest(recipient.email, connectingIp(context)))) {
         return context.json({ error: "email_rate_limited" }, 429);
+      }
+      if (body.require_email === true) {
+        const delivery = await mailReplacementInvitation(userRepository, tenantId, recipient,
+          token => deliverInvitation(transactionalEmail.transport, authDomain, tenant.slug, recipient, token, body.recipient_locale));
+        await recordAuditEventBestEffort({
+          actorType: actor.actorType, actorId: actor.actorId, tenantId, eventType: "user.invitation.delivery",
+          targetType: "user", targetId: recipient.id, payload: { delivery }
+        });
+        context.header("Cache-Control", "no-store");
+        return context.json({ user: userAdminWire(recipient), email_delivery: delivery === "ineligible" ? "suppressed" : delivery });
       }
     }
 
@@ -6534,6 +6551,38 @@ export const createApp = (options: AppOptions) => {
     }
     return context.html(page, status);
   };
+
+  app.get("/activate-account/resend", (c) => {
+    const tenants = transactionalEmail?.tenants;
+    const slug = c.req.query("tenant");
+    const tenant = slug && tenants?.has(slug) ? slug : tenants?.size === 1 ? [...tenants][0] : undefined;
+    return activationHtml(c, renderResend(requestMailLocale(c), tenant));
+  });
+
+  app.post("/activate-account/resend", bodyLimit({ maxSize: 4096 }), async (c) => {
+    if (c.req.header("origin") !== new URL(c.req.url).origin ||
+        !c.req.header("content-type")?.startsWith("application/x-www-form-urlencoded")) return c.body(null, 400);
+    const fields = await c.req.parseBody();
+    const locale = requestMailLocale(c);
+    const slug = typeof fields.tenant === "string" ? fields.tenant : "";
+    const email = normalizeEmailInput(fields.email);
+    const ip = connectingIp(c);
+    await backgroundEmailWork(c, async () => {
+      if (!transactionalEmail?.tenants.has(slug) || !email ||
+          !await transactionalEmail.transport.allowRequest(email, ip)) return;
+      const tenant = await tenantRepository.findBySlug(slug);
+      if (tenant?.status !== "active") return;
+      const user = await userRepository.findUserByEmail(tenant.id, email);
+      if (!user) return;
+      const delivery = await mailReplacementInvitation(userRepository, tenant.id, user,
+        token => deliverInvitation(transactionalEmail.transport, authDomain, slug, user, token, locale));
+      if (delivery !== "ineligible") await recordAuditEventBestEffort({
+        actorType: "anonymous", actorId: null, tenantId: tenant.id, eventType: "user.invitation.delivery",
+        targetType: "user", targetId: user.id, payload: { delivery, source: "self" }
+      });
+    });
+    return activationHtml(c, renderResend(locale, undefined, true));
+  });
 
   app.get("/activate-account", (context) => {
     const query = new URL(context.req.url).searchParams;

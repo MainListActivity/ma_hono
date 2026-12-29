@@ -1430,6 +1430,13 @@ export class D1UserRepository implements UserRepository {
     return existing ? "not_provisioned" as const : "absent" as const;
   }
 
+  async hasUnconsumedInvitation(tenantId: string, userId: string) {
+    const [row] = await this.db.select({ id: userInvitations.id }).from(userInvitations)
+      .where(and(eq(userInvitations.tenantId, tenantId), eq(userInvitations.userId, userId),
+        eq(userInvitations.purpose, "account_activation"), isNull(userInvitations.consumedAt))).limit(1);
+    return !!row;
+  }
+
   async findActivationInvitation(tenantId: string, userId: string, tokenHash: string) {
     const [invitation] = await this.db
       .select({ expiresAt: userInvitations.expiresAt, consumedAt: userInvitations.consumedAt })

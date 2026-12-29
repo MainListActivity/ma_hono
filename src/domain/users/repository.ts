@@ -77,6 +77,7 @@ export interface UserRepository {
   createProvisionedUserWithInvitation(input: CreateProvisionedUserWithInvitationInput): Promise<void>;
   cancelProvisionedUser(tenantId: string, tokenHash: string): Promise<{ userId: string } | "reserved" | "absent" | "not_provisioned">;
   cancelProvisionedUserById(tenantId: string, userId: string): Promise<{ userId: string } | "absent" | "not_provisioned">;
+  hasUnconsumedInvitation(tenantId: string, userId: string): Promise<boolean>;
   findActivationInvitation(tenantId: string, userId: string, tokenHash: string):
     Promise<Pick<UserInvitation, "expiresAt" | "consumedAt"> | null>;
   findAuthMethodPolicyByTenantId(tenantId: string): Promise<TenantAuthMethodPolicy | null>;

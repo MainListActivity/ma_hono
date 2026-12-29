@@ -1,3 +1,4 @@
+import { resendLabel } from "./activation-page";
 import { actionCopy } from "./account-email-copy";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -111,6 +112,9 @@ function actionPage(c: Context, kind: Kind) {
   const copy = actionCopy[locale];
   const title = copy[kind];
   const success = kind === "verify" ? copy.verified : copy.done;
+  const resend = kind === "invite"
+    ? `<p><a href="/api/activate-account/resend?tenant=${encodeURIComponent(c.req.param("tenant") ?? "")}&amp;ui_locales=${locale}">${resendLabel(locale)}</a></p>`
+    : "";
   const emailField = kind === "invite"
     ? `<label>${copy.email} <input name="email" type="email" autocomplete="email" required></label><br>`
     : "";
@@ -120,11 +124,14 @@ function actionPage(c: Context, kind: Kind) {
   c.header("X-Content-Type-Options", "nosniff");
   c.header("X-Frame-Options", "DENY");
   c.header("X-Robots-Tag", "noindex, nofollow");
-  c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
+  c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
   // Token is in the fragment, never included in navigation or server/access logs.
   // Opening the page (including by a mailbox scanner) does not consume it.
-  return c.html(`<!doctype html><html lang="${copy.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>
-  <h1>${title}</h1><form>${emailField}<label>${copy.password} <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>${copy.repeat} <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">${copy.submit}</button></form><p role="status"></p>
+  return c.html(`<!doctype html><html lang="${copy.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+  <style nonce="${nonce}">body{font:16px/1.5 system-ui;margin:24px auto;padding:0 20px;max-width:420px;overflow-wrap:anywhere}
+  h1{font-size:1.45rem}input,button{display:block;width:100%;box-sizing:border-box;font:inherit;padding:8px;min-height:44px}
+  a{display:block;padding:12px 0}button{background:#1a56db;color:white;border:0;border-radius:6px}button:disabled{background:#626976}</style></head><body>
+  <h1>${title}</h1><form>${emailField}<label>${copy.password} <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><label>${copy.repeat} <input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label><br><button type="submit">${copy.submit}</button></form><p role="status"></p>${resend}
   <script nonce="${nonce}">const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("token") || "";
   const user = params.get("user") || "";
