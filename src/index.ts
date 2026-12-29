@@ -25,6 +25,8 @@ import {
   browserSessionCookieName
 } from "./domain/authentication/session-service";
 import { sha256Base64Url } from "./lib/hash";
+import { activeCloudAgentEnrollment } from "./domain/cloud-agent/session-verification";
+import type { User } from "./domain/users/types";
 import { receiveDelivery } from "./domain/transactional-email/delivery";
 import { resolveMailOptions, unavailableMailSetupTenants } from "./app/mail-policy";
 import { runMailSmoke } from "./domain/transactional-email/smoke";
@@ -245,7 +247,7 @@ const runtime = {
           return null;
         }
         // 合成 agent 会话可由管理端立即吊销：已吊销/不存在的登记会话不再被授权解析。
-        let sessionUser: { status: string; expiresAt?: string | null; kind?: string } | null = null;
+        let sessionUser: User | null = null;
         try {
           sessionUser = await repositories.userRepository.findUserById(
             session.tenantId,
@@ -265,16 +267,14 @@ const runtime = {
         }
         const browserSessionId = session.id ?? null;
         // 只有经单次免密登录网址登记过的合成 agent 会话才能进入受控授权码流程。
-        const cloudAgentSession = sessionUser.kind === "agent" && browserSessionId !== null
-          ? await rawRepositories.cloudAgentRepository.findSession(session.tenantId, browserSessionId)
-          : null;
-        if (sessionUser.kind === "agent" && cloudAgentSession === null) {
+        const isCloudAgentSession = sessionUser.kind === "agent";
+        if (isCloudAgentSession && (browserSessionId === null || !await activeCloudAgentEnrollment({
+          repository: rawRepositories.cloudAgentRepository, user: sessionUser,
+          tenantId: session.tenantId, userId: session.userId, sessionId: browserSessionId,
+          now: new Date(), browser: session, cookieDigest: tokenHash
+        }))) {
           return null;
         }
-        if (cloudAgentSession !== null && cloudAgentSession.revokedAt !== null) {
-          return null;
-        }
-        const isCloudAgentSession = cloudAgentSession !== null;
 
         return {
           tenantId: session.tenantId,

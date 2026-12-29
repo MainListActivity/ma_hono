@@ -16,6 +16,7 @@ import { cors } from "hono/cors";
 import { z, ZodError } from "zod";
 import { createSelfHostDeliveryRoutes } from "./self-host-delivery";
 import { createCloudAgentRoutes } from "./cloud-agent-routes";
+import { activeCloudAgentEnrollment } from "../domain/cloud-agent/session-verification";
 import { createOAuthIncidentRoute } from "./oauth-incident-route";
 import { OAUTH_INCIDENT_SCOPE, type OAuthIncidentStore } from "../domain/audit/oauth-incident";
 import {
@@ -1526,6 +1527,22 @@ export const createApp = (options: AppOptions) => {
       resolvedSession !== null && resolvedSession.tenantId !== issuerContext.tenant.id
         ? null
         : resolvedSession;
+    // This exception belongs only to the explicitly configured company MCP
+    // resource, never a default/other tenant MCP or a login-resume path.
+    const companyPolicy = issuerContext.tenant.slug === "company" ? mcpResourcePolicyByTenant.get("company") : undefined;
+    const companyConsent = companyPolicy !== undefined &&
+      new URL(companyPolicy.resource).pathname === "/api/mcp" &&
+      !prompts.includes("consent") && !prompts.includes("login")
+      ? {
+          resource: companyPolicy.resource,
+          verifySession: async (candidate: AuthorizeSession) => activeCloudAgentEnrollment({
+            repository: cloudAgentRepository,
+            user: await userRepository.findUserById(candidate.tenantId, candidate.userId),
+            tenantId: candidate.tenantId, userId: candidate.userId,
+            sessionId: candidate.browserSessionId ?? "", now: new Date()
+          })
+        }
+      : undefined;
     const result = await authorizeRequest({
       ownerPolicy: options.ownerPolicy,
       authorizationCodeRepository,
@@ -1552,6 +1569,7 @@ export const createApp = (options: AppOptions) => {
       },
       session,
       promptNone: prompts.includes("none"),
+      ownerEnrolledCompanyMcp: companyConsent,
       resourcePolicy: mcpResourcePolicyFor(issuerContext)
     });
 
@@ -1585,7 +1603,7 @@ export const createApp = (options: AppOptions) => {
         result.errorDescription === undefined
           ? { error: result.error }
           : { error: result.error, error_description: result.errorDescription },
-        400
+        result.error === "temporarily_unavailable" ? 503 : 400
       );
     }
 
@@ -1642,7 +1660,8 @@ export const createApp = (options: AppOptions) => {
       targetId: result.request.clientId,
       payload: {
         user_id: result.session.userId,
-        redirect_uri: result.request.redirectUri
+        redirect_uri: result.request.redirectUri,
+        ...(result.approvalMode === undefined ? {} : { approval_mode: result.approvalMode })
       }
     });
 
