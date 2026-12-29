@@ -230,6 +230,11 @@ export class MemoryUserRepository implements UserRepository {
     }
   }
 
+  async hasUnconsumedInvitation(tenantId: string, userId: string) {
+    return this.invitations.some(row => row.userId === userId && row.tenantId === tenantId &&
+      row.purpose === "account_activation" && row.consumedAt === null);
+  }
+
   async findActivationInvitation(tenantId: string, userId: string, tokenHash: string) {
     const invitation = this.invitations.find((entry) => entry.tenantId === tenantId &&
       entry.userId === userId && entry.tokenHash === tokenHash && entry.purpose === "account_activation");

@@ -151,7 +151,24 @@ export type ReissueUserActivationResult =
       reason: "user_not_found" | "user_not_provisioned";
     };
 
+// Keep an existing link usable when the provider declines the message.
+// Only an explicitly invited human may rotate a link through the public form.
+export async function mailReplacementInvitation(
+  repository: UserRepository, tenantId: string, user: User,
+  deliver: (token: string) => Promise<"sent" | "failed" | "suppressed">
+) {
+  if (user.tenantId !== tenantId || user.status !== "provisioned" || user.kind === "agent" ||
+      user.testOrigin || (user.expiresAt && Date.parse(user.expiresAt) <= Date.now()) ||
+      !await repository.hasUnconsumedInvitation(tenantId, user.id)) return "ineligible";
+  const token = createOpaqueToken();
+  const delivery = await deliver(token);
+  if (delivery !== "sent") return delivery;
+  const result = await reissueUserActivation({ userRepository: repository, tenantId, userId: user.id, invitationToken: token });
+  return result.ok ? "sent" : "ineligible";
+}
+
 export const reissueUserActivation = async ({
+  invitationToken = createOpaqueToken(),
   invitationTtlMs = defaultInvitationTtlMs,
   now = new Date(),
   tenantId,
@@ -163,8 +180,8 @@ export const reissueUserActivation = async ({
   tenantId: string;
   userId: string;
   userRepository: UserRepository;
+  invitationToken?: string;
 }): Promise<ReissueUserActivationResult> => {
-  const invitationToken = createOpaqueToken();
   const createdAt = now.toISOString();
   const invitation: UserInvitation = {
     id: crypto.randomUUID(),

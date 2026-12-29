@@ -34,6 +34,9 @@ const shell = (title: string, body: ReturnType<typeof html>, locale: UiLocale = 
     .field { margin-bottom: 1.25rem; }
     .hint { color: #888; font-size: .8rem; margin-top: .25rem; }
     button { width: 100%; padding: .65rem; background: #1a56db; color: #fff; border: none; border-radius: 4px; font-size: 1rem; cursor: pointer; }
+    input, button, .resend { min-height: 44px; }
+    .resend { display: block; padding: .8rem 0; color: #1448c8; }
+    @media (max-width: 480px) { body { padding: 1rem; } .card { padding: 1.25rem; } input { font-size: 16px !important; } }
     button:hover { background: #1448c8; }
     .done .app-link { display: block; padding: .75rem; margin-top: 1rem; background: #1a56db; color: #fff; border-radius: 4px; text-decoration: none; font-weight: 600; }
     .done .app-link:focus-visible { outline: 2px solid #1448c8; outline-offset: 3px; }
@@ -65,7 +68,7 @@ const formCopy = {
       differentPasswords: "两次输入的密码不一致，请重新输入。",
       shortPassword: "密码至少需要 8 位。",
       emailMismatch: "邮箱与邀请不匹配，请确认输入的是收到邀请的邮箱。",
-      invalidInvitation: "激活链接无效或已过期，请联系邀请方重新签发。",
+      invalidInvitation: "激活链接无效或已过期，请在下方申请重发。",
       usedInvitation: "此激活链接已被使用或账号已激活，请直接用邮箱和密码登录。",
       disabled: "账号已停用，无法激活，请联系邀请方。"
     }
@@ -84,7 +87,7 @@ const formCopy = {
       differentPasswords: "The passwords do not match. Enter them again.",
       shortPassword: "The password must be at least 8 characters.",
       emailMismatch: "This email address does not match the invitation. Check the invited email address.",
-      invalidInvitation: "The activation link is invalid or expired. Ask the inviter for a new link.",
+      invalidInvitation: "The activation link is invalid or expired. Request a new link below.",
       usedInvitation: "This activation link has already been used or the account is already active. Sign in with your email and password.",
       disabled: "This account is disabled and cannot be activated. Contact the inviter."
     }
@@ -129,7 +132,8 @@ export const renderActivationForm = (input: { token: string; locale?: UiLocale; 
       </div>
       <button type="submit">${copy.title}</button>
       <div class="hint">${copy.after}</div>
-    </form>`,
+    </form>
+    <a class="resend" href="activate-account/resend?ui_locales=${locale}">${resendLabel(locale)}</a>`,
     locale
   );
 };
@@ -191,3 +195,25 @@ export const renderActivationDone = (locale: UiLocale = "zh", appEntry?: string)
     locale
   );
 };
+
+export const resendLabel = (locale: UiLocale) => locale === "zh"
+  ? "没收到邀请或链接已过期？申请重发" : "Missing or expired invite? Request a new link";
+
+export function renderResend(locale: UiLocale, tenant: string | undefined, accepted = false) {
+  const zh = locale === "zh";
+  const title = zh ? "重发激活邮件" : "Resend activation email";
+  return shell(title, html`<h1>${title}</h1>
+    ${accepted ? html`<p role="status">${zh
+      ? "如果该邮箱有待激活的邀请且未超过发送次数，我们会发送新链接。请检查垃圾邮件并使用最新链接。"
+      : "If a pending invitation is eligible, we’ll email a new link. Check your spam folder and use the latest link."}</p>`
+    : html`<p class="subtitle">${zh ? "请输入收到邀请的邮箱。新链接发出后，旧链接将失效。" :
+      "Enter the invited email address. The new link replaces the previous one."}</p>
+    <form method="post">
+      <input type="hidden" name="ui_locales" value="${locale}">
+      ${tenant ? html`<input type="hidden" name="tenant" value="${tenant}">` :
+        html`<div class="field"><label for="tenant">${zh ? "租户标识" : "Tenant ID"}</label><input id="tenant" type="text" name="tenant" required></div>`}
+      <div class="field"><label for="email">${formCopy[locale].email}</label>
+      <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required></div>
+      <button type="submit">${title}</button>
+    </form>`}`, locale);
+}

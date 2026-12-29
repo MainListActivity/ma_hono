@@ -550,3 +550,89 @@ describe("admin service principals", () => {
     expect(provisionResponse.status).toBe(403);
   });
 });
+
+it("resends only a pending invitation, keeps the old link on mail failure and hides address eligibility", async () => {
+  const { provisionUser } = await import("../../src/domain/users/provision-user");
+  let allowed = true;
+  let delivered = false;
+  const send = vi.fn(async (_mail: { url: string }): Promise<"failed" | "sent"> => delivered ? "sent" : "failed");
+  const { app, userRepository, auditRepository } = createFixture({
+    mode: "live", tenants: new Set(["ck"]), db: {} as D1Database,
+    transport: { send, allowRequest: async () => allowed, checkRequest: async () => "allowed" }
+  });
+  const email = "pending@example.test";
+  const original = await provisionUser({ email, displayName: "Pending", tenantId: "tenant_ck", userRepository });
+  const origin = "https://idp.example.test";
+  const request = async (address: string, tenant = "ck") => {
+    const res = await app.request(origin + "/activate-account/resend?ui_locales=en", {
+      method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ tenant, email: address })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    return res.text();
+  };
+  const generic = await request("unknown@example.test");
+  expect(generic).toContain("latest link");
+  expect(await request(email, "other")).toBe(generic);
+  allowed = false;
+  expect(await request(email)).toBe(generic);
+  expect(send).not.toHaveBeenCalled();
+  allowed = true;
+  expect(await request(email)).toBe(generic);
+  expect(userRepository.listInvitations()).toEqual([original.invitation]);
+  delivered = true;
+  expect(await request(email)).toBe(generic);
+  const url = new URL(send.mock.calls[1]![0].url);
+  const replacement = new URLSearchParams(url.hash.slice(1)).get("token")!;
+  const activate = (token: string) => app.request(origin + "/activate-account", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, invitation_token: token, password: "FixturePass-12345" })
+  });
+  expect((await activate(original.invitationToken)).status).toBe(400);
+  expect((await activate(replacement)).status).toBe(200);
+  const active = await userRepository.findUserByEmail("tenant_ck", email);
+  expect(await request(email)).toBe(generic);
+  expect(await userRepository.findUserByEmail("tenant_ck", email)).toEqual(active);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(auditRepository.listEvents())).not.toContain(replacement);
+  for (const lang of ["zh", "en"]) {
+    const page = await app.request(origin + "/activate-account?ui_locales=" + lang);
+    expect(await page.text()).toContain("activate-account/resend?ui_locales=" + lang);
+    const form = await app.request(origin + "/activate-account/resend?ui_locales=" + lang);
+    expect(await form.text()).toContain(lang === "zh" ? "重发激活邮件" : "Resend activation email");
+    const landing = await app.request("https://auth.example.test/t/ck/email/action/invite?ui_locales=" + lang);
+    expect(await landing.text()).toContain("/api/activate-account/resend?tenant=ck");
+  }
+});
+
+it("replaces expired invitations through the email-only admin path without returning a token", async () => {
+  const { provisionUser } = await import("../../src/domain/users/provision-user");
+  let allowed = false;
+  const send = vi.fn(async (_mail: { url: string }) => "sent" as const);
+  const { app, userRepository } = createFixture({
+    mode: "live", tenants: new Set(["ck"]), db: {} as D1Database,
+    transport: { send, allowRequest: async () => allowed, checkRequest: async () => "allowed" }
+  });
+  const original = await provisionUser({
+    tenantId: "tenant_ck", userRepository, displayName: "Pending", email: "expired@example.test",
+    now: new Date(Date.now() - 48 * 3600_000)
+  });
+  const principal = await mintPrincipal(app, await loginAsAdmin(app));
+  const request = () => app.request(
+    `https://idp.example.test/admin/tenants/tenant_ck/users/${original.user.id}/reissue-activation`, {
+      method: "POST", headers: { authorization: `Bearer ${principal.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ send_invitation: true, require_email: true })
+    });
+  expect((await request()).status).toBe(429);
+  expect(send).not.toHaveBeenCalled();
+  allowed = true;
+  const response = await request();
+  expect(response.status).toBe(200);
+  const result = await response.json();
+  expect(result).toMatchObject({ email_delivery: "sent" });
+  expect(result).not.toHaveProperty("activation_url");
+  expect(result).not.toHaveProperty("invitation_token");
+  expect(userRepository.listInvitations().filter(row => Date.parse(row.expiresAt) > Date.now())).toHaveLength(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
