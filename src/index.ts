@@ -11,6 +11,7 @@ import { createApp } from "./app/app";
 import { createMetadataResolver, type MetadataResolver } from "./domain/clients/client-id-metadata";
 import { createSetupApp } from "./app/setup-app";
 import { createRuntimeRepositories } from "./adapters/db/drizzle/runtime";
+import { createD1OAuthIncidentStore } from "./adapters/db/drizzle/oauth-incident-store";
 import { readRuntimeConfig } from "./config/env";
 import { createIdentityMaterialExport, readExportRecipient } from "./domain/keys/identity-material-export";
 import { isCurrentRecoveryAdmin, readRecoveryInventory } from "./adapters/db/drizzle/recovery-inventory";
@@ -215,6 +216,7 @@ const runtime = {
       adminRepository: repositories.adminRepository,
       authDomain,
       auditRepository: repositories.auditRepository,
+      oauthIncidentStore: createD1OAuthIncidentStore(runtimeConfig.db, `https://company.${platformConfig.rootDomain}/api/mcp`),
       authorizationCodeRepository: repositories.authorizationCodeRepository,
       consentChallengeRepository: repositories.consentChallengeRepository,
       accessTokenClaimsRepository: repositories.accessTokenClaimsRepository,
