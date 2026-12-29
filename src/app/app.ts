@@ -16,6 +16,8 @@ import { cors } from "hono/cors";
 import { z, ZodError } from "zod";
 import { createSelfHostDeliveryRoutes } from "./self-host-delivery";
 import { createCloudAgentRoutes } from "./cloud-agent-routes";
+import { createOAuthIncidentRoute } from "./oauth-incident-route";
+import { OAUTH_INCIDENT_SCOPE, type OAuthIncidentStore } from "../domain/audit/oauth-incident";
 import {
   EmptyAccessTokenIssuanceRepository,
   EmptyCloudAgentRepository,
@@ -526,6 +528,7 @@ export interface AppOptions {
   adminWhitelist: string[];
   adminRepository?: AdminRepository;
   auditRepository?: AuditRepository;
+  oauthIncidentStore?: OAuthIncidentStore;
   authorizationCodeRepository?: AuthorizationCodeRepository;
   consentChallengeRepository?: ConsentChallengeRepository;
   authorizeSessionResolver?: (context: Context) => Promise<AuthorizeSession | null> | AuthorizeSession | null;
@@ -4781,9 +4784,13 @@ export const createApp = (options: AppOptions) => {
     const label = payload.label?.trim() ?? "";
     const scopes = parseServicePrincipalScopes(payload.scopes);
 
-    if (label.length === 0 || scopes === null || (payload.ttl_seconds !== undefined &&
-        (payload.ttl_seconds !== 900 || scopes.length !== 2 ||
-          !scopes.includes("tenant.read") || !scopes.includes("user.provision")))) {
+    const incidentScopeRequested = scopes?.includes(OAUTH_INCIDENT_SCOPE) === true;
+    const incidentTemporary = incidentScopeRequested && scopes?.length === 1 && payload.ttl_seconds === 900;
+    const provisioningTemporary = scopes?.length === 2 && scopes.includes("tenant.read") &&
+      scopes.includes("user.provision") && payload.ttl_seconds === 900;
+    if (label.length === 0 || scopes === null ||
+        (incidentScopeRequested && !incidentTemporary) ||
+        (payload.ttl_seconds !== undefined && !incidentTemporary && !provisioningTemporary)) {
       return context.json({ error: "invalid_request" }, 400);
     }
 
@@ -4884,6 +4891,8 @@ export const createApp = (options: AppOptions) => {
     defaultPolicy: createDefaultClientAuthMethodPolicy,
     audit: recordAuditEventBestEffort
   }));
+
+  app.route("/", createOAuthIncidentRoute({adminRepository, oidcHost, auditRepository: options.auditRepository, store: options.oauthIncidentStore}));
 
   app.route("/", createCloudAgentRoutes({
     requireAdminScope,
