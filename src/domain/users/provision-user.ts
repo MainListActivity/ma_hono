@@ -155,10 +155,12 @@ export type ReissueUserActivationResult =
 // Only an explicitly invited human may rotate a link through the public form.
 export async function mailReplacementInvitation(
   repository: UserRepository, tenantId: string, user: User,
-  deliver: (token: string) => Promise<"sent" | "failed" | "suppressed">
+  deliver: (token: string) => Promise<"sent" | "failed" | "suppressed">,
+  privateRecipient?: string
 ) {
+  const privateTest = user.testOrigin === "test-kit" && !!privateRecipient && user.email === privateRecipient;
   if (user.tenantId !== tenantId || user.status !== "provisioned" || user.kind === "agent" ||
-      user.testOrigin || (user.expiresAt && Date.parse(user.expiresAt) <= Date.now()) ||
+      (user.testOrigin && !privateTest) || (user.expiresAt && Date.parse(user.expiresAt) <= Date.now()) ||
       !await repository.hasUnconsumedInvitation(tenantId, user.id)) return "ineligible";
   const token = createOpaqueToken();
   const delivery = await deliver(token);
