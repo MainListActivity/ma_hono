@@ -210,6 +210,7 @@ export const authorizeRequest = async ({
   request,
   resourcePolicy = null,
   consentGranted = false,
+  ownerEnrolledCompanyMcp,
   session,
   promptNone = false
 }: {
@@ -223,6 +224,12 @@ export const authorizeRequest = async ({
   resourcePolicy?: ManagedResourcePolicy | null;
   /** Set only after an authenticated user approved a server-stored consent challenge. */
   consentGranted?: boolean;
+  /** Supplied exclusively by the company /authorize browser entry point,
+   * with a current owner-enrollment check backed by server-side repositories. */
+  ownerEnrolledCompanyMcp?: {
+    resource: string;
+    verifySession: (session: AuthorizeSession, now: Date) => Promise<boolean>;
+  };
   session: AuthorizeSession | null;
   /** OIDC prompt=none：禁止任何交互。无会话/需同意时必须按协议回错误重定向，
    * 绝不跳转登录页或同意页（否则 iframe 静默续期会变成框内登录页）。 */
@@ -291,7 +298,31 @@ export const authorizeRequest = async ({
     return { kind:"error", error:"access_denied", clientId:validatedRequest.clientId, redirectUri:validatedRequest.redirectUri,
       state:validatedRequest.state, shouldRedirect:true };
   }
-  if (!canAutoApproveAuthorization(validatedRequest) && !consentGranted) {
+  let approvalMode: "owner_enrolled_cloud_agent_mcp" | undefined;
+  const registeredMcpClient = validatedRequest.client.trustLevel === "third_party" &&
+    validatedRequest.client.consentPolicy === "require" &&
+    Array.isArray(validatedRequest.client.allowedScopes) &&
+    isManagedMcpClient(validatedRequest.client, resourcePolicy);
+  if (!consentGranted && ownerEnrolledCompanyMcp !== undefined &&
+      issuerContext.tenant.slug === "company" && session.tenantId === validatedRequest.tenantId &&
+      session.cloudAgent === true && typeof session.browserSessionId === "string" &&
+      session.browserSessionId.length > 0 && registeredMcpClient &&
+      validatedRequest.resource === ownerEnrolledCompanyMcp.resource &&
+      request.resource === ownerEnrolledCompanyMcp.resource &&
+      resourcePolicy?.resource === ownerEnrolledCompanyMcp.resource &&
+      validatedRequest.codeChallengeMethod === "S256" &&
+      matchesMcpRegisteredRedirect(validatedRequest.client.redirectUris, request.redirectUri, validatedRequest.client.applicationType)) {
+    // All request validation and protected owner-client policy checks already
+    // passed. Re-read enrollment now, not just a boolean from a session
+    // resolver. A lost/revoked row may not fall through to manual consent.
+    const verified = await ownerEnrolledCompanyMcp.verifySession(session, now).catch(() => false);
+    if (!verified) {
+      return { kind: "error", error: "access_denied", clientId: validatedRequest.clientId,
+        redirectUri: validatedRequest.redirectUri, state: validatedRequest.state, shouldRedirect: true };
+    }
+    approvalMode = "owner_enrolled_cloud_agent_mcp";
+  }
+  if (!canAutoApproveAuthorization(validatedRequest) && !consentGranted && approvalMode === undefined) {
     if (promptNone) {
       return {
         kind: "error",
@@ -329,13 +360,23 @@ export const authorizeRequest = async ({
     createdAt: now.toISOString()
   };
 
-  await authorizationCodeRepository.create(authorizationCode);
+  try {
+    await authorizationCodeRepository.create(authorizationCode);
+  } catch (error) {
+    if (approvalMode === undefined) throw error;
+    // No authorization redirect is allowed when persistence is uncertain.
+    // Keep credentials and SQL/error internals out of the response and logs.
+    return { kind: "error", error: "temporarily_unavailable",
+      clientId: validatedRequest.clientId, redirectUri: validatedRequest.redirectUri,
+      state: validatedRequest.state, shouldRedirect: false };
+  }
 
   return {
     kind: "authorization_granted",
     authorizationCode,
     code,
     request: validatedRequest,
-    session
+    session,
+    ...(approvalMode === undefined ? {} : { approvalMode })
   };
 };

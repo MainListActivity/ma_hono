@@ -91,7 +91,8 @@ export type AuthorizeFailureError =
   | "unauthorized_client"
   | "unsupported_response_type"
   | "login_required"
-  | "consent_required";
+  | "consent_required"
+  | "temporarily_unavailable";
 
 export interface AuthorizeFailureResult {
   kind: "error";
@@ -120,6 +121,8 @@ export interface AuthorizeGrantedResult {
   code: string;
   request: ValidatedAuthorizeRequest;
   session: AuthorizeSession;
+  /** Only the verified owner-enrolled company MCP consent path sets this marker. */
+  approvalMode?: "owner_enrolled_cloud_agent_mcp";
 }
 
 export type AuthorizeRequestResult =
