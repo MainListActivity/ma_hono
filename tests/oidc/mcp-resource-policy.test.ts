@@ -326,17 +326,21 @@ describe("MCP resource indicators", () => {
 
   it("consent CSP allows the full https redirect chain (multi-hop callbacks)", async () => {
     const csp = await consentPageCsp("https://api.devin.ai/mcp/oauth/callback");
-    expect(csp).toContain("form-action 'self' https:");
+    const formAction = csp.split(";").find(part => part.trim().startsWith("form-action"))?.trim();
+    expect(formAction).toBe("form-action 'self' https: http://localhost:* http://127.0.0.1:*");
     expect(csp).not.toContain("https://api.devin.ai");
+    expect(csp).toMatch(/script-src 'nonce-[^']+'/);
   });
 
   it("consent CSP keeps loopback http callbacks in form-action", async () => {
     const csp = await consentPageCsp("http://127.0.0.1:43123/callback");
-    expect(csp).toContain("form-action 'self' https: http://127.0.0.1:43123");
+    expect(csp.split(";").find(part => part.trim().startsWith("form-action"))?.trim())
+      .toBe("form-action 'self' https: http://127.0.0.1:43123");
   });
 
   it("consent CSP keeps custom-scheme callbacks in form-action", async () => {
     const csp = await consentPageCsp("devin-mcp://oauth/callback");
-    expect(csp).toContain("form-action 'self' https: devin-mcp:");
+    expect(csp.split(";").find(part => part.trim().startsWith("form-action"))?.trim())
+      .toBe("form-action 'self' https: devin-mcp:");
   });
 });
