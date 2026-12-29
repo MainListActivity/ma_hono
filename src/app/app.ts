@@ -1384,20 +1384,79 @@ export const createApp = (options: AppOptions) => {
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&#39;");
 
+  // This script contains no challenge value or user metadata. Its sessionStorage
+  // key is derived from the non-secret consent record ID, not its URL token.
+  const consentSubmitScript = `(() => {
+    const form = document.getElementById("consent-form");
+    const decision = document.getElementById("consent-decision");
+    const status = document.getElementById("consent-status");
+    const buttons = Array.from(form.querySelectorAll("button[type=submit]"));
+    const key = "ma-consent-submitted:" + form.dataset.pageMarker;
+    let locked = false;
+    const alreadySubmitted = () => {
+      try { return sessionStorage.getItem(key) === "1"; } catch { return false; }
+    };
+    const lock = (message) => {
+      locked = true;
+      buttons.forEach(button => { button.disabled = true; });
+      status.textContent = message;
+    };
+    const restore = () => {
+      if (locked || alreadySubmitted()) {
+        lock("授权请求已提交，请返回应用查看状态或重新发起授权。");
+      }
+    };
+    form.addEventListener("submit", event => {
+      if (locked || alreadySubmitted()) {
+        event.preventDefault();
+        restore();
+        return;
+      }
+      // Disabled submit buttons are not successful form controls. Copy the
+      // decision into the hidden control before locking the visible buttons.
+      decision.value = event.submitter?.value === "approve" ? "approve" : "deny";
+      decision.disabled = false;
+      try { sessionStorage.setItem(key, "1"); } catch { /* server still enforces single use */ }
+      lock("授权处理中，请稍候…");
+    });
+    window.addEventListener("pageshow", restore);
+    restore();
+  })();`;
+
+  const setConsentNoCache = (context: Context) => {
+    context.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    context.header("Pragma", "no-cache");
+    context.header("Referrer-Policy", "no-referrer");
+  };
+
+  const invalidConsentChallenge = (context: Context) => {
+    setConsentNoCache(context);
+    if (!(context.req.header("accept") ?? "").toLowerCase().includes("text/html")) {
+      return context.json({ error: "invalid_consent_challenge" }, 400);
+    }
+    context.header("Content-Security-Policy",
+      "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    return context.html(`<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权已处理或已过期</title></head>
+<body><main><h1>授权已处理或已过期</h1><p>请返回应用查看状态或重新发起授权。</p></main></body></html>`, 400);
+  };
+
   const buildConsentPage = ({
     clientName,
     challengeToken,
     resource,
     scope,
     tenantDisplayName,
-    formAction
+    pageMarker,
+    scriptNonce
   }: {
     clientName: string;
     challengeToken: string;
     resource: string | null;
     scope: string;
     tenantDisplayName: string;
-    formAction: string;
+    pageMarker: string;
+    scriptNonce: string;
   }) => {
     const scopeItems = scope
       .split(/\s+/u)
@@ -1407,14 +1466,16 @@ export const createApp = (options: AppOptions) => {
     const resourceMarkup = resource === null ? "" : `<p>目标资源：${escapeHtml(resource)}</p>`;
 
     return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权确认</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'self' ${escapeHtml(formAction)}; style-src 'unsafe-inline'"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权确认</title></head>
 <body><main><h1>${escapeHtml(tenantDisplayName)} 授权确认</h1>
 <p><strong>${escapeHtml(clientName)}</strong> 请求访问你的账号。</p>${resourceMarkup}
 <p>请求权限：</p><ul>${scopeItems}</ul>
-<form method="post"><input type="hidden" name="consent_challenge" value="${escapeHtml(challengeToken)}">
+<form method="post" id="consent-form" data-page-marker="${escapeHtml(pageMarker)}"><input type="hidden" name="consent_challenge" value="${escapeHtml(challengeToken)}">
+<input type="hidden" name="decision" value="" id="consent-decision" disabled>
 <button type="submit" name="decision" value="approve">允许</button>
-<button type="submit" name="decision" value="deny">拒绝</button></form></main></body></html>`;
+<button type="submit" name="decision" value="deny">拒绝</button>
+<p id="consent-status" role="status" aria-live="polite"></p></form>
+<script nonce="${escapeHtml(scriptNonce)}">${consentSubmitScript}</script></main></body></html>`;
   };
 
   const isProvisionConflictError = (error: unknown) => {
@@ -1633,12 +1694,12 @@ export const createApp = (options: AppOptions) => {
       return context.notFound();
     }
     if (challenge === null || session === null || token === null) {
-      return context.json({ error: "invalid_consent_challenge" }, 400);
+      return invalidConsentChallenge(context);
     }
 
     const client = await clientsForIssuer(issuerContext).findByClientId(challenge.clientId);
     if (client === null || (isMetadataClientId(challenge.clientId) && !matchesMcpRegisteredRedirect(client.redirectUris, challenge.redirectUri, client.applicationType))) {
-      return context.json({ error: "invalid_consent_challenge" }, 400);
+      return invalidConsentChallenge(context);
     }
 
     // Chromium 对表单提交后的整条 302 重定向链都执行 form-action（例如
@@ -1649,8 +1710,9 @@ export const createApp = (options: AppOptions) => {
     const callbackUrl = new URL(challenge.redirectUri);
     const callbackOrigin = callbackUrl.origin === "null" ? callbackUrl.protocol : callbackUrl.origin;
     const formAction = callbackOrigin.startsWith("https:") ? "https:" : `https: ${callbackOrigin}`;
-    context.header("Content-Security-Policy", `default-src 'none'; form-action 'self' ${formAction}; style-src 'unsafe-inline'`);
-    context.header("Cache-Control", "no-store");
+    const scriptNonce = crypto.randomUUID();
+    context.header("Content-Security-Policy", `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${formAction}; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'`);
+    setConsentNoCache(context);
     return context.html(
       buildConsentPage({
         clientName: isMetadataClientId(client.clientId) ? client.clientName + " (" + new URL(client.clientId).hostname + ")" : client.clientName,
@@ -1658,7 +1720,8 @@ export const createApp = (options: AppOptions) => {
         resource: challenge.resource,
         scope: challenge.scope,
         tenantDisplayName: issuerContext.tenant.displayName,
-        formAction
+        pageMarker: await sha256Base64Url("consent-ui:" + challenge.id),
+        scriptNonce
       })
     );
   };
@@ -1698,13 +1761,13 @@ export const createApp = (options: AppOptions) => {
       challenge.tenantId !== issuerContext.tenant.id ||
       session.userId !== challenge.userId
     ) {
-      return context.json({ error: "invalid_consent_challenge" }, 400);
+      return invalidConsentChallenge(context);
     }
 
     if (isMetadataClientId(challenge.clientId)) {
       const current = await clientsForIssuer(issuerContext).findByClientId(challenge.clientId);
       if (!current || !matchesMcpRegisteredRedirect(current.redirectUris, challenge.redirectUri, current.applicationType)) {
-        return context.json({ error: "invalid_consent_challenge" }, 400);
+        return invalidConsentChallenge(context);
       }
     }
     const consumed = await consentChallengeRepository.consumeById(
@@ -1712,7 +1775,7 @@ export const createApp = (options: AppOptions) => {
       new Date().toISOString()
     );
     if (!consumed) {
-      return context.json({ error: "invalid_consent_challenge" }, 400);
+      return invalidConsentChallenge(context);
     }
 
     if (decision !== "approve") {
@@ -1762,7 +1825,7 @@ export const createApp = (options: AppOptions) => {
     if (authorizationResult.kind !== "authorization_granted") {
       if (isMetadataClientId(challenge.clientId) &&
           (authorizationResult.kind !== "error" || !authorizationResult.shouldRedirect)) {
-        return context.json({ error: "invalid_consent_challenge" }, 400);
+        return invalidConsentChallenge(context);
       }
       const error = authorizationResult.kind === "error" ? authorizationResult.error : "invalid_request";
       return context.redirect(
@@ -3363,6 +3426,9 @@ export const createApp = (options: AppOptions) => {
     let formData: FormData;
     try {
       formData = await context.req.formData();
+      if (formData.getAll("client_id").length > 1 || formData.getAll("client_secret").length > 1) {
+        throw new Error("duplicate client authentication parameter");
+      }
     } catch {
       const error = {
         error: "invalid_request" as const

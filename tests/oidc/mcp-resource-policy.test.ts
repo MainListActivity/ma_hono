@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 
 import { MemoryAuthorizationCodeRepository } from "../../src/adapters/db/memory/memory-authorization-code-repository";
@@ -188,6 +188,122 @@ describe("MCP resource indicators", () => {
       }).toString()
     });
     expect(replay.status).toBe(400);
+  });
+
+  const beginConsent = async (app: ReturnType<typeof createPolicyApp>) => {
+    const query = new URLSearchParams({
+      client_id: mcpClient.clientId, redirect_uri: mcpClient.redirectUris[0]!,
+      response_type: "code", scope: "openid content.read", resource,
+      state: "synthetic-consent-state", code_challenge: "challenge",
+      code_challenge_method: "S256"
+    });
+    const result = await app.request(`https://idp.example.test/t/acme/authorize?${query}`);
+    expect(result.status).toBe(302);
+    return new URL(result.headers.get("location")!);
+  };
+
+  const expectInvalidConsent = async (response: Response, html: boolean) => {
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store, no-cache, must-revalidate");
+    expect(response.headers.get("pragma")).toBe("no-cache");
+    if (html) {
+      expect(response.headers.get("content-type")).toContain("text/html");
+      expect(response.headers.get("content-security-policy")).toContain("form-action 'none'");
+      const text = await response.text();
+      expect(text).toContain("授权已处理或已过期");
+      expect(text).toContain("请返回应用查看状态或重新发起授权");
+      expect(text).not.toContain("consent_challenge");
+    } else {
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(await response.json()).toEqual({ error: "invalid_consent_challenge" });
+    }
+  };
+
+  it("uses a per-response script nonce, non-secret stable page marker and strict no-cache headers", async () => {
+    const challenges = new MemoryConsentChallengeRepository();
+    const app = createPolicyApp(undefined, undefined, undefined, challenges);
+    const location = await beginConsent(app);
+    const page = await app.request(location.toString());
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")).toBe("no-store, no-cache, must-revalidate");
+    expect(page.headers.get("pragma")).toBe("no-cache");
+    const html = await page.text();
+    const nonce = html.match(/<script nonce="([^"]+)">/)?.[1];
+    const marker = html.match(/data-page-marker="([^"]+)"/)?.[1];
+    expect(nonce).toBeTruthy();
+    expect(marker).toBeTruthy();
+    const csp = page.headers.get("content-security-policy")!;
+    expect(csp).toContain(`script-src 'nonce-${nonce}'`);
+    expect(csp.match(/script-src [^;]+/)?.[0]).not.toContain("'unsafe-inline'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    const challenge = challenges.listChallenges()[0]!;
+    expect(marker).not.toBe(challenge.tokenHash);
+    expect(marker).not.toBe(challenge.id);
+    expect(marker).not.toBe(location.searchParams.get("consent_challenge"));
+    const script = html.split(/<script nonce="[^"]+">/)[1]!.split("</script>")[0]!;
+    expect(script).not.toContain(location.searchParams.get("consent_challenge")!);
+    expect(script).not.toContain(challenge.tokenHash);
+    const refreshed = await app.request(location.toString());
+    const refreshedHtml = await refreshed.text();
+    expect(refreshedHtml.match(/data-page-marker="([^"]+)"/)?.[1]).toBe(marker);
+    expect(refreshedHtml.match(/<script nonce="([^"]+)">/)?.[1]).not.toBe(nonce);
+    const other = await app.request((await beginConsent(app)).toString());
+    expect((await other.text()).match(/data-page-marker="([^"]+)"/)?.[1]).not.toBe(marker);
+  });
+
+  it.each(["approve", "deny"])("replies to %s once, then serves HTML and JSON replay responses", async decision => {
+    const codes = new MemoryAuthorizationCodeRepository();
+    const app = createPolicyApp(undefined, codes);
+    const location = await beginConsent(app);
+    const body = new URLSearchParams({
+      consent_challenge: location.searchParams.get("consent_challenge")!, decision
+    });
+    const post = (accept: string) => app.request(location.toString(), {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept },
+      body: body.toString()
+    });
+    const [first, second] = await Promise.all([post("text/html"), post("text/html")]);
+    const successful = [first, second].find(response => response.status === 302)!;
+    const rejected = [first, second].find(response => response.status === 400)!;
+    expect(successful).toBeDefined();
+    expect(rejected).toBeDefined();
+    const callback = new URL(successful.headers.get("location")!);
+    if (decision === "approve") {
+      expect(callback.searchParams.has("code")).toBe(true);
+      expect(codes.listAuthorizationCodes()).toHaveLength(1);
+    } else {
+      expect(callback.searchParams.get("error")).toBe("access_denied");
+      expect(callback.searchParams.has("code")).toBe(false);
+      expect(codes.listAuthorizationCodes()).toHaveLength(0);
+    }
+    await expectInvalidConsent(rejected, true);
+    await expectInvalidConsent(await post("application/json"), false);
+    for (const [accept, html] of [["text/html,application/xhtml+xml,*/*;q=0.8", true], ["application/json", false]] as const) {
+      await expectInvalidConsent(await app.request(location.toString(), { headers: { accept } }), html);
+    }
+  });
+
+  it("serves expired challenge responses on GET and POST without issuing a code", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const codes = new MemoryAuthorizationCodeRepository();
+      const app = createPolicyApp(undefined, codes);
+      const location = await beginConsent(app);
+      vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+      for (const [accept, html] of [["text/html", true], ["application/json", false]] as const) {
+        await expectInvalidConsent(await app.request(location.toString(), { headers: { accept } }), html);
+        await expectInvalidConsent(await app.request(location.toString(), {
+          method: "POST",
+          headers: { accept, "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            consent_challenge: location.searchParams.get("consent_challenge")!, decision: "approve"
+          }).toString()
+        }), html);
+      }
+      expect(codes.listAuthorizationCodes()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   const consentPageCsp = async (redirectUri: string): Promise<string> => {

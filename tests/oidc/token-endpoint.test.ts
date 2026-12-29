@@ -1004,6 +1004,70 @@ describe("/token", () => {
   });
 
   it.each([
+    ["client_secret_basic", "same-id"],
+    ["none", "empty-secret"]
+  ] as const)("accepts compatible %s representation (%s), not a different credential", async (method, representation) => {
+    const { signer } = await createSigner();
+    const client = await createClient({
+      authMethod: method, clientId: "synthetic_token_compat",
+      secret: method === "none" ? null : "fixture-secret"
+    });
+    const codeRepository = new MemoryAuthorizationCodeRepository();
+    const code = "fixture-client-compat";
+    await seedAuthorizationCode({
+      code, clientId: client.clientId, codeRepository,
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      issuer: "https://idp.example.test/t/acme"
+    });
+    const app = createApp({
+      auditRepository: new MemoryAuditRepository(),
+      authorizationCodeRepository: codeRepository,
+      clientRepository: new MemoryClientRepository([client]),
+      adminBootstrapPasswordHash: "", adminWhitelist: [], managementApiToken: "",
+      oidcHost: "idp.example.test", authDomain: "auth.example.test", signer,
+      tenantRepository, userRepository: tokenTestUsers,
+      totpRepository: new MemoryTotpRepository(),
+      mfaPasskeyChallengeRepository: new MemoryMfaPasskeyChallengeRepository(),
+      totpEncryptionKey: new Uint8Array(32).fill(0)
+    });
+    const headers = new Headers({ "content-type": "application/x-www-form-urlencoded; charset=UTF-8" });
+    if (method === "client_secret_basic") {
+      headers.set("authorization", "Basic " + btoa(client.clientId + ":fixture-secret"));
+    }
+    const exchange = (clientId: string, secret: string | undefined, repeated?: "client_id" | "client_secret") => {
+      const body = new URLSearchParams({
+        client_id: clientId, code, grant_type: "authorization_code",
+        redirect_uri: "https://app.acme.test/callback", code_verifier: "verifier-123456"
+      });
+      if (secret !== undefined) body.set("client_secret", secret);
+      if (repeated !== undefined) body.append(repeated, "extra-field");
+      return app.request("https://idp.example.test/t/acme/token", {
+        method: "POST", headers, body: body.toString()
+      });
+    };
+    const conflicting = await exchange(
+      representation === "same-id" ? "other_registered_id" : client.clientId,
+      representation === "same-id" ? undefined : "not-empty"
+    );
+    expect(conflicting.status).toBe(401);
+    await expect(conflicting.json()).resolves.toEqual({error:"invalid_client"});
+    if (method === "client_secret_basic") {
+      const dualCredential = await exchange(client.clientId, "fixture-secret");
+      expect(dualCredential.status).toBe(401);
+    }
+    const compatibleSecret = representation === "empty-secret" ? "" : undefined;
+    const repeatedId = await exchange(client.clientId, compatibleSecret, "client_id");
+    expect(repeatedId.status).toBe(400);
+    await expect(repeatedId.json()).resolves.toEqual({ error: "invalid_request" });
+    const repeatedSecret = await exchange(client.clientId, "", "client_secret");
+    expect(repeatedSecret.status).toBe(400);
+    await expect(repeatedSecret.json()).resolves.toEqual({ error: "invalid_request" });
+    const response = await exchange(client.clientId, compatibleSecret);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toHaveProperty("access_token");
+  });
+
+  it.each([
     ["none", "https://app.acme.test/callback", "https://app.acme.test/callback"],
     ["client_secret_post", "https://app.acme.test/callback", "https://app.acme.test/callback"],
     ["client_secret_basic", "https://app.acme.test/callback", "https://app.acme.test/callback"],
