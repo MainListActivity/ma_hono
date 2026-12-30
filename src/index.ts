@@ -209,6 +209,9 @@ const runtime = {
     }
     const app = receiptApp ?? createApp({
       clientIdMetadataResolver: env.CIMD_PUBLIC_FETCH === "1" ? metadataResolver : undefined,
+      // Discovery can direct new clients to DCR without revoking or changing
+      // any existing CIMD clients' resolution, code or refresh behavior.
+      advertiseClientIdMetadata: env.CIMD_ADVERTISE === "1",
       transactionalEmail,
       unavailableMailSetupTenants: transactionalEmail ? undefined : unavailableMailSetupTenants(env),
       testUserDisableEmailPattern: () =>

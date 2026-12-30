@@ -41,7 +41,7 @@ if(path.basename(process.argv[1])==='pnpm'){
   }else if(op.startsWith('d1 migrations apply')){
     record({kind:'pnpm',op:'d1 migrations apply',write:true});
   }else if(sub[0]==='deploy'){
-    record({kind:'pnpm',op:'deploy',write:true});
+    record({kind:'pnpm',op:'deploy',write:true,cimdFlags:sub.filter(x=>/^CIMD_(?:PUBLIC_FETCH|ADVERTISE):/.test(x))});
     fs.writeFileSync(process.env.FIXTURE_ACTIVE,'deployed');
     console.log('Current Version ID: '+uploaded);
   }else if(op.startsWith('deployments list')){
@@ -146,7 +146,7 @@ function run(options: Scenario = {}) {
       },
     });
     if (result.error) throw result.error;
-    type Event = { kind: "curl" | "pnpm"; op: string; url?: string; query?: string; write: boolean; body?: unknown };
+    type Event = { kind: "curl" | "pnpm"; op: string; url?: string; query?: string; write: boolean; body?: unknown; cimdFlags?: string[] };
     const events = readFileSync(logfile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Event);
     return { status: result.status, log: result.stdout + result.stderr, events, writes: events.filter(event => event.write) };
   } finally { rmSync(root, { recursive: true, force: true }); }
