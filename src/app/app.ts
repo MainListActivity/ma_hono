@@ -563,6 +563,8 @@ export interface AppOptions {
   mcpResource?: string;
   /** Company CIMD only; injected by the verified production Worker egress adapter. */
   clientIdMetadataResolver?: MetadataResolver;
+  /** Independently hide CIMD discovery while retaining existing resolver semantics. */
+  advertiseClientIdMetadata?: boolean;
   /** Optional server-side scope ceiling for the operations MCP. */
   mcpScopes?: string[];
   /**
@@ -1262,7 +1264,8 @@ export const createApp = (options: AppOptions) => {
       : buildDiscoveryMetadata(issuerContext, {
           mcpResourcePolicy: mcpResourcePolicyFor(issuerContext),
           clientIdMetadataDocumentSupported: issuerContext.tenant.slug === "company" &&
-            options.clientIdMetadataResolver !== undefined && mcpResourcePolicyFor(issuerContext) !== null,
+            options.clientIdMetadataResolver !== undefined && options.advertiseClientIdMetadata !== false &&
+            mcpResourcePolicyFor(issuerContext) !== null,
         });
   };
 

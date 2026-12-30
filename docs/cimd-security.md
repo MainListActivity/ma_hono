@@ -1,8 +1,17 @@
 # Company MCP Client ID Metadata Documents
 
 The company tenant at the existing OIDC issuer opts in to CIMD when the
-production deployment injects `CIMD_PUBLIC_FETCH=1`. The four discovery
-paths advertise `client_id_metadata_document_supported: true` only then.
+production deployment injects `CIMD_PUBLIC_FETCH=1`. The independent
+`CIMD_ADVERTISE` switch controls the discovery advertisement. The production
+release explicitly publishes `CIMD_ADVERTISE=0` while CIMD interoperability
+is unresolved, so all four discovery paths omit
+`client_id_metadata_document_supported` and direct new clients to the
+existing RFC 7591 DCR endpoint. Existing CIMD client resolution remains
+enabled for code redemption, refresh and authorization; no session is
+revoked or changed by this switch. Only an explicit trusted runtime value
+`CIMD_ADVERTISE=1` enables the advertisement. Clients which cached the earlier
+CIMD advertisement may need to refresh discovery and choose DCR for a fresh
+connection; this is not a repair of the unverified production CIMD fetch.
 Other tenants do not advertise or accept CIMD: the existing client_id global
 uniqueness constraint prevents safe reuse of one external URL across tenants.
 No tenant/project permission is inferred from external metadata.

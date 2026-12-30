@@ -179,7 +179,7 @@ describe("real migrated D1/KV/R2 owner-enrolled agent /authorize contract",()=>{
       }
       return original(input,init);
     });
-    const env={...fixture.env,CIMD_PUBLIC_FETCH:"1"};
+    const env={...fixture.env,CIMD_PUBLIC_FETCH:"1",CIMD_ADVERTISE:"1"};
     const requestAuthorize=(cookie=agentCookie,overrides:Record<string,string>={})=>
       authorize(cookie,{client_id:cimdId,...overrides},"company",env);
     const requestToken=(code:string,extra:Record<string,string>={},duplicateAssertion=false)=>{
@@ -216,10 +216,64 @@ describe("real migrated D1/KV/R2 owner-enrolled agent /authorize contract",()=>{
       expect((await requestToken(code,{redirect_uri:callback+"/"})).status).toBe(400);
       const redeemed=await requestToken(code);
       expect(redeemed.status).toBe(200);
-      const payload=await redeemed.json() as {scope:string,access_token:string};
+      const payload=await redeemed.json() as {scope:string,access_token:string,refresh_token:string};
       expect(new Set(payload.scope.split(" "))).toEqual(new Set(scopes.split(" ")));
       expect(decodeJwt(payload.access_token)).toMatchObject({aud:companyResource,sub:agentId,client_id:cimdId});
       expect((await requestToken(code)).status).toBe(400);
+
+      // Production discovery fallback is independent from the resolver.
+      const fallbackEnv={...env,CIMD_ADVERTISE:"0"};
+      const paths=["/.well-known/oauth-authorization-server/t/company","/t/company/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration/t/company","/t/company/.well-known/openid-configuration"];
+      const visible:unknown[]=[];
+      for(const path of paths){
+        const metadata=await fetch(issuerOrigin+path,undefined,fallbackEnv);
+        expect(metadata.status).toBe(200);
+        const published=await metadata.json();
+        expect(published).not.toHaveProperty("client_id_metadata_document_supported");
+        expect(published).toMatchObject({registration_endpoint:issuerOrigin+"/t/company/connect/mcp/register",
+          token_endpoint_auth_methods_supported:["client_secret_basic","client_secret_post","none"]});
+        visible.push(published);
+      }
+      expect(visible.every(item=>JSON.stringify(item)===JSON.stringify(visible[0]))).toBe(true);
+      const previous=await fetch(issuerOrigin+paths[0],undefined,env);
+      expect(await previous.json()).toMatchObject({client_id_metadata_document_supported:true});
+      const {CIMD_ADVERTISE:_advertisement,...noAdvertisement}=env;
+      for(const configuration of [noAdvertisement,{...noAdvertisement,CIMD_ADVERTISE:"unexpected"}]){
+        const omitted=await fetch(issuerOrigin+paths[0],undefined,configuration);
+        expect(await omitted.json()).not.toHaveProperty("client_id_metadata_document_supported");
+      }
+
+      const refresh=await fetch(issuerOrigin+"/t/company/token",{method:"POST",body:new URLSearchParams({
+        client_id:cimdId,grant_type:"refresh_token",refresh_token:payload.refresh_token,resource:companyResource
+      })},fallbackEnv);
+      expect(refresh.status).toBe(200);
+      const refreshed=await refresh.json() as {scope:string,access_token:string};
+      expect(decodeJwt(refreshed.access_token)).toMatchObject({aud:companyResource,sub:agentId,client_id:cimdId});
+      expect(new Set(refreshed.scope.split(" "))).toEqual(new Set(scopes.split(" ")));
+
+      // Real RFC7591 registration in the same Worker, no browser session:
+      // exact redirect + S256 + prompt=none returns login_required, not
+      // invalid_client, and no authorization code is issued. Clean up
+      // only this synthetic registration with its own RFC7592 credential.
+      const dcr=await fetch(issuerOrigin+"/t/company/connect/mcp/register",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({client_name:"synthetic discovery fallback",redirect_uris:[callback],token_endpoint_auth_method:"none"})},fallbackEnv);
+      expect(dcr.status).toBe(201);
+      const registration=await dcr.json() as {client_id:string,registration_client_uri:string,registration_access_token:string};
+      try{
+        const login=await fetch(authOrigin+"/api/t/company/authorize?"+await params({client_id:registration.client_id,prompt:"none"}),undefined,fallbackEnv);
+        expect(login.status).toBe(302);
+        const returned=redirectOf(login);
+        expect(returned.origin+returned.pathname).toBe(callback);
+        expect(returned.searchParams.get("error")).toBe("login_required");
+        expect(returned.searchParams.has("code")).toBe(false);
+      }finally{
+        const cleaned=await fetch(registration.registration_client_uri,{method:"DELETE",headers:{
+          authorization:"Bearer "+registration.registration_access_token
+        }},fallbackEnv);
+        expect(cleaned.status).toBe(204);
+        expect(await repos.clientRepository.findByClientId(registration.client_id)).toBeNull();
+      }
       const humanBefore=await count("consent_challenges","consent-human");
       const human=await requestAuthorize(await browserCookie("consent-human"));
       expect(redirectOf(human).pathname).toBe("/api/consent/company");
