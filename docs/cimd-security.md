@@ -52,5 +52,24 @@ from the document, or secret; active grants come from freshly validated
 metadata only. Authentication policy permits existing-user login, not signup.
 No schema or cron change is introduced.
 
+### Authentication method negotiation
+
+For CIMD this issuer continues to support only public-client authentication
+(`none`, authorization-code + S256 PKCE). In accordance with the current
+[CIMD draft §5](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document-03#section-5),
+a document with an explicit `token_endpoint_auth_methods_supported` array
+may also publish a different legacy singular preference, provided the singular
+value appears in the array. The server selects its supported `none` method
+before issuing a code, and revalidates that eligible mode when exchanging
+codes and refresh credentials. Private-only, contradictory, malformed, or
+shared-secret methods fail closed. The stored CIMD identity remains inert
+and public-only; no advertised JWKS URL or key material is fetched or stored.
+A request supplying any `client_assertion` or `client_assertion_type`
+is rejected, including an empty value; no JWT assertion verification or
+downgrade is attempted. This matches the
+[ChatGPT CIMD transition contract](https://developers.openai.com/plugins/build/auth)
+for authorization servers that publish `none` but not `private_key_jwt`.
+The confidential method is explicitly not implemented or advertised here.
+
 References: [October 2025 OAuth client ID metadata document draft](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document-00),
 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700).

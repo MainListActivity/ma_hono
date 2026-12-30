@@ -49,6 +49,37 @@ describe("CIMD constrained metadata", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it("uses the explicitly advertised public method from the ChatGPT transitional document", async () => {
+    const compatible = { ...doc, token_endpoint_auth_method: "private_key_jwt",
+      token_endpoint_auth_methods_supported: ["private_key_jwt","none"],
+      token_endpoint_auth_signing_alg: "RS256", jwks_uri: "https://client.example.com/oauth/jwks.json" };
+    const fetcher=vi.fn(async (_url:URL,_signal:AbortSignal) => response(compatible));
+    expect(await createMetadataResolver(fetcher, "example.test")(id)).not.toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]?.[0]?.href).toBe(id);
+    // Unsupported public-key hints must never become a second outbound request.
+  });
+
+  it.each([
+    { token_endpoint_auth_method:"private_key_jwt" },
+    { token_endpoint_auth_method:"private_key_jwt",token_endpoint_auth_methods_supported:["private_key_jwt"] },
+    { token_endpoint_auth_method:"private_key_jwt",token_endpoint_auth_methods_supported:["none"] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:["private_key_jwt"] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:["none","client_secret_post"] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:["none","client_secret_jwt"] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:[] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:"none" },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:["none",null] },
+    { token_endpoint_auth_method:"none",token_endpoint_auth_methods_supported:["none","none"] }
+  ])("rejects unsupported, inconsistent or malformed client authentication metadata",async fields=>{
+    expect(await createMetadataResolver(async()=>response({...doc,...fields}))(id)).toBeNull();
+  });
+
+  it("accepts an explicit supported-only array when the legacy singular field is absent",async()=>{
+    const {token_endpoint_auth_method:_,...rest}=doc;
+    expect(await createMetadataResolver(async()=>response({...rest,token_endpoint_auth_methods_supported:["none","private_key_jwt"]}))(id)).not.toBeNull();
+  });
+
   it("rejects redirect response, non-JSON, and both declared and actual oversized streamed body", async () => {
     for (const create of [
       () => new Response(null, { status: 302, headers: { Location: "https://other.example.com/meta" } }),
@@ -98,8 +129,8 @@ const tenants = new MemoryTenantRepository(["company", "foreign"].map(slug => ({
 })));
 const verifier = "a".repeat(43);
 async function fixture(enabled = true) {
-  let current = doc;
-  const fetcher = vi.fn(async () => response(current));
+  let current: Record<string,unknown> = doc;
+  const fetcher = vi.fn(async (_url:URL,_signal:AbortSignal) => response(current));
   const clientRepository = new MemoryClientRepository();
   const authCodes = new MemoryAuthorizationCodeRepository();
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
@@ -135,7 +166,7 @@ async function fixture(enabled = true) {
   const token = (code: string, extra: Record<string, string> = {}, headers: HeadersInit = {}) => app.request(
     "https://idp.example.test/t/company/token", { method: "POST", headers,
       body: new URLSearchParams({ client_id: id, grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirect, resource, ...extra }) });
-  return { app, authorize, allow, token, fetcher, authCodes, clientRepository, setDocument: (value: typeof doc) => { current = value; } };
+  return { app, authorize, allow, token, fetcher, authCodes, clientRepository, setDocument: (value: Record<string,unknown>) => { current = value; } };
 }
 
 describe("company CIMD protocol", () => {
@@ -181,6 +212,49 @@ describe("company CIMD protocol", () => {
     expect(refresh.status).toBe(200);
     const stored = await f.clientRepository.findByClientId(id);
     expect(stored).toMatchObject({ clientName: "CIMD client.example.com", redirectUris: [], grantTypes: [], accessTokenAudience: null, tokenEndpointAuthMethod: "none", trustLevel: "third_party", tenantId: "tenant_company" });
+  });
+
+  it("negotiates public auth before human consent, rejects assertion material, and revalidates current methods before code or refresh", async () => {
+    const f=await fixture();
+    const compatible={...doc,token_endpoint_auth_method:"private_key_jwt",token_endpoint_auth_methods_supported:["none","private_key_jwt"],
+      token_endpoint_auth_signing_alg:"RS256",jwks_uri:"https://127.0.0.1/never-fetch"};
+    f.setDocument(compatible);
+    const auth=await f.authorize();
+    expect(auth.status).toBe(302);
+    const location=auth.headers.get("location")!;
+    expect(new URL(location).pathname).toContain("consent");
+    const allowed=await f.allow(location);
+    const code=new URL(allowed.headers.get("location")!).searchParams.get("code")!;
+    for(const extra of [
+      {client_assertion:"synthetic-unverified"},
+      {client_assertion:""},
+      {client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+      {client_assertion:"synthetic-unverified",client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+      {client_secret:"synthetic-confidential"}
+    ] as Record<string,string>[]) {
+      const denied=await f.token(code,extra);expect(denied.status).toBe(401);expect(await denied.json()).toMatchObject({error:"invalid_client"});
+    }
+    expect((await f.token(code,{}, {authorization:"Basic "+btoa(id+":synthetic")})).status).toBe(401);
+    f.setDocument({...compatible,token_endpoint_auth_methods_supported:["private_key_jwt"]});
+    expect((await f.token(code)).status).toBe(401);
+    const privateOnly=await f.authorize();
+    expect(privateOnly.status).toBe(400);expect(privateOnly.headers.get("location")).toBeNull();
+    f.setDocument(compatible);
+    expect((await f.token(code,{code_verifier:"b".repeat(43)})).status).toBe(400);
+    const issued=await f.token(code);
+    expect(issued.status).toBe(200);
+    const body=await issued.json() as {refresh_token:string;access_token:string};
+    expect(decodeJwt(body.access_token)).toMatchObject({aud:resource,client_id:id});
+    expect((await f.token(code)).status).toBe(400);
+    const refresh=(extra:Record<string,string>={})=>f.app.request("https://idp.example.test/t/company/token",{method:"POST",body:new URLSearchParams({
+      client_id:id,grant_type:"refresh_token",refresh_token:body.refresh_token,resource,...extra
+    })});
+    expect((await refresh({client_assertion:""})).status).toBe(401);
+    f.setDocument({...compatible,token_endpoint_auth_methods_supported:["private_key_jwt"]});
+    expect((await refresh()).status).toBe(401);
+    f.setDocument(compatible);
+    expect((await refresh()).status).toBe(200);
+    expect(f.fetcher.mock.calls.every(([url])=>url.href===id)).toBe(true);
   });
 
   it("permits custom schemes, HTTPS queries, and only relaxes loopback port on authorization", async () => {

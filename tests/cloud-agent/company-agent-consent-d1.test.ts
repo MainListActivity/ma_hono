@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, describe, expect, it } from "vitest";
+import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { decodeJwt } from "jose";
 import worker from "../../src/index";
 import { createRuntimeRepositories } from "../../src/adapters/db/drizzle/runtime";
@@ -159,6 +159,77 @@ describe("real migrated D1/KV/R2 owner-enrolled agent /authorize contract",()=>{
     const forceLogin=await authorize(agentCookie,{prompt:"login"});
     expect(redirectOf(forceLogin).pathname).toContain("/login/");
   });
+  it("real Worker/D1 accepts ChatGPT-style CIMD public negotiation before a single code; human still consents",async()=>{
+    const cimdId="https://metadata.example.com/oauth/chatgpt-fixture.json";
+    const jwksUrl="https://metadata.example.com/oauth/jwks.json";
+    const compatible={client_id:cimdId,client_name:"Synthetic ChatGPT CIMD",redirect_uris:[callback],
+      grant_types:["authorization_code","refresh_token"],response_types:["code"],
+      token_endpoint_auth_method:"private_key_jwt",token_endpoint_auth_methods_supported:["none","private_key_jwt"],
+      token_endpoint_auth_signing_alg:"RS256",jwks_uri:jwksUrl};
+    let document:Record<string,unknown>=compatible;
+    const metadataCalls:string[]=[];
+    const original=globalThis.fetch;
+    const mocked=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+      const requested=input instanceof Request?input.url:String(input);
+      if(requested===cimdId||requested===jwksUrl){
+        metadataCalls.push(requested);
+        expect(requested===cimdId).toBe(true); // an unused private key URI is never fetched
+        expect(init?.redirect).toBe("manual");
+        return new Response(JSON.stringify(document),{headers:{"content-type":"application/json","cache-control":"no-store"}});
+      }
+      return original(input,init);
+    });
+    const env={...fixture.env,CIMD_PUBLIC_FETCH:"1"};
+    const requestAuthorize=(cookie=agentCookie,overrides:Record<string,string>={})=>
+      authorize(cookie,{client_id:cimdId,...overrides},"company",env);
+    const requestToken=(code:string,extra:Record<string,string>={},duplicateAssertion=false)=>{
+      const body=new URLSearchParams({client_id:cimdId,grant_type:"authorization_code",code,
+        code_verifier:verifier,redirect_uri:callback,resource:companyResource,...extra});
+      if(duplicateAssertion){body.append("client_assertion","");body.append("client_assertion","synthetic");}
+      return fetch(issuerOrigin+"/t/company/token",{method:"POST",body},env);
+    };
+    try{
+      const discovery=await fetch(issuerOrigin+"/t/company/.well-known/oauth-authorization-server",undefined,env);
+      const methods=(await discovery.json() as {token_endpoint_auth_methods_supported:string[]}).token_endpoint_auth_methods_supported;
+      expect(methods).toContain("none");expect(methods).not.toContain("private_key_jwt");
+      const beforeCodes=await count("authorization_codes",agentId),beforeConsent=await count("consent_challenges",agentId);
+      const bridge=await fetch(issuerOrigin+"/t/company/authorize?"+await params({client_id:cimdId}),undefined,env);
+      expect(bridge.status).toBe(302);expect(redirectOf(bridge).origin).toBe(authOrigin);
+      const auth=await fetch(redirectOf(bridge).href,{headers:{cookie:agentCookie,accept:"text/html"}},env);
+      expect(auth.status).toBe(302);
+      const destination=redirectOf(auth);
+      expect(destination.origin+destination.pathname).toBe(callback);
+      expect(destination.searchParams.has("code")).toBe(true);
+      expect(await count("authorization_codes",agentId)).toBe(beforeCodes+1);
+      expect(await count("consent_challenges",agentId)).toBe(beforeConsent);
+      const code=destination.searchParams.get("code")!;
+      const bad=await requestToken(code,{client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:"unverified"});
+      expect(bad.status).toBe(401);expect(await bad.json()).toMatchObject({error:"invalid_client"});
+      expect((await requestToken(code,{},true)).status).toBe(401);
+      document={...compatible,token_endpoint_auth_methods_supported:["private_key_jwt"]};
+      expect((await requestToken(code)).status).toBe(401);
+      const denied=await requestAuthorize();
+      expect(denied.status).toBe(400);expect(denied.headers.get("location")).toBeNull();
+      document=compatible;
+      expect((await requestToken(code,{code_verifier:"z".repeat(43)})).status).toBe(400);
+      expect((await requestToken(code,{resource:companyResource+"/"})).status).toBe(400);
+      expect((await requestToken(code,{redirect_uri:callback+"/"})).status).toBe(400);
+      const redeemed=await requestToken(code);
+      expect(redeemed.status).toBe(200);
+      const payload=await redeemed.json() as {scope:string,access_token:string};
+      expect(new Set(payload.scope.split(" "))).toEqual(new Set(scopes.split(" ")));
+      expect(decodeJwt(payload.access_token)).toMatchObject({aud:companyResource,sub:agentId,client_id:cimdId});
+      expect((await requestToken(code)).status).toBe(400);
+      const humanBefore=await count("consent_challenges","consent-human");
+      const human=await requestAuthorize(await browserCookie("consent-human"));
+      expect(redirectOf(human).pathname).toBe("/api/consent/company");
+      expect(await count("consent_challenges","consent-human")).toBe(humanBefore+1);
+      expect(metadataCalls.length).toBeGreaterThan(1);
+      expect(metadataCalls.every(url=>url===cimdId)).toBe(true);
+      const stored=await repos.clientRepository.findByClientId(cimdId);
+      expect(stored).toMatchObject({tokenEndpointAuthMethod:"none",redirectUris:[],grantTypes:[],clientSecretHash:null});
+    }finally{mocked.mockRestore();}
+  },30000);
   it("an ordinary cookie on the same agent, wrong tenant, invalid PKCE/redirect/resource/scope and non-MCP client never auto-grant",async()=>{
     const before=await count("authorization_codes",agentId);
     const ordinary=await authorize(await browserCookie(agentId));

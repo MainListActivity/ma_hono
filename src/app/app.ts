@@ -3518,7 +3518,8 @@ export const createApp = (options: AppOptions) => {
         taskId: formData.get("task_id")?.toString() || null,
         ttl: formData.get("ttl")?.toString() || null,
         requestedClientId: formData.get("client_id")?.toString() ?? null,
-        requestedClientSecret: formData.get("client_secret")?.toString() ?? null
+        requestedClientSecret: formData.get("client_secret")?.toString() ?? null,
+        clientAssertionProvided: formData.has("client_assertion") || formData.has("client_assertion_type")
       },
       noRefreshTokenClientIds: options.noRefreshTokenClientIds,
       signer,
