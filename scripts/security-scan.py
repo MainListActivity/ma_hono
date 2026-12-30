@@ -163,6 +163,8 @@ def compact_checkpoint(state: dict) -> dict:
                 if not isinstance(section[key], list):
                     raise ScanError("checkpoint-schema-invalid")
                 saved[kind][key] = sorted({number(item) for item in section[key]})
+        if "open_reviews" in state:
+            saved["open_reviews"] = checked_pending(state["open_reviews"])
         return saved
     except (TypeError, KeyError) as error:
         raise ScanError("checkpoint-schema-invalid") from error
@@ -358,7 +360,7 @@ def public_finding(row: dict, fallback_commit: str) -> dict:
     commit = str(row.get("Commit") or fallback_commit or "unknown")
     file_name = str(row.get("File") or "unknown")
     file_name = re.sub(r"^.*?(?=input\.zip!)", "", file_name)
-    return {"file": file_name[:500], "commit": commit[:80], "rule_id": str(row.get("RuleID") or "unknown")[:120]}
+    return {**({"line": row["StartLine"]} if type(row.get("StartLine")) is int else {}), "file": file_name[:500], "commit": commit[:80], "rule_id": str(row.get("RuleID") or "unknown")[:120]}
 
 
 # Exact, reviewed Git findings introduced by #107: the public D1 migration
@@ -392,6 +394,18 @@ def approved_git_phase_literal(row: dict, root: Path) -> bool:
     return 0 < line <= len(lines) and hashlib.sha256(lines[line - 1]).hexdigest() == expected
 
 
+def approved_test_input(row: dict, root: Path) -> bool:
+    commit = "ee5921019deebe5cb962801afd9436ac65383334"
+    path = "tests/admin/service-principals.test.ts"
+    if (row.get("RuleID") != "generic-api-key" or row.get("Commit") != commit
+            or row.get("File") != path or row.get("StartLine") != 590 or row.get("EndLine") != 590):
+        return False
+    obj = run_quiet(["git", "show", f"{commit}:{path}"], cwd=root, timeout=3)
+    lines = obj.stdout.splitlines()
+    return obj.returncode == 0 and len(lines) >= 590 and hashlib.sha256(lines[589]).hexdigest() == (
+        "9149728b870af3d3e49cbd1d299bac4be398ddae101c7a9c39e2b842bb596305")
+
+
 def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float) -> tuple[list[dict], dict]:
     head = git_output(root, "rev-parse", "HEAD")
     git_state = dict(state.get("git") or {})
@@ -410,7 +424,7 @@ def scan_git(root: Path, gitleaks: str, state: dict, work: Path, deadline: float
         return [], {"head_sha": head, "commits": 0}
     rows = run_gitleaks(gitleaks, ["git", f"--log-opts={previous}..{head}", str(root)], work / "git-report.json", timeout=max(1, min(1800, int(deadline - time.monotonic()))))
     findings = [public_finding(row, head) for row in rows
-                if not suppress_finding(row) and not approved_git_phase_literal(row, root)]
+                if not suppress_finding(row) and not approved_git_phase_literal(row, root) and not approved_test_input(row, root)]
     return findings, {"head_sha": head, "commits": count}
 
 
@@ -584,7 +598,7 @@ def process_runs(token: str, repo: str, gitleaks: str, state: dict, root_tmp: Pa
                 gitleaks, zip_path, str(run.get("head_sha") or "unknown"), item_tmp, deadline,
                 main_deploy_log=is_main_deploy_log(run, repo),
             )
-            findings.extend(found)
+            findings.extend(dict(row, run=rid) for row in found)
             retries.discard(rid)
             scanned_max = max(scanned_max, rid)
         except DownloadGone:
@@ -645,7 +659,7 @@ def process_artifacts(token: str, repo: str, gitleaks: str, state: dict, root_tm
         try:
             download_zip(token, f"{API}/repos/{repo}/actions/artifacts/{aid}/zip", zip_path)
             found = scan_zip(gitleaks, zip_path, commit, item_tmp, deadline)
-            findings.extend(found)
+            findings.extend(dict(row, run=run_info.get("id"), artifact=aid) for row in found)
             retries.discard(aid)
             scanned_max = max(scanned_max, aid)
         except DownloadGone:
@@ -694,6 +708,49 @@ def rpc_request(url: str, headers: dict[str, str], method: str, params: object) 
     return payload.get("result")
 
 
+def checked_pending(items: dict) -> dict:
+    if not isinstance(items, dict):
+        raise ScanError("review-state-invalid")
+    for key, value in items.items():
+        if not (re.fullmatch(r"[a-f0-9]{32}", key) and isinstance(value, list) and len(value) == 2
+                and all(isinstance(x, str) for x in value)
+                and re.fullmatch(r"[\w.-]{1,75}", value[0], re.ASCII)
+                and re.fullmatch(r"(?:[0-9a-f]{40}|run-[0-9]{1,20}|unknown)", value[1])):
+            raise ScanError("review-state-invalid")
+    return dict(items)
+
+
+def reconcile_reviews(root: Path, state: dict, findings: list[dict]) -> list[dict]:
+    pending = checked_pending(state.get("open_reviews", {}))
+    path = root / ".github/security-scan-reviews.json"
+    reviews = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(reviews, dict) or any(not re.fullmatch(r"[0-9a-f]{32}", key)
+            or value not in ("fixed", "false-positive", "revoked") for key, value in reviews.items()):
+        raise ScanError("review-decisions-invalid")
+    for row in findings:
+        info = [row["rule_id"], row["commit"], row["file"], row.get("line"), row.get("run"), row.get("artifact")]
+        review = hashlib.sha256(json.dumps(info).encode()).hexdigest()[:32]
+        location = "run-" + str(row["run"]) if row.get("run") else row["commit"]
+        pending[review] = [row["rule_id"], location]
+    for key in reviews:
+        pending.pop(key, None)
+    checked_pending(pending)
+    if pending or "open_reviews" in state:
+        state["open_reviews"] = pending
+    return [{"rule_id": rule, "commit": location, "review": key} for key, (rule, location) in pending.items()]
+
+
+def review_title(repo: str, row: dict, errors: list[str]) -> str:
+    kind = "发现及执行错误" if errors and row else "执行错误" if errors else "待复核"
+    location = str(row.get("commit", ""))
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|run-[0-9]{1,20}|unknown)", location):
+        location = ""
+    rule = str(row.get("rule_id", ""))
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,75}", rule):
+        rule = ""
+    return f"security-scan {kind} {repo} {rule} {location} {row.get('review', '')}"[:200]
+
+
 def send_ops_alert(repo: str, findings: list[dict], errors: list[str]) -> None:
     url = os.environ.get("OPS_ALERT_COMPANY_URL", "").strip()
     key = os.environ.get("OPS_ALERT_COMPANY_KEY", "").strip()
@@ -721,11 +778,15 @@ def send_ops_alert(repo: str, findings: list[dict], errors: list[str]) -> None:
         },
         "occurred_at": iso_now(),
     }
-    result = rpc_request(url, {"Authorization": f"Bearer {token}", "surreal-ns": ns, "surreal-db": db},
-                         "query", ["fn::ops_alert_report($source, $key, $severity, $title, $detail, <datetime>$occurred_at)",
-                                    {name: alert[name] for name in ("source", "key", "severity", "title", "detail", "occurred_at")}])
-    if not isinstance(result, list) or not result or result[0].get("status") != "OK":
-        raise ScanError("ops-alert-write-failed")
+    for row in findings or [{}]:
+        alert["title"] = review_title(repo_slug, row, errors)
+        alert["key"] = f"security-scan:{repo_slug}:{today}:{row.get('review', 'execution')}"[:200]
+        result = rpc_request(url, {"Authorization": f"Bearer {token}", "surreal-ns": ns, "surreal-db": db},
+                             "query", ["fn::ops_alert_report($source, $key, $severity, $title, $detail, <datetime>$occurred_at)",
+                                        {name: alert[name] for name in ("source", "key", "severity", "title", "detail", "occurred_at")}])
+        if not isinstance(result, list) or not result or result[0].get("status") != "OK":
+            raise ScanError("ops-alert-write-failed")
+
 
 
 def parse_args() -> argparse.Namespace:
@@ -813,9 +874,12 @@ def main_inner() -> int:
                 state[kind] = section
             except Exception as error:
                 errors.append(f"{kind}:{type(error).__name__}")
+    findings = reconcile_reviews(root, state, findings)
+    if findings:
+        print(f"::error title=Security findings::Open reviews: {len(findings)}")
+    if errors:
+        print(f"::error title=Scan execution errors::Errors: {len(errors)}")
     print(f"security-scan summary findings={len(findings)} errors={len(errors)}")
-    for row in findings:
-        print(json.dumps({"file": row["file"], "commit": row["commit"], "rule_id": row["rule_id"]}, ensure_ascii=False))
     for error in errors:
         safe = re.sub(r"[^A-Za-z0-9:_.-]+", "-", str(error))[:160]
         print(f"security-scan error {safe}")

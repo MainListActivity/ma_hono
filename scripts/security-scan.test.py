@@ -517,5 +517,41 @@ class SecurityScanTest(unittest.TestCase):
         self.assertNotIn("zzzz", str(seen[1]))
 
 
+class ReviewTest(unittest.TestCase):
+    def test_review_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = {}
+            finding = {"rule_id": "generic-api-key", "commit": "a"*40,
+                       "file": "sample", "run": 123, "Match": "NOT-FOR-OUTPUT"}
+            first = MODULE.reconcile_reviews(root, state, [finding])
+            self.assertEqual(MODULE.reconcile_reviews(root, state, []), first)
+            self.assertNotIn("NOT-FOR-OUTPUT", json.dumps(state))
+            title = MODULE.review_title("fixture", first[0], [])
+            self.assertIn("generic-api-key", title)
+            self.assertIn("run-123", title)
+            self.assertNotIn("NOT-FOR-OUTPUT", title)
+            self.assertIn("执行错误", MODULE.review_title("fixture", {}, ["timeout"]))
+            (root / ".github").mkdir()
+            path = root / ".github/security-scan-reviews.json"
+            path.write_text(json.dumps({first[0]["review"]: "false-positive"}))
+            self.assertEqual(MODULE.reconcile_reviews(root, state, []), [])
+            self.assertEqual(len(MODULE.reconcile_reviews(root, state, [dict(finding, run=124)])), 1)
+            path.write_text('{"*":"fixed"}')
+            with self.assertRaises(MODULE.ScanError):
+                MODULE.reconcile_reviews(root, state, [])
+
+    def test_fixture_revision(self):
+        row = {"RuleID":"generic-api-key", "Commit":"ee5921019deebe5cb962801afd9436ac65383334",
+               "File":"tests/admin/service-principals.test.ts","StartLine":590,"EndLine":590}
+        self.assertTrue(MODULE.approved_test_input(row, HERE.parent))
+        for change in ({"RuleID":"other"},{"Commit":"f"*40},{"File":"other"},{"StartLine":591},{"EndLine":591}):
+            self.assertFalse(MODULE.approved_test_input({**row,**change}, HERE.parent))
+        with mock.patch.object(MODULE, "run_quiet",return_value=mock.Mock(returncode=0, stdout=b"x\n"*590)):
+            self.assertFalse(MODULE.approved_test_input(row, HERE.parent))
+        data = checkpoint()
+        MODULE.reconcile_reviews(HERE.parent,data,[{"rule_id":"rule","file":"f","commit":HEAD}])
+        self.assertEqual(MODULE.compact_checkpoint(data)["open_reviews"],data["open_reviews"])
+
 if __name__ == "__main__":
     unittest.main()
