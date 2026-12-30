@@ -544,7 +544,9 @@ class ReviewTest(unittest.TestCase):
     def test_fixture_revision(self):
         row = {"RuleID":"generic-api-key", "Commit":"ee5921019deebe5cb962801afd9436ac65383334",
                "File":"tests/admin/service-principals.test.ts","StartLine":590,"EndLine":590}
-        self.assertTrue(MODULE.approved_test_input(row, HERE.parent))
+        sample = (HERE.parent / row["File"]).read_bytes()
+        with mock.patch.object(MODULE, "run_quiet",return_value=mock.Mock(returncode=0, stdout=sample)):
+            self.assertTrue(MODULE.approved_test_input(row, HERE.parent))
         for change in ({"RuleID":"other"},{"Commit":"f"*40},{"File":"other"},{"StartLine":591},{"EndLine":591}):
             self.assertFalse(MODULE.approved_test_input({**row,**change}, HERE.parent))
         with mock.patch.object(MODULE, "run_quiet",return_value=mock.Mock(returncode=0, stdout=b"x\n"*590)):
