@@ -186,6 +186,8 @@ export interface TokenExchangeRequest {
   ttl?: string | null;
   requestedClientId: string | null;
   requestedClientSecret: string | null;
+  /** Neither registered nor CIMD clients support JWT client assertion authentication here. */
+  clientAssertionProvided?: boolean;
 }
 
 type TokenExchangeErrorResult = {
@@ -1721,6 +1723,12 @@ export const exchangeAuthorizationCode = async ({
   userRepository: UserRepository;
   claimHookFetcher?: ClaimHookFetcher;
 }): Promise<TokenExchangeResult> => {
+  // This token endpoint does not advertise assertion authentication. Never
+  // ignore even empty/malformed/assertion-type-only input and treat it as a
+  // public client, and never retry with a weaker authentication method.
+  if (request.clientAssertionProvided) {
+    return { kind: "error", clientId: request.requestedClientId, error: "invalid_client", status: 401 };
+  }
   const authenticatedClient = await authenticateClient({
     authorizationHeader: request.authorizationHeader,
     clientRepository,

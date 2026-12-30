@@ -35,6 +35,27 @@ export function metadataUrl(value: string, protectedRoot?: string): URL | null {
   } catch { return null; }
 }
 
+/**
+ * CIMD draft-ietf-oauth-client-id-metadata-document-03 §5: the plural
+ * field advertises alternatives; the singular field, when also present,
+ * must name an alternative in that array. This issuer supports only
+ * public (none) CIMD, as published in discovery. Select it BEFORE issuing
+ * a code, never by falling back from a failed proof at the token endpoint.
+ * Shared-secret methods cannot be established through public metadata.
+ */
+const supportsPublicClient = (item: Record<string, unknown>): boolean => {
+  const singular = item.token_endpoint_auth_method;
+  const plural = item.token_endpoint_auth_methods_supported;
+  const method = (value: unknown): value is string =>
+    typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/u.test(value) &&
+    !/^client_secret(?:_|$)/iu.test(value);
+  if (singular !== undefined && !method(singular)) return false;
+  if (plural === undefined) return singular === undefined || singular === "none";
+  return Array.isArray(plural) && plural.length > 0 && plural.length <= 16 &&
+    plural.every(method) && new Set(plural).size === plural.length &&
+    (singular === undefined || plural.includes(singular)) && plural.includes("none");
+};
+
 const validate = (object: unknown, expectedId: string): Metadata | null => {
   if (object === null || typeof object !== "object" || Array.isArray(object)) return null;
   const item = object as Record<string, unknown>;
@@ -42,7 +63,7 @@ const validate = (object: unknown, expectedId: string): Metadata | null => {
       item.client_name.trim() === "" || item.client_name.length > 200 ||
       !Array.isArray(item.redirect_uris) || item.redirect_uris.length === 0 ||
       item.redirect_uris.length > 16 || !item.redirect_uris.every(uri => typeof uri === "string" && isMcpRedirectUri(uri)) ||
-      (item.token_endpoint_auth_method !== undefined && item.token_endpoint_auth_method !== "none") ||
+      !supportsPublicClient(item) ||
       "client_secret" in item || "client_secret_expires_at" in item) return null;
   const grants = item.grant_types ?? ["authorization_code"];
   const responses = item.response_types ?? ["code"];
@@ -131,6 +152,7 @@ export async function metadataClient(tenantId: string, clientId: string, metadat
     tenantId, clientId, clientName: metadata.clientName,
     redirectUris: metadata.redirectUris, grantTypes: metadata.grantTypes,
     responseTypes: ["code"], applicationType: metadata.applicationType,
+    // Selection is fixed to public none by validate(); unused JWKS hints are never fetched or stored.
     tokenEndpointAuthMethod: "none", clientSecretHash: null, trustLevel: "third_party",
     consentPolicy: "require", clientProfile: metadata.applicationType === "native" ? "native" : "spa",
     accessTokenAudience: policy.resource, allowedScopes: [...policy.scopes],
