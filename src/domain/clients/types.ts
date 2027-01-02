@@ -24,6 +24,10 @@ export const DEFAULT_TOKEN_TTL_SECONDS = 60 * 60;
 export const REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS = 60 * 24 * 60 * 60;
 /** 仅 MCP OAuth（受管资源客户端）默认刷新期下限：90 天。 */
 export const MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS = 90 * 24 * 60 * 60;
+/** 仅 MCP OAuth（受管资源客户端）默认 access_token 有效期下限：12 小时。 */
+export const MCP_ACCESS_TOKEN_TTL_SECONDS = 12 * 60 * 60;
+/** 仅 MCP OAuth（受管资源客户端）refresh_token 轮换短时幂等宽限期：120 秒。 */
+export const MCP_REFRESH_TOKEN_ROTATION_GRACE_SECONDS = 120;
 
 /**
  * 受管资源（运维 MCP 与公司 MCP）的受保护资源标识：它们所在主机的 `/api/.../mcp`

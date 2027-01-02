@@ -1765,6 +1765,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       parentTokenId: record.parentTokenId,
       remoteGrantId: record.remoteGrantId ?? null,
       replacedByTokenId: record.replacedByTokenId,
+      rotatedResponseSealed: record.rotatedResponseSealed ?? null,
       browserSessionId: record.browserSessionId ?? null,
       createdAt: record.createdAt
     });
@@ -1798,6 +1799,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       consumedAt: row.consumedAt,
       parentTokenId: row.parentTokenId,
       replacedByTokenId: row.replacedByTokenId,
+      rotatedResponseSealed: row.rotatedResponseSealed,
       browserSessionId: row.browserSessionId,
       createdAt: row.createdAt
     };
@@ -1817,6 +1819,27 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
       tokenHash: row.tokenHash, absoluteExpiresAt: row.absoluteExpiresAt,
       remoteGrantId: row.remoteGrantId, consumedAt: row.consumedAt,
       parentTokenId: row.parentTokenId, replacedByTokenId: row.replacedByTokenId,
+      rotatedResponseSealed: row.rotatedResponseSealed,
+      browserSessionId: row.browserSessionId,
+      createdAt: row.createdAt
+    };
+  }
+
+  async findById(id: string): Promise<RefreshTokenRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(refreshTokens)
+      .where(eq(refreshTokens.id, id))
+      .limit(1);
+    if (row === undefined) return null;
+    return {
+      id: row.id, tenantId: row.tenantId, issuer: row.issuer, clientId: row.clientId,
+      userId: row.userId, scope: row.scope, resource: row.resource,
+      authMethod: row.authMethod as RefreshTokenRecord["authMethod"],
+      tokenHash: row.tokenHash, absoluteExpiresAt: row.absoluteExpiresAt,
+      remoteGrantId: row.remoteGrantId, consumedAt: row.consumedAt,
+      parentTokenId: row.parentTokenId, replacedByTokenId: row.replacedByTokenId,
+      rotatedResponseSealed: row.rotatedResponseSealed,
       browserSessionId: row.browserSessionId,
       createdAt: row.createdAt
     };
@@ -1825,13 +1848,15 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
   async consume(
     id: string,
     consumedAt: string,
-    replacedByTokenId: string | null = null
+    replacedByTokenId: string | null = null,
+    rotatedResponseSealed: string | null = null
   ): Promise<boolean> {
     const [row] = await this.db
       .update(refreshTokens)
       .set({
         consumedAt,
-        replacedByTokenId
+        replacedByTokenId,
+        rotatedResponseSealed
       })
       .where(and(eq(refreshTokens.id, id), isNull(refreshTokens.consumedAt)))
       .returning({ id: refreshTokens.id });
@@ -1846,7 +1871,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
   ): Promise<number> {
     const rows = await this.db
       .update(refreshTokens)
-      .set({ consumedAt, replacedByTokenId: null })
+      .set({ consumedAt, replacedByTokenId: null, rotatedResponseSealed: null })
       .where(
         and(
           eq(refreshTokens.tenantId, tenantId),
@@ -1865,7 +1890,7 @@ export class D1RefreshTokenRepository implements RefreshTokenRepository {
   ): Promise<number> {
     const rows = await this.db
       .update(refreshTokens)
-      .set({ consumedAt, replacedByTokenId: null })
+      .set({ consumedAt, replacedByTokenId: null, rotatedResponseSealed: null })
       .where(
         and(
           eq(refreshTokens.tenantId, tenantId),
