@@ -27,10 +27,16 @@ export class MemoryRefreshTokenRepository implements RefreshTokenRepository {
     return match === undefined ? null : { ...match };
   }
 
+  async findById(id: string): Promise<RefreshTokenRecord | null> {
+    const match = this.records.find((record) => record.id === id);
+    return match === undefined ? null : { ...match };
+  }
+
   async consume(
     id: string,
     consumedAt: string,
-    replacedByTokenId: string | null = null
+    replacedByTokenId: string | null = null,
+    rotatedResponseSealed: string | null = null
   ): Promise<boolean> {
     const match = this.records.find(
       (record) => record.id === id && record.consumedAt === null
@@ -42,6 +48,7 @@ export class MemoryRefreshTokenRepository implements RefreshTokenRepository {
 
     match.consumedAt = consumedAt;
     match.replacedByTokenId = replacedByTokenId;
+    match.rotatedResponseSealed = rotatedResponseSealed;
     return true;
   }
 
@@ -58,6 +65,7 @@ export class MemoryRefreshTokenRepository implements RefreshTokenRepository {
         record.consumedAt === null
       ) {
         record.consumedAt = consumedAt;
+        record.rotatedResponseSealed = null;
         count += 1;
       }
     }
@@ -77,6 +85,7 @@ export class MemoryRefreshTokenRepository implements RefreshTokenRepository {
         record.consumedAt === null
       ) {
         record.consumedAt = consumedAt;
+        record.rotatedResponseSealed = null;
         count += 1;
       }
     }

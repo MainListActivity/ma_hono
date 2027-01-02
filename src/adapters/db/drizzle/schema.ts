@@ -537,6 +537,7 @@ export const refreshTokens = sqliteTable(
     consumedAt: text("consumed_at"),
     parentTokenId: text("parent_token_id"),
     replacedByTokenId: text("replaced_by_token_id"),
+    rotatedResponseSealed: text("rotated_response_sealed"),
     browserSessionId: text("browser_session_id"),
     createdAt: text("created_at").notNull()
   },

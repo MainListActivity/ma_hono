@@ -355,6 +355,10 @@ class EmptyRefreshTokenRepository implements RefreshTokenRepository {
     return null;
   }
 
+  async findById(): Promise<null> {
+    return null;
+  }
+
   async consume(): Promise<false> {
     return false;
   }

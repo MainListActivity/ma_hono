@@ -20,10 +20,17 @@ import {
   CLIENT_CREDENTIALS_GRANT_TYPE,
   DEFAULT_TOKEN_TTL_SECONDS,
   MACHINE_TOKEN_MAX_TTL_SECONDS,
+  MCP_ACCESS_TOKEN_TTL_SECONDS,
   MCP_REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS,
+  MCP_REFRESH_TOKEN_ROTATION_GRACE_SECONDS,
   REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS,
   isManagedResourceAudience
 } from "../clients/types";
+import {
+  buildRefreshGraceAad,
+  sealRotatedTokenResponse,
+  unsealRotatedTokenResponse
+} from "./refresh-rotation-grace";
 import type { AccessTokenIssuanceRepository, CloudAgentRepository } from "../cloud-agent/repository";
 import type { SigningKeySigner } from "../keys/signer";
 import type { ResolvedIssuerContext } from "../tenants/types";
@@ -855,32 +862,48 @@ const resolveTokenTtlSeconds = async ({
   client: Client;
   clientAuthMethodPolicyRepository: ClientAuthMethodPolicyRepository;
 }) => {
+  const defaultTtl = isManagedResourceAudience(client.accessTokenAudience)
+    ? Math.max(DEFAULT_TOKEN_TTL_SECONDS, MCP_ACCESS_TOKEN_TTL_SECONDS)
+    : DEFAULT_TOKEN_TTL_SECONDS;
+
   if (authMethod == null) {
-    return DEFAULT_TOKEN_TTL_SECONDS;
+    return defaultTtl;
   }
 
   const policy = await clientAuthMethodPolicyRepository.findByClientId(client.id);
 
   if (policy === null) {
-    return DEFAULT_TOKEN_TTL_SECONDS;
+    return defaultTtl;
   }
 
+  let resolved: number;
   switch (authMethod) {
     case "password":
-      return policy.password.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.password.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "magic_link":
-      return policy.emailMagicLink.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.emailMagicLink.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "passkey":
-      return policy.passkey.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.passkey.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "google":
-      return policy.google.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.google.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "apple":
-      return policy.apple.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.apple.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "facebook":
-      return policy.facebook.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.facebook.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
     case "wechat":
-      return policy.wechat.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      resolved = policy.wechat.tokenTtlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+      break;
   }
+
+  return isManagedResourceAudience(client.accessTokenAudience)
+    ? Math.max(resolved, MCP_ACCESS_TOKEN_TTL_SECONDS)
+    : resolved;
 };
 
 const issueRefreshToken = async ({
@@ -1826,10 +1849,105 @@ export const exchangeAuthorizationCode = async ({
       refreshTokenHash
     );
 
-    // Remote-grant 族重放检测：已消费的 refresh token 再次出现即撤销整个 grant。
-    if (refreshTokenRecord === null && remoteGrantRepository !== undefined) {
-      const consumedRecord = await refreshTokenRepository.findAnyByTokenHash(refreshTokenHash);
+    const tryGraceReplay = async (
+      consumedRecord: RefreshTokenRecord | null
+    ): Promise<TokenExchangeResult | null> => {
       if (
+        consumedRecord === null ||
+        !isManagedResourceAudience(authenticatedClient.client.accessTokenAudience) ||
+        consumedRecord.remoteGrantId != null ||
+        consumedRecord.clientId !== authenticatedClient.client.clientId ||
+        consumedRecord.tenantId !== authenticatedClient.client.tenantId ||
+        consumedRecord.issuer !== issuerContext.issuer ||
+        consumedRecord.consumedAt === null ||
+        consumedRecord.replacedByTokenId === null ||
+        typeof consumedRecord.rotatedResponseSealed !== "string" ||
+        consumedRecord.rotatedResponseSealed.length === 0 ||
+        Date.parse(consumedRecord.absoluteExpiresAt) <= now.getTime()
+      ) {
+        return null;
+      }
+
+      const consumedMs = Date.parse(consumedRecord.consumedAt);
+      const elapsedMs = now.getTime() - consumedMs;
+      if (
+        !Number.isFinite(consumedMs) ||
+        elapsedMs < -5000 ||
+        elapsedMs > MCP_REFRESH_TOKEN_ROTATION_GRACE_SECONDS * 1000
+      ) {
+        return null;
+      }
+
+      if (target && !listedOwner(ownerPolicy, consumedRecord.tenantId, consumedRecord.clientId, consumedRecord.userId)) {
+        return null;
+      }
+      if (await browserSessionRevoked(consumedRecord.tenantId, consumedRecord.browserSessionId)) {
+        return null;
+      }
+
+      const graceUser = await userRepository.findUserById(
+        consumedRecord.tenantId,
+        consumedRecord.userId
+      );
+      if (graceUser === null || graceUser.status !== "active" || isUserExpired(graceUser, now)) {
+        return null;
+      }
+
+      if (
+        consumedRecord.browserSessionId !== null &&
+        consumedRecord.browserSessionId !== undefined &&
+        (authenticatedClient.client.accessTokenAudience ?? null) !== (managedMcpResource ?? null)
+      ) {
+        return null;
+      }
+
+      const consumedResource = consumedRecord.resource ?? null;
+      if (
+        (request.resource !== undefined &&
+          request.resource !== null &&
+          request.resource !== consumedResource) ||
+        (consumedResource !== null && consumedResource !== authenticatedClient.client.accessTokenAudience)
+      ) {
+        return null;
+      }
+
+      // 仅当下一代替代记录仍处于活跃态（未被再次轮换覆盖、未被吊销、未过期）时才允许幂等返回。
+      const replacement = await refreshTokenRepository.findById(consumedRecord.replacedByTokenId);
+      if (
+        replacement === null ||
+        replacement.consumedAt !== null ||
+        replacement.tenantId !== consumedRecord.tenantId ||
+        replacement.clientId !== consumedRecord.clientId ||
+        replacement.userId !== consumedRecord.userId ||
+        replacement.issuer !== consumedRecord.issuer ||
+        Date.parse(replacement.absoluteExpiresAt) <= now.getTime()
+      ) {
+        return null;
+      }
+
+      const unsealed = await unsealRotatedTokenResponse(
+        request.refreshToken!,
+        buildRefreshGraceAad(consumedRecord),
+        consumedRecord.rotatedResponseSealed
+      );
+      if (unsealed === null) {
+        return null;
+      }
+
+      return {
+        kind: "success",
+        clientId: authenticatedClient.client.clientId,
+        tenantId: consumedRecord.tenantId,
+        userId: consumedRecord.userId,
+        response: unsealed
+      };
+    };
+
+    if (refreshTokenRecord === null) {
+      const consumedRecord = await refreshTokenRepository.findAnyByTokenHash(refreshTokenHash);
+      // Remote-grant 族重放检测：已消费的 refresh token 再次出现即撤销整个 grant。
+      if (
+        remoteGrantRepository !== undefined &&
         consumedRecord !== null &&
         consumedRecord.remoteGrantId !== undefined &&
         consumedRecord.remoteGrantId !== null &&
@@ -1849,6 +1967,11 @@ export const exchangeAuthorizationCode = async ({
           remoteGrantId: consumedRecord.remoteGrantId,
           remoteGrantRevoked: true
         };
+      }
+
+      const graceReplay = await tryGraceReplay(consumedRecord);
+      if (graceReplay !== null) {
+        return graceReplay;
       }
     }
 
@@ -2014,14 +2137,36 @@ export const exchangeAuthorizationCode = async ({
       const replacementRecord = await refreshTokenRepository.findActiveByTokenHash(
         replacementTokenHash
       );
+      const rotatedResponseSealed =
+        isManagedResourceAudience(authenticatedClient.client.accessTokenAudience) &&
+        remoteGrantForRefresh === undefined &&
+        replacementRecord !== null
+          ? await sealRotatedTokenResponse(
+              request.refreshToken,
+              buildRefreshGraceAad({
+                id: refreshTokenRecord.id,
+                tenantId: refreshTokenRecord.tenantId,
+                clientId: refreshTokenRecord.clientId,
+                replacedByTokenId: replacementRecord.id
+              }),
+              tokenSet
+            )
+          : null;
 
       const consumed = await refreshTokenRepository.consume(
         refreshTokenRecord.id,
         now.toISOString(),
-        replacementRecord?.id ?? null
+        replacementRecord?.id ?? null,
+        rotatedResponseSealed
       );
 
       if (!consumed) {
+        const graceReplay = await tryGraceReplay(
+          await refreshTokenRepository.findAnyByTokenHash(refreshTokenHash)
+        );
+        if (graceReplay !== null) {
+          return graceReplay;
+        }
         return {
           kind: "error",
           clientId: authenticatedClient.client.clientId,
